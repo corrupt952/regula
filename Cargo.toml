@@ -1,0 +1,42 @@
+[package]
+name = "regula"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.0"
+description = "A Swift linter with built-in norms and norms written in Lua"
+license = "MIT AND Apache-2.0 WITH Swift-exception"
+repository = "https://github.com/corrupt952/regula"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "regula"
+path = "src/main.rs"
+
+[dependencies]
+libc = "=0.2.191"
+mlua = { version = "=0.12.2", default-features = false, features = ["lua55", "vendored"] }
+regex = "=1.13.2"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = { version = "=1.2.1", default-features = false, features = ["std", "parse", "serde"] }
+
+[lints.rust]
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+format_push_string = "warn"
+allow_attributes_without_reason = "warn"
+
+[profile.release]
+debug = false
+lto = "thin"

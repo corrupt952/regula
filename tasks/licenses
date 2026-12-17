@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="${1:-${CAIM_ARG_TARGET:-}}"
+[[ -n "$TARGET" ]] || { echo "usage: tasks/licenses TARGET" >&2; exit 64; }
+ALLOWED=" MIT Apache-2.0 Unlicense Unicode-3.0 "
+SOURCES="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+
+permitted() {
+  local spaced="${1//(/ ( }" expression="" skip=0 word
+  local -a words
+  spaced="${spaced//)/ ) }"
+  read -ra words <<< "$spaced"
+  for word in "${words[@]}"; do
+    if (( skip )); then
+      skip=0
+      continue
+    fi
+    case "$word" in
+      "(" | ")") expression+="$word" ;;
+      OR) expression+=" || " ;;
+      AND) expression+=" && " ;;
+      WITH) expression+=" && 0"; skip=1 ;;
+      *) if [[ "$ALLOWED" == *" $word "* ]]; then expression+="1"; else expression+="0"; fi ;;
+    esac
+  done
+  [[ -n "$expression" ]] && (( expression ))
+}
+
+crates="$(cargo tree --manifest-path "$ROOT/Cargo.toml" --locked -e normal --target "$TARGET" \
+  --prefix none --format '{p}|{l}' | sed -E 's/ \((\*|proc-macro)\)//g' | grep -v '^regula ' | LC_ALL=C sort -u)"
+
+failed=0
+echo "regula links the crates below. Each is listed with its license and the license files it ships."
+while IFS='|' read -r package license; do
+  name="${package%% *}"
+  version="${package#* v}"
+  if ! permitted "$license"; then
+    echo "tasks/licenses: $name $version is under $license, which the allowed licenses do not satisfy" >&2
+    failed=1
+  fi
+  directory="$(find "$SOURCES" -mindepth 2 -maxdepth 2 -type d -name "$name-$version" | head -n 1)"
+  files=""
+  if [[ -n "$directory" ]]; then
+    files="$(find "$directory" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' \
+      -o -iname 'COPYING*' -o -iname 'UNLICENSE*' -o -iname 'NOTICE*' \) | LC_ALL=C sort)"
+  fi
+  if [[ -z "$files" && -d "$ROOT/licenses/$name" ]]; then
+    files="$(find "$ROOT/licenses/$name" -maxdepth 1 -type f | LC_ALL=C sort)"
+  fi
+  if [[ -z "$files" ]]; then
+    echo "tasks/licenses: $name $version ships no license file" >&2
+    failed=1
+  fi
+  printf '\n%s\n%s %s: %s\n%s\n' "$(printf '=%.0s' {1..80})" "$name" "$version" "$license" "$(printf '=%.0s' {1..80})"
+  while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    printf '\n--- %s\n\n' "${file##*/}"
+    cat "$file"
+  done <<< "$files"
+done <<< "$crates"
+
+if grep -q '^name = "mlua-sys"$' "$ROOT/Cargo.lock"; then
+  printf '\n%s\nLua 5.5: MIT\n%s\n\n' "$(printf '=%.0s' {1..80})" "$(printf '=%.0s' {1..80})"
+  cat "$ROOT/licenses/lua/LICENSE"
+fi
+exit "$failed"

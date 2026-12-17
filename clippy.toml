@@ -1,0 +1,8 @@
+allow-unwrap-in-tests = true
+disallowed-methods = [
+    { path = "str::starts_with", reason = "deciding by the text of a name, path or convention is a guess; write #[expect(clippy::disallowed_methods, reason = \"...\")] only where the meaning of the language decides it, and name that ground" },
+    { path = "str::ends_with", reason = "deciding by the text of a name, path or convention is a guess; write #[expect(clippy::disallowed_methods, reason = \"...\")] only where the meaning of the language decides it, and name that ground" },
+    { path = "str::contains", reason = "deciding by the text of a name, path or convention is a guess; write #[expect(clippy::disallowed_methods, reason = \"...\")] only where the meaning of the language decides it, and name that ground" },
+    { path = "str::strip_prefix", reason = "deciding by the text of a name, path or convention is a guess; write #[expect(clippy::disallowed_methods, reason = \"...\")] only where the meaning of the language decides it, and name that ground" },
+    { path = "str::strip_suffix", reason = "deciding by the text of a name, path or convention is a guess; write #[expect(clippy::disallowed_methods, reason = \"...\")] only where the meaning of the language decides it, and name that ground" },
+]

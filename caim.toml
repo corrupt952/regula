@@ -1,0 +1,27 @@
+name = "regula"
+
+[tasks.build]
+description = "Build the release binary from the locked crates, offline"
+group = "dev"
+run = ["cargo", "build", "--release", "--locked", "--offline"]
+
+[tasks.test]
+description = "Unit tests, every norm's examples and the CLI end to end"
+group = "check"
+run = ["cargo", "test", "--locked", "--offline"]
+
+[tasks.fmt]
+description = "Format the sources with rustfmt"
+group = "dev"
+run = ["cargo", "fmt"]
+
+[tasks.lint]
+description = "rustfmt check and clippy at the Cargo.toml [lints] levels, warnings as errors"
+group = "check"
+run = "cargo fmt --check && cargo clippy --locked --offline --all-targets -- -D warnings"
+
+[tasks.examples]
+description = "Run every norm's documented examples through the binary"
+group = "check"
+requires = ["build"]
+run = ["target/release/regula", "test"]
