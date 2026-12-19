@@ -1522,8 +1522,8 @@ fn main_thread_lifecycle(file: &SourceFile, member: usize) -> bool {
     }
 }
 
-const REACTIVE_MEMBERS: [&str; 8] =
-    ["receive", "values", "publisher", "eraseToAnyPublisher", "debounce", "throttle", "subscribe", "observe"];
+const REACTIVE_MEMBERS: [&str; 7] =
+    ["receive", "publisher", "eraseToAnyPublisher", "debounce", "throttle", "subscribe", "observe"];
 const REACTIVE_SOURCES: [&str; 8] = [
     "Just",
     "Future",
@@ -1534,11 +1534,43 @@ const REACTIVE_SOURCES: [&str; 8] = [
     "AsyncThrowingStream",
     "Observable",
 ];
-const REACTIVE_TYPES: [&str; 7] =
-    ["Publisher", "Subject", "Observable", "AsyncSequence", "AsyncStream", "AsyncThrowingStream", "Future"];
+const REACTIVE_TYPES: [&str; 12] = [
+    "Publisher",
+    "AnyPublisher",
+    "Subject",
+    "PassthroughSubject",
+    "CurrentValueSubject",
+    "Observable",
+    "AsyncSequence",
+    "AsyncStream",
+    "AsyncThrowingStream",
+    "Future",
+    "Just",
+    "Deferred",
+];
 
 fn reactive_type(written: &str) -> bool {
-    REACTIVE_TYPES.into_iter().any(|word| written.match_indices(word).next().is_some())
+    let mut depth = 0usize;
+    let mut word = String::new();
+    let mut outermost = String::new();
+    for character in written.chars() {
+        match character {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && (character.is_alphanumeric() || character == '_') => {
+                word.push(character);
+                continue;
+            }
+            _ => {}
+        }
+        if !word.is_empty() {
+            outermost = std::mem::take(&mut word);
+        }
+    }
+    if !word.is_empty() {
+        outermost = word;
+    }
+    REACTIVE_TYPES.contains(&outermost.as_str())
 }
 
 fn reactive_name(file: &SourceFile, name: &str, at: usize) -> bool {
@@ -7272,6 +7304,22 @@ extension Row {
     }
 
     #[test]
+    fn syncReadOnMain_WithASynchronousCollectionNamedLikeAStream_ReportsTheRead() {
+        let loader = |body: &str| {
+            format!(
+                "import Combine\nstruct ObservableItem {{\n  let url: URL\n}}\n@MainActor\nfinal class Loader {{\n  var files: [String: URL] = [:]\n  var items: [ObservableItem] = []\n  var feeds: [AnyPublisher<URL, Never>] = []\n  func load() {{\n    {body}\n  }}\n}}\n"
+            )
+        };
+        for body in [
+            "_ = files.values.map { url in try? Data(contentsOf: url) }",
+            "_ = items.map { item in try? Data(contentsOf: item.url) }",
+            "_ = feeds.map { _ in try? Data(contentsOf: fileURL) }",
+        ] {
+            assert_eq!(read_ranges(&loader(body)).len(), 1, "{body}");
+        }
+    }
+
+    #[test]
     fn syncReadOnMain_WithAnAsynchronousReceiver_ReportsNothingInTheIteratorClosure() {
         let loader = |body: &str| {
             format!(
@@ -7285,7 +7333,7 @@ extension Row {
             "_ = self.events.flatMap { url in try? Data(contentsOf: url) }",
             "_ = stream.map { url in try? Data(contentsOf: url) }",
             "_ = Just(url).map { url in try? Data(contentsOf: url) }",
-            "_ = urls.values.map { url in try? Data(contentsOf: url) }",
+            "_ = feed.values.map { url in try? Data(contentsOf: url) }",
         ] {
             assert!(read_ranges(&loader(body)).is_empty(), "{body}");
         }
