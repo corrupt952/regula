@@ -2083,6 +2083,8 @@ impl Norm for LockWithoutDeferUnlock {
 }
 
 const LOOP_FORMATTERS: [&str; 9] = [
+    "DateIntervalFormatter",
+    "PersonNameComponentsFormatter",
     "DateFormatter",
     "ISO8601DateFormatter",
     "NumberFormatter",
@@ -2090,8 +2092,6 @@ const LOOP_FORMATTERS: [&str; 9] = [
     "DateComponentsFormatter",
     "RelativeDateTimeFormatter",
     "MeasurementFormatter",
-    "DateIntervalFormatter",
-    "PersonNameComponentsFormatter",
 ];
 const LOCALIZED_STRING_FORMATTERS: [(&str, &[&str]); 2] =
     [("DateFormatter", &["from", "dateStyle", "timeStyle"]), ("NumberFormatter", &["from", "number"])];
@@ -2149,7 +2149,11 @@ impl Norm for FormatterInLoop {
         id: "formatter-in-loop",
         group: Safety,
         description: "Hoist the allocation of a `DateFormatter`, `NumberFormatter`, `ISO8601DateFormatter`, `ByteCountFormatter`, `DateComponentsFormatter`, `RelativeDateTimeFormatter`, `MeasurementFormatter`, `DateIntervalFormatter` or `PersonNameComponentsFormatter`, and the calls `DateFormatter.localizedString(from:dateStyle:timeStyle:)` and `NumberFormatter.localizedString(from:number:)`, out of loops; each builds a Foundation formatter, which is expensive",
-        references: &["https://developer.apple.com/videos/play/wwdc2025/306/"],
+        references: &[
+            "https://developer.apple.com/videos/play/wwdc2025/306/",
+            "https://github.com/swiftlang/swift-corelibs-foundation/blob/main/Sources/Foundation/DateFormatter.swift",
+            "https://github.com/swiftlang/swift-corelibs-foundation/blob/main/Sources/Foundation/NumberFormatter.swift",
+        ],
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
@@ -2179,9 +2183,9 @@ impl Norm for FormatterInLoop {
                 "func render(_ date: Date?) -> String? {\n  date.map { DateFormatter().string(from: $0) }\n}",
                 "func render(_ dates: [Date?]) -> String? {\n  dates.first?.map { DateFormatter().string(from: $0) }\n}",
                 "func days() {\n  for symbol in DateFormatter().shortWeekdaySymbols {\n    print(symbol)\n  }\n}",
-                "func render(_ ranges: [DateInterval]) -> [String] {\n  let formatter = DateIntervalFormatter()\n  return ranges.map { formatter.string(from: $0) ?? \"\" }\n}",
-                "func render(_ names: [PersonNameComponents]) -> String {\n  PersonNameComponentsFormatter().string(from: names[0])\n}",
-                "struct DateIntervalFormatter {}\nfunc render(_ ranges: [DateInterval]) {\n  for _ in ranges {\n    use(DateIntervalFormatter())\n  }\n}",
+                "func render(_ ranges: [DateInterval]) -> [String] {\n  let formatter = DateComponentsFormatter()\n  return ranges.map { formatter.string(from: $0.duration) ?? \"\" }\n}",
+                "func render(_ date: Date) -> String {\n  RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())\n}",
+                "struct DateComponentsFormatter {}\nfunc render(_ ranges: [DateInterval]) {\n  for _ in ranges {\n    use(DateComponentsFormatter())\n  }\n}",
                 "func render(_ dates: [Date]) {\n  for date in dates {\n    use(DateFormatter.localizedString(from: date))\n  }\n}",
                 "func render(_ date: Date) -> String {\n  DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .none)\n}",
                 "func render(_ values: [NSNumber], _ formatter: NumberFormatter) {\n  for value in values {\n    use(formatter.string(from: value))\n  }\n}",
@@ -2192,8 +2196,8 @@ impl Norm for FormatterInLoop {
                 "func render(_ dates: [Date]) {\n  for date in dates {\n    use(ISO8601DateFormatter().string(from: date))\n  }\n}",
                 "func render(_ dates: [Date]) {\n  dates.forEach { date in\n    use(DateFormatter().string(from: date))\n  }\n}",
                 "func render(_ dates: [Date]) -> [String] {\n  dates.map { DateFormatter().string(from: $0) }\n}",
-                "func render(_ ranges: [DateInterval]) {\n  for range in ranges {\n    use(DateIntervalFormatter().string(from: range))\n        ^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
-                "func render(_ names: [PersonNameComponents]) {\n  for name in names {\n    use(Foundation.PersonNameComponentsFormatter().string(from: name))\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "func render(_ ranges: [DateInterval]) {\n  for range in ranges {\n    use(DateComponentsFormatter().string(from: range.duration))\n        ^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "func render(_ dates: [Date]) {\n  for date in dates {\n    use(Foundation.RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date()))\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
                 "func render(_ dates: [Date]) {\n  for date in dates {\n    use(DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .none))\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
                 "func render(_ values: [NSNumber]) -> [String] {\n  values.map { NumberFormatter.localizedString(from: $0, number: .decimal) }\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n}",
             ]),
@@ -3063,11 +3067,11 @@ mod tests {
     #[test]
     fn formatter_in_loop_reports_each_added_formatter_class_with_the_call_range() {
         for (call, name) in [
-            ("DateIntervalFormatter()", "DateIntervalFormatter"),
-            ("PersonNameComponentsFormatter()", "PersonNameComponentsFormatter"),
-            ("Foundation.DateIntervalFormatter()", "DateIntervalFormatter"),
-            ("Foundation.PersonNameComponentsFormatter()", "PersonNameComponentsFormatter"),
-            ("DateIntervalFormatter ( )", "DateIntervalFormatter"),
+            ("DateComponentsFormatter()", "DateComponentsFormatter"),
+            ("RelativeDateTimeFormatter()", "RelativeDateTimeFormatter"),
+            ("Foundation.DateComponentsFormatter()", "DateComponentsFormatter"),
+            ("Foundation.RelativeDateTimeFormatter()", "RelativeDateTimeFormatter"),
+            ("DateComponentsFormatter ( )", "DateComponentsFormatter"),
         ] {
             let source = in_loop(&format!("use({call}.string(from: date))"));
             let found = crate::module::settled(FormatterInLoop, &[&source]);
@@ -3083,14 +3087,37 @@ mod tests {
     }
 
     #[test]
+    fn formatter_in_loop_reports_the_interval_and_person_name_formatters() {
+        for (call, name) in [
+            ("DateIntervalFormatter()", "DateIntervalFormatter"),
+            ("PersonNameComponentsFormatter()", "PersonNameComponentsFormatter"),
+            ("Foundation.DateIntervalFormatter()", "DateIntervalFormatter"),
+            ("Foundation.PersonNameComponentsFormatter()", "PersonNameComponentsFormatter"),
+        ] {
+            let source = in_loop(&format!("use({call}.string(from: date))"));
+            let found = crate::module::settled(FormatterInLoop, &[&source]);
+
+            assert_eq!(loop_ranges(&[&source]), [call], "{call}");
+            assert_eq!(
+                found[0][0].message,
+                format!(
+                    "Hoist `{name}()` out of the loop; allocating a Foundation formatter on every iteration is expensive."
+                )
+            );
+        }
+        let shadowed = in_loop("use(DateIntervalFormatter().string(from: date))");
+        assert!(crate::module::settled(FormatterInLoop, &[&shadowed, "struct DateIntervalFormatter {}"])[0].is_empty());
+    }
+
+    #[test]
     fn formatter_in_loop_reports_the_added_classes_in_each_loop_form() {
         for wrapper in [
-            "for date in dates {\n    use(DateIntervalFormatter())\n  }",
-            "var i = 0\n  while i < 3 {\n    use(DateIntervalFormatter())\n    i += 1\n  }",
-            "repeat {\n    use(DateIntervalFormatter())\n  } while false",
-            "dates.forEach { _ in use(DateIntervalFormatter()) }",
-            "_ = dates.map { _ in DateIntervalFormatter() }",
-            "_ = dates.compactMap { _ in PersonNameComponentsFormatter() }",
+            "for date in dates {\n    use(DateComponentsFormatter())\n  }",
+            "var i = 0\n  while i < 3 {\n    use(DateComponentsFormatter())\n    i += 1\n  }",
+            "repeat {\n    use(DateComponentsFormatter())\n  } while false",
+            "dates.forEach { _ in use(DateComponentsFormatter()) }",
+            "_ = dates.map { _ in DateComponentsFormatter() }",
+            "_ = dates.compactMap { _ in RelativeDateTimeFormatter() }",
         ] {
             let source = format!("func render(_ dates: [Date]) {{\n  {wrapper}\n}}\n");
             assert_eq!(loop_ranges(&[&source]).len(), 1, "{wrapper}");
@@ -3100,16 +3127,16 @@ mod tests {
     #[test]
     fn formatter_in_loop_leaves_the_added_classes_alone_outside_a_loop_scope() {
         for source in [
-            "func render() { use(DateIntervalFormatter()) }\n",
-            "func render(_ dates: [Date]) {\n  let formatter = DateIntervalFormatter()\n  for _ in dates { use(formatter) }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates {\n    let make = { DateIntervalFormatter() }\n    use(make)\n  }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates {\n    func make() -> DateIntervalFormatter { DateIntervalFormatter() }\n  }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates { use(DateIntervalFormatter.self) }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates { use(Other.DateIntervalFormatter()) }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates { use(\"DateIntervalFormatter()\") }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates {\n    // DateIntervalFormatter()\n  }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates { use(DateIntervalFormatterX()) }\n}\n",
-            "func render(_ dates: [Date]) {\n  for _ in dates { use(MyPersonNameComponentsFormatter()) }\n}\n",
+            "func render() { use(DateComponentsFormatter()) }\n",
+            "func render(_ dates: [Date]) {\n  let formatter = DateComponentsFormatter()\n  for _ in dates { use(formatter) }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates {\n    let make = { DateComponentsFormatter() }\n    use(make)\n  }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates {\n    func make() -> DateComponentsFormatter { DateComponentsFormatter() }\n  }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates { use(DateComponentsFormatter.self) }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates { use(Other.DateComponentsFormatter()) }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates { use(\"DateComponentsFormatter()\") }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates {\n    // DateComponentsFormatter()\n  }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates { use(DateComponentsFormatterX()) }\n}\n",
+            "func render(_ dates: [Date]) {\n  for _ in dates { use(MyRelativeDateTimeFormatter()) }\n}\n",
         ] {
             assert!(loop_ranges(&[source]).is_empty(), "{source}");
         }
@@ -3170,16 +3197,16 @@ mod tests {
     #[test]
     fn formatter_in_loop_yields_to_a_type_of_the_same_name_in_the_run() {
         let date = in_loop("use(DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .none))");
-        let interval = in_loop("use(DateIntervalFormatter().string(from: range))");
-        let person = in_loop("use(PersonNameComponentsFormatter().string(from: name))");
+        let interval = in_loop("use(DateComponentsFormatter().string(from: range))");
+        let person = in_loop("use(RelativeDateTimeFormatter().string(from: name))");
         let number = in_loop("use(NumberFormatter.localizedString(from: value, number: .decimal))");
         for (source, shadow) in [
             (&date, "struct DateFormatter {}"),
             (&date, "final class DateFormatter {}"),
             (&date, "enum DateFormatter {}"),
-            (&interval, "struct DateIntervalFormatter {}"),
-            (&interval, "typealias DateIntervalFormatter = Other"),
-            (&person, "final class PersonNameComponentsFormatter {}"),
+            (&interval, "struct DateComponentsFormatter {}"),
+            (&interval, "typealias DateComponentsFormatter = Other"),
+            (&person, "final class RelativeDateTimeFormatter {}"),
             (&number, "struct NumberFormatter {}"),
         ] {
             assert!(crate::module::settled(FormatterInLoop, &[source, shadow])[0].is_empty(), "{shadow}");
@@ -3187,14 +3214,14 @@ mod tests {
         }
         for (source, own) in [
             (&date, format!("struct DateFormatter {{}}\n{date}")),
-            (&interval, format!("struct DateIntervalFormatter {{}}\n{interval}")),
+            (&interval, format!("struct DateComponentsFormatter {{}}\n{interval}")),
         ] {
             assert!(crate::module::settled(FormatterInLoop, &[&own])[0].is_empty(), "{source}");
         }
-        let qualified = in_loop("use(Foundation.DateIntervalFormatter().string(from: range))");
+        let qualified = in_loop("use(Foundation.DateComponentsFormatter().string(from: range))");
         assert!(crate::module::settled(FormatterInLoop, &[&qualified, "struct Foundation {}"])[0].is_empty());
         assert_eq!(
-            crate::module::settled(FormatterInLoop, &[&qualified, "struct DateIntervalFormatter {}"])[0].len(),
+            crate::module::settled(FormatterInLoop, &[&qualified, "struct DateComponentsFormatter {}"])[0].len(),
             1
         );
     }
@@ -3202,8 +3229,8 @@ mod tests {
     #[test]
     fn formatter_in_loop_yields_to_a_local_or_parameter_that_hides_the_name() {
         for source in [
-            "func render(_ dates: [Date], DateIntervalFormatter: Maker) {\n  for _ in dates { use(DateIntervalFormatter()) }\n}\n",
-            "func render(_ dates: [Date]) {\n  struct DateIntervalFormatter {}\n  for _ in dates { use(DateIntervalFormatter()) }\n}\n",
+            "func render(_ dates: [Date], DateComponentsFormatter: Maker) {\n  for _ in dates { use(DateComponentsFormatter()) }\n}\n",
+            "func render(_ dates: [Date]) {\n  struct DateComponentsFormatter {}\n  for _ in dates { use(DateComponentsFormatter()) }\n}\n",
             "func render(_ dates: [Date]) {\n  let DateFormatter = Maker()\n  for date in dates { use(DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .none)) }\n}\n",
         ] {
             assert!(loop_ranges(&[source]).is_empty(), "{source}");
@@ -3291,12 +3318,12 @@ mod tests {
     #[test]
     fn formatter_in_loop_with_an_explicit_init_call_reports_the_construction() {
         for name in [
-            "DateIntervalFormatter",
-            "PersonNameComponentsFormatter",
+            "DateComponentsFormatter",
+            "RelativeDateTimeFormatter",
             "DateFormatter",
             "NumberFormatter",
             "ISO8601DateFormatter",
-            "Foundation.DateIntervalFormatter",
+            "Foundation.DateComponentsFormatter",
             "Foundation.DateFormatter",
         ] {
             let source = in_loop(&format!("use({name}.init().string(from: date))"));
@@ -3305,10 +3332,12 @@ mod tests {
             let short = in_loop(&format!("use({name}().string(from: date))"));
             assert_eq!(loop_ranges(&[&short]), [format!("{name}()")], "{name}");
         }
-        let outside = "func render(_ date: Date) -> String {\n  DateIntervalFormatter.init().string(from: date)\n}\n";
+        let outside = "func render(_ date: Date) -> String {\n  DateComponentsFormatter.init().string(from: date)\n}\n";
         assert!(loop_ranges(&[outside]).is_empty());
-        let shadowed = in_loop("use(DateIntervalFormatter.init().string(from: date))");
-        assert!(crate::module::settled(FormatterInLoop, &[&shadowed, "struct DateIntervalFormatter {}"])[0].is_empty());
+        let shadowed = in_loop("use(DateComponentsFormatter.init().string(from: date))");
+        assert!(
+            crate::module::settled(FormatterInLoop, &[&shadowed, "struct DateComponentsFormatter {}"])[0].is_empty()
+        );
         let other = in_loop("use(Cache.init().string(from: date))");
         assert!(loop_ranges(&[&other]).is_empty());
     }

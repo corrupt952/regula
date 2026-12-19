@@ -28,7 +28,7 @@ struct Rows: View {
 
 const LOOP: &str = "func render(_ dates: [Date]) {
   for date in dates {
-    use(DateIntervalFormatter().string(from: date))
+    use(DateComponentsFormatter().string(from: date))
     use(NumberFormatter.localizedString(from: 1, number: .decimal))
   }
 }
@@ -172,7 +172,7 @@ fn check_WithAUserTypeOfTheSameNameInAnotherFile_ReportsNoWidenedForm() {
     let project = project("swiftui-shadow", "pending_norms = \"enable\"\n");
     project.write(
         "Types.swift",
-        "struct DateIntervalFormatter {}\nstruct NumberFormatter {}\nstruct Data {}\nstruct View {}\n",
+        "struct DateComponentsFormatter {}\nstruct NumberFormatter {}\nstruct Data {}\nstruct View {}\n",
     );
 
     let report = check(&project, &[]);
