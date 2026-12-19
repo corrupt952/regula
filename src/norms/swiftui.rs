@@ -1493,6 +1493,16 @@ fn called_member_name(file: &SourceFile, call: usize) -> Option<&str> {
     }
 }
 
+fn receiver_owner(file: &SourceFile, call: usize) -> Option<String> {
+    if let Some(written) = super::safety::receiver_type(file, call) {
+        return Some(written);
+    }
+    let syntax = &file.syntax;
+    let callee = syntax.children(call).first()?;
+    let base = syntax.children(callee).first()?;
+    matches!(syntax.kind(base), NodeKind::FunctionCallExpr).then(|| "View".to_string())
+}
+
 fn asks_builder(queries: &[Query]) -> bool {
     queries.iter().any(|query| match query {
         Query::Not(inner) => match &**inner {
@@ -1725,7 +1735,10 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     continue;
                 }
                 if let Some(modifier) = BUILDER_MODIFIERS.into_iter().find(|&modifier| modifier == name) {
-                    shadows.push(Query::DeclaresMember(modifier));
+                    shadows.push(match receiver_owner(file, owner) {
+                        Some(receiver) => Query::HasMember(receiver, modifier.to_string()),
+                        None => Query::DeclaresMember(modifier),
+                    });
                     if deferred_label(closure_label(file, ancestor)) {
                         return Isolation::Main(shadows);
                     }
@@ -6733,12 +6746,18 @@ extension Row {
                 "@MainActor\nfinal class Loader {{\n  let runner = Runner()\n  func load(_ fileURL: URL) {{\n    runner.{modifier} {{\n      _ = try? Data(contentsOf: fileURL)\n    }}\n  }}\n}}\n"
             );
             let own = format!("struct Runner {{\n  func {modifier}(_ work: @escaping () -> Void) {{}}\n}}\n");
-            assert_eq!(settled(SyncReadOnMain, &[&loader, "struct Other {}"])[0].len(), 1, "{modifier}");
+            let other = format!("struct Other {{\n  func {modifier}(_ work: @escaping () -> Void) {{}}\n}}\n");
+            assert_eq!(settled(SyncReadOnMain, &[&loader, "struct Unrelated {}"])[0].len(), 1, "{modifier}");
             assert!(settled(SyncReadOnMain, &[&loader, &own])[0].is_empty(), "{modifier}");
+            assert_eq!(settled(SyncReadOnMain, &[&loader, &other])[0].len(), 1, "{modifier}");
             let view = view_with(&format!(
                 "Text(\"Row\").{modifier} {{ _ = try? Data(contentsOf: fileURL) }}\n    return Text(\"Row\")"
             ));
-            assert!(settled(SyncReadOnMain, &[&view, &own])[0].is_empty(), "{modifier}");
+            let on_view = format!(
+                "extension View {{\n  func {modifier}(_ work: @escaping () -> Void) -> some View {{ self }}\n}}\n"
+            );
+            assert_eq!(settled(SyncReadOnMain, &[&view, &own])[0].len(), 1, "{modifier}");
+            assert!(settled(SyncReadOnMain, &[&view, &on_view])[0].is_empty(), "{modifier}");
         }
     }
 

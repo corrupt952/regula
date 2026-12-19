@@ -1808,7 +1808,7 @@ fn unless_lock_lacks_unlock(file: &SourceFile, receiver: LockReceiver, reporter:
 }
 
 #[expect(clippy::disallowed_methods, reason = "`self.` is member access on the enclosing instance")]
-fn receiver_type(file: &SourceFile, call: usize) -> Option<String> {
+pub(super) fn receiver_type(file: &SourceFile, call: usize) -> Option<String> {
     let syntax = &file.syntax;
     let callee = syntax.children(call).first()?;
     let mut base = syntax.children(callee).first()?;
