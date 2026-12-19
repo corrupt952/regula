@@ -3,6 +3,7 @@ use super::nodes::{node_range, node_text};
 use super::references::reference;
 use super::safety::inside_loop_in_same_scope;
 use super::strings;
+use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
 
@@ -54,6 +55,7 @@ impl Norm for ArrayRemoveFirstInLoop {
                     "`{method}` at the front of an `Array` moves every element; inside a loop it makes the loop O(n^2). Walk an index, reverse the array once and take from the end, or use a `Deque`."
                 ),
             );
+            reporter.unless(Query::DeclaresType(nominal.to_string()));
         }
         Ok(())
     }
@@ -153,6 +155,7 @@ fn leaves_the_loop(file: &SourceFile, call: usize) -> bool {
 
 #[cfg(test)]
 #[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+#[expect(clippy::disallowed_methods, reason = "tests derive the expected count from the text of the source they feed")]
 mod tests {
     use super::*;
     use crate::norm::Severity;
@@ -166,6 +169,192 @@ mod tests {
 
     fn in_loop(body: &str) -> String {
         format!("func f(_ q: inout [Int], _ other: [Int]) {{\n  while ready {{\n    {body}\n  }}\n}}\n")
+    }
+
+    fn reported(source: &str) -> Vec<(String, String)> {
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(ArrayRemoveFirstInLoop.id(), Severity::Warning);
+        ArrayRemoveFirstInLoop.check(&file, &Options::default(), &mut reporter).unwrap();
+        reporter
+            .findings
+            .iter()
+            .map(|finding| (source[finding.start..finding.end].to_string(), finding.message.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithEachFrontOperation_ReportsTheCallWithExactMessage() {
+        for (body, method) in [
+            ("q.removeFirst()", "removeFirst"),
+            ("_ = q.removeFirst(3)", "removeFirst"),
+            ("q.remove(at: 0)", "remove"),
+            ("q.insert(9, at: 0)", "insert"),
+        ] {
+            let found = reported(&in_loop(body));
+            assert_eq!(found.len(), 1, "{body}");
+            assert_eq!(
+                found[0].1,
+                format!(
+                    "`{method}` at the front of an `Array` moves every element; inside a loop it makes the loop O(n^2). Walk an index, reverse the array once and take from the end, or use a `Deque`."
+                ),
+                "{body}"
+            );
+            assert!(body.ends_with(&found[0].0), "{body}: {}", found[0].0);
+        }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithEachLoopKind_Reports() {
+        for source in [
+            "func f(_ q: inout [Int]) {\n  while ready { q.removeFirst() }\n}",
+            "func f(_ q: inout [Int]) {\n  repeat { q.removeFirst() } while ready\n}",
+            "func f(_ q: inout [Int]) {\n  for _ in 0..<3 { q.removeFirst() }\n}",
+            "func f(_ q: inout [Int]) {\n  for _ in 0..<3 where ready { q.removeFirst() }\n}",
+            "func f(_ q: inout [Int]) {\n  outer: while ready {\n    while more { q.removeFirst() }\n  }\n}",
+            "func f(_ q: inout [Int], _ xs: [Int]) {\n  xs.forEach { _ in q.removeFirst() }\n}",
+            "func f(_ q: inout [Int], _ xs: [Int]) {\n  _ = xs.map { _ in q.removeFirst() }\n}",
+            "func f(_ q: inout [Int], _ xs: [Int]) {\n  _ = xs.compactMap { _ in q.removeFirst() }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    if cond { q.removeFirst() } else { q.insert(1, at: 0) }\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    switch n {\n    case 1: q.removeFirst()\n    default: break\n    }\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    do { try work(q.removeFirst()) } catch { }\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    guard cond else { continue }\n    q.removeFirst()\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while let n = next(), n > q.removeFirst() { }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    _ = q.removeFirst()\n    use(q)\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    let n = q.removeFirst() + q.removeFirst()\n  }\n}",
+        ] {
+            let expected = if source.contains("removeFirst() +") || source.contains("} else {") { 2 } else { 1 };
+            assert_eq!(count(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithTheArrayDeclaredElsewhere_FollowsItsType() {
+        for (source, expected) in [
+            ("func f() {\n  var q: [Int] = []\n  while ready { q.removeFirst() }\n}", 1),
+            ("func f() {\n  var q = Array<Int>()\n  while ready { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q = [Int](repeating: 0, count: 3)\n  while ready { q.removeFirst() }\n}", 1),
+            ("func f() {\n  var q: ArraySlice<Int> = []\n  while ready { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q = Deque<Int>()\n  while ready { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q = make()\n  while ready { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q = other.queue\n  while ready { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q: [Int]? = []\n  while ready { q?.removeFirst() }\n}", 0),
+            ("func f() {\n  var q: [Int]? = []\n  while ready { q!.removeFirst() }\n}", 0),
+            ("func f() {\n  var q: [[Int]] = [[1]]\n  while ready { q[0].removeFirst() }\n}", 0),
+            ("func f() {\n  var q: [Int] = []\n  while ready { q.reversed().removeFirst() }\n}", 0),
+            ("func f() {\n  var s = \"abc\"\n  while ready { s.removeFirst() }\n}", 0),
+            ("func f() {\n  var s: Set<Int> = []\n  while ready { s.insert(1, at: 0) }\n}", 0),
+            ("func f() {\n  var d: [Int: Int] = [:]\n  while ready { d.removeFirst() }\n}", 0),
+            ("func f() {\n  var q: [Int] = []\n  func each() {\n    while ready { q.removeFirst() }\n  }\n}", 1),
+            (
+                "func f() {\n  let q: [Int] = []\n  func drain() {\n    q.removeFirst()\n  }\n  while ready { drain() }\n}",
+                0,
+            ),
+            ("func f() {\n  var q: [Int] = []\n  Task { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q: [Int] = []\n  DispatchQueue.main.async { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q: [Int] = []\n  let work = { q.removeFirst() }\n  while ready { work() }\n}", 0),
+            ("func f(_ q: inout [Int]) {\n  defer { q.removeFirst() }\n  while ready { }\n}", 0),
+            ("func f(_ q: inout [Int]) {\n  q.removeFirst()\n  q.insert(1, at: 0)\n}", 0),
+            ("func f(_ q: inout [Int]) {\n  if ready { q.removeFirst() }\n}", 0),
+            ("func f(_ q: inout [Int]) {\n  for x in [q.removeFirst()] { use(x) }\n}", 0),
+            ("func f(_ q: inout [Int]) {\n  for _ in q { q.removeFirst() }\n}", 1),
+            ("func f(_ q: inout [Int], _ xs: [Int]) {\n  _ = xs.sorted { _, _ in q.removeFirst() > 0 }\n}", 0),
+            ("func f(_ q: inout [Int], _ xs: [Int]) {\n  _ = xs.first { _ in q.removeFirst() > 0 }\n}", 0),
+            ("func f(_ q: inout [Int], _ xs: [Int]) {\n  _ = xs.lazy.map { _ in q.removeFirst() }\n}", 0),
+            (
+                "func f(_ xs: [Int], _ q: inout [Int]) {\n  xs.forEach { x in\n    while ready { q.insert(x, at: 0) }\n  }\n}",
+                1,
+            ),
+        ] {
+            assert_eq!(count(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithMembersOfDeclaredTypes_FollowsTheOwner() {
+        let shadowed = "final class A {\n  var queue: [Int] = []\n  func run() {\n    var queue = Deque<Int>()\n    while ready { queue.removeFirst() }\n  }\n}\n";
+        assert_eq!(count(shadowed), 0);
+        let other_type = "struct A { var queue: [Int] = [] }\nstruct B {\n  var queue = Deque<Int>()\n  mutating func run() { while ready { queue.removeFirst() } }\n}\n";
+        assert_eq!(count(other_type), 0);
+        let actor = "actor A {\n  var queue: [Int] = []\n  func run() { while ready { queue.removeFirst() } }\n}\n";
+        assert_eq!(count(actor), 1);
+        let ext = "struct A { var queue: [Int] = [] }\nextension A {\n  mutating func run() { while ready { queue.removeFirst() } }\n}\n";
+        assert_eq!(count(ext), 1);
+        let local_type = "final class A {\n  struct Array {}\n  var queue: Array = Array()\n  func run() { while ready { queue.removeFirst() } }\n}\n";
+        assert_eq!(count(local_type), 0);
+        let alias = "typealias Array = Deque<Int>\nfunc f(_ q: inout Array) {\n  while ready { q.removeFirst() }\n}\n";
+        assert_eq!(count(alias), 0);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithAnExitDirectlyAfter_ReportsNothing() {
+        for exit in ["break", "return", "return nil", "throw Failure()", "break outer"] {
+            let source = format!(
+                "func f(_ q: inout [Int]) throws {{\n  outer: while ready {{\n    q.removeFirst()\n    {exit}\n  }}\n}}\n"
+            );
+            assert_eq!(count(&source), 0, "{exit}");
+        }
+        let guarded = "func f(_ q: inout [Int]) {\n  while ready {\n    if done {\n      q.removeFirst()\n      return\n    }\n  }\n}\n";
+        assert_eq!(count(guarded), 0);
+        let switched = "func f(_ q: inout [Int]) {\n  while ready {\n    switch n {\n    case 1:\n      q.removeFirst()\n      break\n    default: break\n    }\n  }\n}\n";
+        assert_eq!(count(switched), 0);
+        let after_other =
+            "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    use(q)\n    return\n  }\n}\n";
+        assert_eq!(count(after_other), 1);
+        let continued = "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    continue\n  }\n}\n";
+        assert_eq!(count(continued), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithTextOrCommentsOrMacros_ReportsNothing() {
+        for source in [
+            "func f(_ q: inout [Int]) {\n  while ready {\n    use(\"q.removeFirst()\")\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    use(\"\\(q.count) q.removeFirst()\")\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    // q.removeFirst()\n    /* q.insert(1, at: 0) */\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    let s = \"\"\"\n    q.removeFirst()\n    \"\"\"\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    #expect(q.first == 1)\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst\n  }\n}",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+        let in_interpolation = "func f(_ q: inout [Int]) {\n  while ready {\n    use(\"\\(q.removeFirst())\")\n  }\n}";
+        assert_eq!(count(in_interpolation), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithSwiftTestingAndXCTest_StillReportsTheLoop() {
+        let source = "import XCTest\nfinal class T: XCTestCase {\n  func testQueue() {\n    var q = [1, 2, 3]\n    while !q.isEmpty {\n      XCTAssertEqual(q.removeFirst(), 1)\n    }\n  }\n}\n";
+        assert_eq!(count(source), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithLabelsAndExtraArguments_ReportsOnlyTheFrontForms() {
+        for body in [
+            "q.removeFirst(k: 1)",
+            "q.remove(0)",
+            "q.remove(at: -1)",
+            "q.remove(at: 0 + 1)",
+            "q.remove(at: 00x0)",
+            "q.insert(1, at: 0, extra: 1)",
+            "q.insert(at: 0)",
+            "q.insert(1, 0)",
+            "q.insert(1, at: 0.0)",
+            "q.insert(1, at: zero)",
+            "q.removeFirst(where: { $0 > 1 })",
+        ] {
+            assert_eq!(count(&in_loop(body)), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithManyLoops_StaysFast() {
+        let mut source = String::from("func f(_ q: inout [Int]) {\n");
+        for _ in 0..2000 {
+            source.push_str("  while ready { q.removeFirst() }\n");
+        }
+        source.push_str("}\n");
+        let started = std::time::Instant::now();
+        assert_eq!(count(&source), 2000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]

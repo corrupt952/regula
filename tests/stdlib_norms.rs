@@ -1,0 +1,280 @@
+#![expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+#![expect(clippy::disallowed_methods, reason = "tests assert on the text regula prints")]
+
+mod support;
+
+use support::{Project, stderr, stdout};
+
+const NORMS: [&str; 4] = [
+    "concatenation-reassignment",
+    "array-remove-first-in-loop",
+    "string-count-in-loop",
+    "dictionary-default-subscript",
+];
+
+const SOURCE: &str = "final class Log {
+  var text = \"\"
+  var groups: [String: [Int]] = [:]
+
+  func run(_ line: String, _ queue: inout [Int], _ key: String) {
+    text = text + line
+    while !queue.isEmpty {
+      let first = queue.removeFirst()
+      use(first)
+    }
+    var i = 0
+    while i < line.count {
+      i += 1
+    }
+    var members = groups[key] ?? []
+    members.append(1)
+    groups[key] = members
+  }
+}
+";
+
+impl Project {
+    fn new(name: &str, config: &str, source: &str) -> Self {
+        let project = Self::temporary(name);
+        project.write("regula.toml", config);
+        project.write("Log.swift", source);
+        project
+    }
+}
+
+fn count(text: &str, id: &str) -> usize {
+    text.matches(&format!("[{id}]")).count()
+}
+
+#[test]
+fn stdlibNorms_WithoutDecidingOnPendingNorms_AreOffAndNamedOnStandardError() {
+    let project = Project::new("off", "", SOURCE);
+
+    let output = project.regula().arg("check").output().unwrap();
+
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let notice = String::from_utf8_lossy(&output.stderr).into_owned();
+    for id in NORMS {
+        assert_eq!(count(&text, id), 0, "{id}: {text}");
+        assert!(notice.contains(id), "{id}: {notice}");
+    }
+    assert!(output.status.success(), "{text}{notice}");
+}
+
+#[test]
+fn stdlibNorms_WithEnablePending_EachReportsOnce() {
+    let project = Project::new("flag", "", SOURCE);
+
+    let output = project.run(&["check", "--enable-pending"]);
+
+    let text = stdout(&output);
+    for id in NORMS {
+        assert_eq!(count(&text, id), 1, "{id}: {text}");
+    }
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn stdlibNorms_WithPendingNormsDisabled_ReportNothing() {
+    let project = Project::new("disable", "pending_norms = \"disable\"\n", SOURCE);
+
+    let output = project.regula().arg("check").output().unwrap();
+
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    for id in NORMS {
+        assert_eq!(count(&text, id), 0, "{id}: {text}");
+    }
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("pending norms are off"));
+}
+
+#[test]
+fn stdlibNorms_WithOneNormEnabledInTheConfig_ReportOnlyThatNorm() {
+    for enabled in NORMS {
+        let project = Project::new("table", &format!("[norms.{enabled}]\nenabled = true\n"), SOURCE);
+
+        let output = project.regula().arg("check").output().unwrap();
+
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        for id in NORMS {
+            assert_eq!(count(&text, id), usize::from(id == enabled), "{enabled} / {id}: {text}");
+        }
+    }
+}
+
+#[test]
+fn stdlibNorms_WithOnlyOrExcept_FollowTheSelection() {
+    let project = Project::new("select", "", SOURCE);
+
+    let only = stdout(&project.run(&["check", "--only", "string-count-in-loop"]));
+    assert_eq!(count(&only, "string-count-in-loop"), 1, "{only}");
+    assert_eq!(only.matches("warning[").count(), 1, "{only}");
+
+    let except = stdout(&project.run(&["check", "--enable-pending", "--except", "string-count-in-loop"]));
+    assert_eq!(count(&except, "string-count-in-loop"), 0, "{except}");
+    assert_eq!(count(&except, "concatenation-reassignment"), 1, "{except}");
+}
+
+#[test]
+fn stdlibNorms_WhenEnabled_LeaveTheFindingsOfEveryOtherNormUnchanged() {
+    let source = "import Foundation
+
+final class Store {
+  var text = \"\"
+  func run(_ value: Any?) {
+    let a = value as! Int
+    print(a)
+    text = text + \"x\"
+  }
+}
+";
+    let project = Project::new("others", "", source);
+    let findings = |text: String| -> Vec<String> {
+        text.lines().filter(|line| line.contains("warning[") || line.contains("error[")).map(str::to_string).collect()
+    };
+    let before = findings(stdout(&project.run(&["check"])));
+
+    let after = findings(stdout(&project.run(&["check", "--enable-pending"])));
+
+    let kept: Vec<String> =
+        after.iter().filter(|line| !line.contains("[concatenation-reassignment]")).cloned().collect();
+    assert!(!before.is_empty());
+    assert_eq!(kept, before);
+    assert_eq!(after.len(), before.len() + 1);
+}
+
+#[test]
+fn stdlibNorms_WithTheJsonFormat_CarryMessageLocationAndFix() {
+    let project = Project::new("json", "", "var s = \"\"\ns = s + \"x\"\n");
+
+    let json = stdout(&project.run(&["check", "--enable-pending", "--format", "json"]));
+
+    assert!(json.contains("\"norm\":\"concatenation-reassignment\""), "{json}");
+    assert!(json.contains("\"line\":2"), "{json}");
+    assert!(json.contains("Append with `+=` instead of reassigning `s`"), "{json}");
+}
+
+#[test]
+fn stdlibNorms_FixingConcatenation_IsExactAndIdempotentAndKeepsComments() {
+    let source = "var s = \"\"
+var items: [Int] = []
+
+func f(_ x: String, _ more: [Int]) {
+  // before
+  s = s + x // after
+  items = items + more
+  s = /* kept */ s + x
+}
+";
+    let project = Project::new("fix", "", source);
+
+    project.run(&["fix", "--enable-pending"]);
+    let once = project.read("Log.swift");
+    project.run(&["fix", "--enable-pending"]);
+    let twice = project.read("Log.swift");
+
+    assert_eq!(
+        once,
+        "var s = \"\"
+var items: [Int] = []
+
+func f(_ x: String, _ more: [Int]) {
+  // before
+  s += x // after
+  items += more
+  s = /* kept */ s + x
+}
+"
+    );
+    assert_eq!(twice, once);
+}
+
+#[test]
+fn stdlibNorms_FixWithoutPending_LeavesTheFileAlone() {
+    let project = Project::new("fix-off", "", "var s = \"\"\ns = s + \"x\"\n");
+
+    project.regula().arg("fix").output().unwrap();
+
+    assert_eq!(project.read("Log.swift"), "var s = \"\"\ns = s + \"x\"\n");
+}
+
+#[test]
+fn stdlibNorms_WithTypeFactsInAnotherFile_ReportNothing() {
+    let project = Project::new(
+        "cross",
+        "",
+        "extension Store {\n  func add(_ x: String) {\n    text = text + x\n    while !queue.isEmpty { queue.removeFirst() }\n    while i < text.count { i += 1 }\n    var v = groups[\"a\"] ?? []\n    v.append(1)\n    groups[\"a\"] = v\n  }\n}\n",
+    );
+    project.write(
+        "Store.swift",
+        "final class Store {\n  var text = \"\"\n  var queue: [Int] = []\n  var groups: [String: [Int]] = [:]\n  var i = 0\n}\n",
+    );
+
+    let text = stdout(&project.run(&["check", "--enable-pending"]));
+
+    for id in NORMS {
+        assert_eq!(count(&text, id), 0, "{id}: {text}");
+    }
+}
+
+#[test]
+fn stdlibNorms_WithAPlusOperatorDeclaredInAnotherFile_ConcatenationReportsNothing() {
+    let project = Project::new("operator", "", "var s = \"\"\nfunc f(_ x: String) {\n  s = s + x\n}\n");
+    project.write("Plus.swift", "func + (a: String, b: String) -> String { a }\n");
+
+    let text = stdout(&project.run(&["check", "--enable-pending"]));
+
+    assert_eq!(count(&text, "concatenation-reassignment"), 0, "{text}");
+}
+
+#[test]
+fn stdlibNorms_WithATypeOfTheSameNameInAnotherFile_ReportNothing() {
+    let project = Project::new(
+        "shadow",
+        "",
+        "var rows: Array = Array()\nfunc f(_ x: Array) {\n  rows = rows + x\n  while ready { rows.removeFirst() }\n}\n",
+    );
+    project.write("Array.swift", "struct Array {}\n");
+
+    let text = stdout(&project.run(&["check", "--enable-pending"]));
+
+    for id in NORMS {
+        assert_eq!(count(&text, id), 0, "{id}: {text}");
+    }
+}
+
+#[test]
+fn stdlibNorms_WithTestFilesAndGeneratedCode_ReportTheLoopsTheyContain() {
+    let project = Project::new("tests", "", "import XCTest\n");
+    project.write(
+        "LogTests.swift",
+        "import XCTest\nfinal class LogTests: XCTestCase {\n  func testQueue() {\n    var q = [1, 2, 3]\n    while !q.isEmpty { XCTAssertEqual(q.removeFirst(), 1) }\n  }\n}\n",
+    );
+
+    let text = stdout(&project.run(&["check", "--enable-pending", "--only", "array-remove-first-in-loop"]));
+
+    assert_eq!(count(&text, "array-remove-first-in-loop"), 1, "{text}");
+}
+
+#[test]
+fn stdlibNorms_WithASuppressionComment_HideTheFinding() {
+    let source = "var s = \"\"\nfunc f(_ x: String) {\n  // regula:disable-next-line concatenation-reassignment -- measured at n = 3\n  s = s + x\n}\n";
+    let project = Project::new("suppress", "", source);
+
+    let text = stdout(&project.run(&["check", "--enable-pending", "--only", "concatenation-reassignment"]));
+
+    assert_eq!(count(&text, "concatenation-reassignment"), 0, "{text}");
+}
+
+#[test]
+fn stdlibNorms_WithManyFilesAndJobs_PrintTheSameOutput() {
+    let project = Project::new("jobs", "", SOURCE);
+    for index in 0..12 {
+        project.write(&format!("Sources/File{index}.swift"), SOURCE);
+    }
+
+    let one = stdout(&project.run(&["check", "--enable-pending", "--jobs", "1"]));
+    let many = stdout(&project.run(&["check", "--enable-pending", "--jobs", "8"]));
+
+    assert_eq!(one, many);
+    assert_eq!(count(&one, "string-count-in-loop"), 13);
+}

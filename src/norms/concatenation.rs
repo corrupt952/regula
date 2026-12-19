@@ -41,11 +41,13 @@ impl Norm for ConcatenationReassignment {
             {
                 continue;
             }
-            if !reference(file, target).is_some_and(|(nominal, declared_at)| {
-                CONCATENATED_TYPES.contains(&nominal) && (matches!(nominal, "String" | "Substring") || declared_at == 0)
-            }) {
+            let Some(nominal) = reference(file, target).and_then(|(nominal, declared_at)| {
+                (CONCATENATED_TYPES.contains(&nominal)
+                    && (matches!(nominal, "String" | "Substring") || declared_at == 0))
+                    .then_some(nominal)
+            }) else {
                 continue;
-            }
+            };
             let (start, target_end) = node_range(file, target);
             let (right_start, end) = node_range(file, right);
             let message = format!(
@@ -58,8 +60,10 @@ impl Norm for ConcatenationReassignment {
                 let fix = vec![Edit { start: target_end, end: right_start, text: " += ".to_string() }];
                 reporter.report_with_fix(start, end, message, fix);
             }
-            reporter
-                .unless(Query::Either(Box::new(Query::Global("+".to_string())), Box::new(Query::DeclaresMember("+"))));
+            reporter.unless(Query::Either(
+                Box::new(Query::Either(Box::new(Query::Global("+".to_string())), Box::new(Query::DeclaresMember("+")))),
+                Box::new(Query::DeclaresType(nominal.to_string())),
+            ));
         }
         Ok(())
     }
@@ -217,6 +221,215 @@ mod tests {
         assert_eq!(
             crate::engine::apply(source, &edits.iter().collect::<Vec<_>>()),
             "var s = \"\"\ns += \"x\" // tail\n"
+        );
+    }
+
+    fn reports(source: &str) -> Vec<(String, String)> {
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(ConcatenationReassignment.id(), Severity::Warning);
+        ConcatenationReassignment.check(&file, &Options::default(), &mut reporter).unwrap();
+        reporter
+            .findings
+            .iter()
+            .map(|finding| (source[finding.start..finding.end].to_string(), finding.message.clone()))
+            .collect()
+    }
+
+    fn fixed(source: &str) -> String {
+        let (_, edits) = findings(source);
+        crate::engine::apply(source, &edits.iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn concatenationReassignment_WithEachForm_ReportsTheStatementWithExactMessage() {
+        let source = "final class Log {\n  var text = \"\"\n  var rows: [Int] = []\n  func add(_ line: String, _ more: [Int]) {\n    text = text + line\n    self.rows = self.rows + more\n  }\n}\nvar total = \"\"\nfunc g() {\n  var local: String = \"\"\n  total = total + local\n  local = local + \"x\"\n}\n";
+        let found = reports(source);
+        assert_eq!(
+            found,
+            vec![
+                (
+                    "text = text + line".to_string(),
+                    "Append with `+=` instead of reassigning `text`; `a = a + b` copies `a` before storing the result."
+                        .to_string()
+                ),
+                (
+                    "self.rows = self.rows + more".to_string(),
+                    "Append with `+=` instead of reassigning `self.rows`; `a = a + b` copies `a` before storing the result."
+                        .to_string()
+                ),
+                (
+                    "total = total + local".to_string(),
+                    "Append with `+=` instead of reassigning `total`; `a = a + b` copies `a` before storing the result."
+                        .to_string()
+                ),
+                (
+                    "local = local + \"x\"".to_string(),
+                    "Append with `+=` instead of reassigning `local`; `a = a + b` copies `a` before storing the result."
+                        .to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn concatenationReassignment_WithEveryDeclarationKind_ReportsStoredPropertiesAndLocalStrings() {
+        for source in [
+            "struct S {\n  var text = \"\"\n  mutating func f(_ x: String) { text = text + x }\n}",
+            "actor A {\n  var text = \"\"\n  func f(_ x: String) { text = text + x }\n}",
+            "enum E {\n  static var text = \"\"\n  static func f(_ x: String) { text = text + x }\n}",
+            "final class A {\n  private(set) var text = \"\"\n  func f(_ x: String) { text = text + x }\n}",
+            "final class A {\n  @Published var text = \"\"\n  func f(_ x: String) { text = text + x }\n}",
+            "final class A {\n  var text = \"\" {\n    didSet { use(text) }\n  }\n  func f(_ x: String) { text = text + x }\n}",
+            "final class A {\n  var chunks = [Int]()\n  func f(_ x: [Int]) { chunks = chunks + x }\n}",
+            "final class A {\n  var chunks: Array<Int> = []\n  func f(_ x: [Int]) { chunks = chunks + x }\n}",
+            "final class A {\n  var chunks: ArraySlice<Int> = []\n  func f(_ x: ArraySlice<Int>) { chunks = chunks + x }\n}",
+            "final class A {\n  var payload = Data()\n  func f(_ x: Data) { payload = payload + x }\n}",
+            "struct S {\n  var text = \"\"\n}\nextension S {\n  mutating func f(_ x: String) { text = text + x }\n}",
+            "final class A {\n  var text = \"\"\n  func f(_ xs: [String]) {\n    xs.forEach { text = text + $0 }\n  }\n}",
+            "final class A {\n  var text = \"\"\n  func f(_ x: String) {\n    Task { @MainActor in\n      self.text = self.text + x\n    }\n  }\n}",
+            "func f(_ x: String, _ log: inout String) {\n  log = log + x\n}",
+            "func f(_ x: String) {\n  var text = String()\n  for _ in 0..<3 { text = text + x }\n}",
+            "func f(_ x: String) {\n  var text = String(repeating: \"a\", count: 3)\n  text = text + x\n}",
+            "func f(_ x: String) {\n  var text = \"a\\(x)\"\n  text = text + \"\\(x)\"\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = text + (x.isEmpty ? \"a\" : \"b\")\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = text + x.uppercased()\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text =\n    text\n    + x\n}",
+        ] {
+            assert_eq!(findings(source).0, 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithLookAlikes_ReportsNothing() {
+        for source in [
+            "struct A { var text = \"\" }\nstruct B {\n  var text = Text()\n  mutating func f(_ x: Text) { text = text + x }\n}",
+            "struct A { var rows: [Int] = [] }\nstruct B {\n  var rows = Matrix()\n  mutating func f(_ x: Matrix) { rows = rows + x }\n}",
+            "final class A {\n  var text = \"\"\n  func f(_ other: A, _ x: String) { other.text = other.text + x }\n}",
+            "final class A {\n  var text = \"\"\n  var next: A?\n  func f(_ x: String) { self.next?.text = self.next?.text + x }\n}",
+            "final class A {\n  var text = \"\"\n  func f(_ x: String) { self.text = text + x }\n}",
+            "final class A {\n  var text = \"\"\n  func f(_ x: String) { text = self.text + x }\n}",
+            "final class A {\n  var text: String? = nil\n  func f(_ x: String) { text = text + x }\n}",
+            "final class A {\n  var text: String!\n  func f(_ x: String) { text = text + x }\n}",
+            "final class A {\n  var rows: [Int]? = nil\n  func f(_ x: [Int]) { rows = rows + x }\n}",
+            "final class A {\n  var rows: Set<Int> = []\n  func f(_ x: Set<Int>) { rows = rows + x }\n}",
+            "final class A {\n  var rows: [String: Int] = [:]\n  func f(_ x: [String: Int]) { rows = rows + x }\n}",
+            "final class A {\n  var text = \"\"\n  func f(_ text: Int) { var text = text; text = text + 1 }\n}",
+            "final class A {\n  var text = \"\"\n  func f() { let text = 3; var t = text; t = t + 1 }\n}",
+            "func f(_ x: Int?) {\n  var text = \"\"\n  if var text = x { text = text + 1 }\n}",
+            "func f(_ x: Int?) {\n  var text = \"\"\n  guard var text = x else { return }\n  text = text + 1\n}",
+            "func f(_ x: Int?) {\n  var text = \"\"\n  switch x { case .some(var text): text = text + 1 default: break }\n}",
+            "func f() {\n  var text = \"\"\n  let g = { (text: Int) -> Int in\n    var text = text\n    text = text + 1\n    return text\n  }\n}",
+            "func f(_ xs: [Int]) {\n  var text = \"\"\n  for text in xs {\n    var t = text\n    t = t + 1\n  }\n}",
+            "func f(_ x: Int) {\n  var text = \"\"\n  func inner() {\n    var text = 0\n    text = text + x\n  }\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = text + x + x\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = x + text\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = (text + x)\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = text + x ?? \"\"\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text += x\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = text &+ x\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = text.appending(x)\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text == text + x\n}",
+            "func f(_ xs: [String]) {\n  var text = \"\"\n  text[0] = text[0] + \"x\"\n}",
+            "func f(_ xs: inout [String]) {\n  xs[0] = xs[0] + \"x\"\n}",
+            "func f(_ xs: inout [Int], _ ys: [Int]) {\n  xs = xs + ys\n}",
+            "func f() {\n  var count = 0\n  count = count + 1\n  var ratio = 0.5\n  ratio = ratio + 0.25\n}",
+            "func f() {\n  var parts = [String]()\n  parts = parts + [\"a\"]\n}",
+            "func f(_ a: [Int], _ b: [Int]) {\n  var all = a\n  all = all + b\n}",
+            "func f(_ x: String) {\n  var text = make()\n  text = text + x\n}",
+            "func f(_ x: String) {\n  var text = other.text\n  text = text + x\n}",
+            "func f(_ x: String) {\n  let text = \"a\"\n  let note = \"text = text + x\"\n  // text = text + x\n  /* text = text + x */\n  use(note, text)\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  let note = \"\"\"\n  text = text + x\n  \"\"\"\n  use(note)\n}",
+            "func f(_ x: String) {\n  var text = \"\"\n  text = \"\\(text + x)\"\n}",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithSwiftConstructs_ReportsOnlyTheMatchingStatement() {
+        let conditional = "var text = \"\"\nfunc f(_ x: String) {\n#if os(macOS)\n  text = text + x\n#else\n  text = text + x\n#endif\n}\n";
+        assert_eq!(findings(conditional).0, 2);
+        let nested = "var text = \"\"\nfunc f(_ x: String) {\n  func inner() {\n    text = text + x\n  }\n  let closure = { text = text + x }\n  defer { text = text + x }\n}\n";
+        assert_eq!(findings(nested).0, 3);
+        let builder = "final class A {\n  var text = \"\"\n  @ViewBuilder var body: some View {\n    Button(\"a\") { text = text + \"x\" }\n  }\n}\n";
+        assert_eq!(findings(builder).0, 1);
+        let test_case = "import XCTest\nfinal class T: XCTestCase {\n  var text = \"\"\n  func testA() {\n    text = text + \"x\"\n    XCTAssertEqual(text, \"x\")\n  }\n}\n";
+        assert_eq!(findings(test_case).0, 1);
+        let generic = "struct Box<T> {\n  var text = \"\"\n  var items: [T] = []\n  mutating func f(_ x: String, _ y: [T]) {\n    text = text + x\n    items = items + y\n  }\n}\n";
+        assert_eq!(findings(generic).0, 2);
+        let tuple =
+            "func f(_ x: String) {\n  var (text, other) = (\"\", \"\")\n  text = text + x\n  other = other + x\n}\n";
+        assert_eq!(findings(tuple).0, 2);
+        let generic_property =
+            "struct Box<T> {\n  var items: T\n  mutating func f(_ y: T) {\n    items = items + y\n  }\n}\n";
+        assert_eq!(findings(generic_property).0, 0);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithUserDefinedTypesOfTheSameName_ReportsNothing() {
+        for source in [
+            "struct Data { var bytes = 0 }\nvar payload = Data()\nfunc f(_ x: Data) { payload = payload + x }",
+            "struct Substring {}\nvar text: Substring = Substring()\nfunc f(_ x: Substring) { text = text + x }",
+            "class Array {}\nfinal class A {\n  var rows: Array = Array()\n  func f(_ x: Array) { rows = rows + x }\n}",
+            "typealias String = Int\nvar text: String = 0\nfunc f(_ x: String) { text = text + x }",
+            "enum Wrapper {\n  struct String {}\n}\nvar text = \"\"\nfunc f(_ x: Int) { text = text + \"x\" }",
+            "extension String {\n  static func + (lhs: String, rhs: Int) -> String { lhs }\n}\nvar text = \"\"\nfunc f() { text = text + 1 }",
+            "struct Path {\n  static func + (a: Path, b: Path) -> Path { a }\n}\nvar text = \"\"\nfunc f(_ x: String) { text = text + x }",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithFixes_RewritesOnlyTheOperator() {
+        for (source, expected) in [
+            ("var s = \"\"\ns = s + \"x\"\n", "var s = \"\"\ns += \"x\"\n"),
+            ("var s = \"\"\ns=s+\"x\"\n", "var s = \"\"\ns += \"x\"\n"),
+            ("var s = \"\"\ns   =   s   +   \"x\"\n", "var s = \"\"\ns += \"x\"\n"),
+            ("var s = \"\"\ns =\n  s +\n  \"x\"\n", "var s = \"\"\ns += \"x\"\n"),
+            ("var s = \"\"\ns = s + \"x\" // keep\n", "var s = \"\"\ns += \"x\" // keep\n"),
+            ("var s = \"\"\n// before\ns = s + \"x\"\n", "var s = \"\"\n// before\ns += \"x\"\n"),
+            ("var s = \"\"\ns = s + f(\n  \"x\",\n  \"y\"\n)\n", "var s = \"\"\ns += f(\n  \"x\",\n  \"y\"\n)\n"),
+            ("var s = \"\"\nlet r = { s = s + \"x\" }\n", "var s = \"\"\nlet r = { s += \"x\" }\n"),
+            (
+                "final class A {\n  var s = \"\"\n  func f() {\n    self.s = self.s + \"x\"\n  }\n}\n",
+                "final class A {\n  var s = \"\"\n  func f() {\n    self.s += \"x\"\n  }\n}\n",
+            ),
+            ("var s = \"\"\ns = s + \"a\\(s)\"\n", "var s = \"\"\ns += \"a\\(s)\"\n"),
+            ("var s = \"\"\ns = s + (c ? \"a\" : \"b\")\n", "var s = \"\"\ns += (c ? \"a\" : \"b\")\n"),
+            ("var a = [1]\na = a + [2]\n", "var a = [1]\na += [2]\n"),
+        ] {
+            assert_eq!(fixed(source), expected, "{source}");
+            assert_eq!(fixed(expected), expected, "idempotent {expected}");
+            assert_eq!(findings(expected).0, 0, "{expected}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAnyCommentInsideTheStatement_KeepsTheCommentAndDropsTheFix() {
+        for source in [
+            "var s = \"\"\ns = /* a */ s + \"x\"\n",
+            "var s = \"\"\ns /* a */ = s + \"x\"\n",
+            "var s = \"\"\ns = s /* a */ + \"x\"\n",
+            "var s = \"\"\ns = s + /* a */ \"x\"\n",
+            "var s = \"\"\ns = s // a\n  + \"x\"\n",
+            "var s = \"\"\ns = // a\n  s + \"x\"\n",
+        ] {
+            let (count, edits) = findings(source);
+            assert_eq!(count, 1, "{source}");
+            assert!(edits.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithFixedOutput_ComparesEqualToTheWrittenForm() {
+        let source = "var s = \"\"\nvar a = [Int]()\ns = s + \"x\"\na = a + [1]\n";
+        let (count, edits) = findings(source);
+        assert_eq!(count, 2);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(
+            crate::engine::apply(source, &edits.iter().collect::<Vec<_>>()),
+            "var s = \"\"\nvar a = [Int]()\ns += \"x\"\na += [1]\n"
         );
     }
 

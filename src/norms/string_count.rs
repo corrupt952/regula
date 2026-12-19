@@ -1,9 +1,12 @@
+use std::collections::{HashMap, HashSet};
+
 use super::nodes::{code_in, node_range, node_text};
 use super::references::reference;
 use super::safety::{inside_loop_in_same_scope, is_iterated_sequence};
 use super::strings;
+use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
-use crate::syntax::{NodeKind, SourceFile};
+use crate::syntax::{DeclKind, NodeKind, SourceFile};
 
 const MUTATING: &[&str] = &[
     "append",
@@ -34,6 +37,7 @@ impl Norm for StringCountInLoop {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
+        let mut changed: HashMap<(usize, &str), bool> = HashMap::new();
         for access in syntax.of_kind(NodeKind::MemberAccessExpr) {
             let parts = syntax.children(access);
             let Some(receiver) = parts.first().filter(|_| parts.len() == 1) else { continue };
@@ -51,7 +55,12 @@ impl Norm for StringCountInLoop {
             if node_range(file, inner).0 < declared_at || compared_with_zero(file, access) {
                 continue;
             }
-            if changes(file, inner, node_text(file, receiver).trim()) {
+            let name = node_text(file, receiver).trim();
+            let loop_range = node_range(file, inner);
+            let changed_here = *changed
+                .entry((inner, name))
+                .or_insert_with(|| changes(file, loop_range, name) || changed_by_calls(file, loop_range, name));
+            if changed_here {
                 continue;
             }
             let (start, end) = node_range(file, access);
@@ -60,6 +69,7 @@ impl Norm for StringCountInLoop {
                 end,
                 "`String.count` walks every character; reading it on each pass is O(n) each time. Read it once before the loop.",
             );
+            reporter.unless(Query::DeclaresType(nominal.to_string()));
         }
         Ok(())
     }
@@ -85,6 +95,7 @@ impl Norm for StringCountInLoop {
                 "struct Text {\n  var count = 0\n}\nfunc f(_ text: Text) {\n  while text.count < 3 {\n    step()\n  }\n}",
                 "func f(_ text: String) {\n  while ready {\n    use(text.count())\n  }\n}",
                 "func f() {\n  while ready {\n    use(\"text.count\")\n  }\n}",
+                "final class Buffer {\n  var text = \"\"\n  func fill() { text.append(\"x\") }\n  func run() {\n    while text.count < 10 { fill() }\n  }\n}",
             ]),
             invalid: strings(&[
                 "func f(_ text: String) {\n  var i = 0\n  while i < text.count {\n    i += 1\n  }\n}",
@@ -134,8 +145,7 @@ fn compared_with_zero(file: &SourceFile, count: usize) -> bool {
     clippy::disallowed_methods,
     reason = "a token ending in `=` is Swift's assignment operator, which the comparison operators are excluded from by name"
 )]
-fn changes(file: &SourceFile, region: usize, name: &str) -> bool {
-    let (start, end) = node_range(file, region);
+fn changes(file: &SourceFile, (start, end): (usize, usize), name: &str) -> bool {
     let code = code_in(file, start, end);
     let text = |at: usize| code.get(at).map(|&token| file.token_text(token));
     let words: Vec<&str> = name.rsplit('.').take(1).collect();
@@ -154,6 +164,52 @@ fn changes(file: &SourceFile, region: usize, name: &str) -> bool {
     })
 }
 
+fn changed_by_calls(file: &SourceFile, region: (usize, usize), name: &str) -> bool {
+    let word = name.rsplit('.').next().unwrap_or(name).trim();
+    let mut pending = called_in(file, region);
+    let mut seen: HashSet<&str> = HashSet::new();
+    while let Some(callee) = pending.pop() {
+        if !seen.insert(callee) {
+            continue;
+        }
+        for decl in file.decls.iter().filter(|decl| decl.name.as_deref() == Some(callee)) {
+            let source = match decl.kind {
+                DeclKind::Func => decl.body,
+                DeclKind::Var | DeclKind::Let => decl.value,
+                _ => None,
+            };
+            let Some((open, close)) = source else { continue };
+            let body = (file.tokens[open].start(), file.tokens[close].end());
+            if changes(file, body, word) {
+                return true;
+            }
+            pending.extend(called_in(file, body));
+        }
+    }
+    false
+}
+
+fn called_in(file: &SourceFile, (start, end): (usize, usize)) -> Vec<&str> {
+    let syntax = &file.syntax;
+    syntax
+        .of_kind(NodeKind::FunctionCallExpr)
+        .filter(|&call| (start..end).contains(&(syntax.nodes[call].start as usize)))
+        .filter_map(|call| {
+            let callee = syntax.children(call).first()?;
+            match syntax.kind(callee) {
+                NodeKind::DeclReferenceExpr => Some(node_text(file, callee).trim()),
+                NodeKind::MemberAccessExpr => {
+                    let base = syntax.children(callee).first()?;
+                    let own =
+                        syntax.kind(base) == NodeKind::DeclReferenceExpr && node_text(file, base).trim() == "self";
+                    own.then(|| node_text(file, callee).rsplit('.').next().map(str::trim)).flatten()
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
 mod tests {
@@ -169,6 +225,193 @@ mod tests {
 
     fn in_loop(body: &str) -> String {
         format!("func f(_ s: inout String, _ t: String) {{\n  while ready {{\n    {body}\n  }}\n}}\n")
+    }
+
+    fn reported(source: &str) -> Vec<(String, String)> {
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(StringCountInLoop.id(), Severity::Warning);
+        StringCountInLoop.check(&file, &Options::default(), &mut reporter).unwrap();
+        reporter
+            .findings
+            .iter()
+            .map(|finding| (source[finding.start..finding.end].to_string(), finding.message.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn stringCountInLoop_WithEachLoopKind_ReportsTheCountWithExactMessage() {
+        let message = "`String.count` walks every character; reading it on each pass is O(n) each time. Read it once before the loop.";
+        for (source, slice) in [
+            ("func f(_ t: String) {\n  var i = 0\n  while i < t.count { i += 1 }\n}", "t.count"),
+            ("func f(_ t: String) {\n  var i = 0\n  repeat { i += 1 } while i < t.count\n}", "t.count"),
+            ("func f(_ t: String) {\n  for i in 0..<3 { use(i + t.count) }\n}", "t.count"),
+            ("func f(_ t: String, _ xs: [Int]) {\n  for x in xs where x < t.count { use(x) }\n}", "t.count"),
+            ("func f(_ t: String, _ xs: [Int]) {\n  xs.forEach { use($0 + t.count) }\n}", "t.count"),
+            ("func f(_ t: String, _ xs: [Int]) {\n  _ = xs.map { $0 + t.count }\n}", "t.count"),
+            ("func f(_ t: String, _ xs: [Int]) {\n  _ = xs.filter { $0 < t.count }\n}", "t.count"),
+            ("func f(_ t: String, _ xs: [Int]) {\n  _ = xs.reduce(0) { $0 + t.count }\n}", "t.count"),
+            ("func f(_ t: String) {\n  var i = 0\n  while i < t.count - 1 { i += 1 }\n}", "t.count"),
+            ("func f(_ t: String) {\n  var i = 0\n  while i < t.count, i > 0 { i += 1 }\n}", "t.count"),
+            ("func f(_ t: String) {\n  var i = 0\n  while let n = next(), n < t.count { i += 1 }\n}", "t.count"),
+            ("func f(_ t: Substring) {\n  var i = 0\n  while i < t.count { i += 1 }\n}", "t.count"),
+            ("func f() {\n  let t: String = read()\n  var i = 0\n  while i < t.count { i += 1 }\n}", "t.count"),
+            (
+                "func f() {\n  let t = String(repeating: \"a\", count: 3)\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+                "t.count",
+            ),
+            (
+                "final class A {\n  let text = \"\"\n  func f() {\n    var i = 0\n    while i < self.text.count { i += 1 }\n  }\n}",
+                "self.text.count",
+            ),
+            (
+                "actor A {\n  let text = \"\"\n  func f() {\n    var i = 0\n    while i < text.count { i += 1 }\n  }\n}",
+                "text.count",
+            ),
+            ("let text = \"\"\nfunc f() {\n  var i = 0\n  while i < text.count { i += 1 }\n}", "text.count"),
+            (
+                "func f(_ t: String) {\n  while ready {\n    for c in t { if c == \"a\" && t.count > 2 { use(c) } }\n  }\n}",
+                "t.count",
+            ),
+        ] {
+            let found = reported(source);
+            assert_eq!(found.len(), 1, "{source}");
+            assert_eq!(found[0], (slice.to_string(), message.to_string()), "{source}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithTheStringChangedThroughACall_ReportsNothing() {
+        for source in [
+            "final class A {\n  var buffer = \"\"\n  func fill() { buffer.append(\"x\") }\n  func run() { while buffer.count < 10 { fill() } }\n}",
+            "final class A {\n  var buffer = \"\"\n  func fill() { buffer += \"x\" }\n  func run() { while buffer.count < 10 { self.fill() } }\n}",
+            "final class A {\n  var buffer = \"\"\n  func fill() { buffer = buffer + \"x\" }\n  func more() { fill() }\n  func run() { while buffer.count < 10 { more() } }\n}",
+            "final class A {\n  var buffer = \"\"\n  func fill() { self.buffer.removeAll() }\n  func run() { while self.buffer.count < 10 { fill() } }\n}",
+            "final class A {\n  var buffer = \"\"\n  func fill() { fill() ; buffer.append(\"x\") }\n  func run() { while buffer.count < 10 { fill() } }\n}",
+            "func f() {\n  var s = \"\"\n  func add() { s += \"x\" }\n  while s.count < 3 { add() }\n}",
+            "func f() {\n  var s = \"\"\n  let add = { s += \"x\" }\n  while s.count < 3 { add() }\n}",
+            "var buffer = \"\"\nfunc fill() { buffer.append(\"x\") }\nfunc run() { while buffer.count < 10 { fill() } }",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithCallsThatLeaveTheStringAlone_StillReports() {
+        for source in [
+            "final class A {\n  var buffer = \"\"\n  func log() { print(1) }\n  func run() { while buffer.count < 10 { log() } }\n}",
+            "final class A {\n  var buffer = \"\"\n  func fill() { other.append(\"x\") }\n  func run() { while buffer.count < 10 { fill() } }\n}",
+            "final class A {\n  var buffer = \"\"\n  func run() { while buffer.count < 10 { delegate.fill() } }\n}",
+            "final class A {\n  var buffer = \"\"\n  func run() { while buffer.count < 10 { unknown() } }\n}",
+        ] {
+            assert_eq!(count(source), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithLookAlikes_ReportsNothing() {
+        for source in [
+            "func f(_ t: [String]) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "func f(_ t: Set<String>) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "func f(_ t: [String: Int]) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "func f(_ t: Data) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < t.utf8.count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < t.utf16.count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < t.unicodeScalars.count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < t.components(separatedBy: \",\").count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < t.split(separator: \",\").count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < t.lines.count { i += 1 }\n}",
+            "func f(_ t: String?) {\n  var i = 0\n  while i < (t?.count ?? 0) { i += 1 }\n}",
+            "func f(_ t: String!) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < t.count() { i += 1 }\n}",
+            "func f(_ t: String) {\n  let count = t.count\n  var i = 0\n  while i < count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < other.text.count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < make().count { i += 1 }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < \"abc\".count { i += 1 }\n}",
+            "struct Text { var count = 0 }\nfunc f(_ t: Text) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "protocol Sized { var count: Int { get } }\nfunc f(_ t: some Sized) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "func f<T: Collection>(_ t: T) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "typealias String = [Int]\nfunc f(_ t: String) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "func f() {\n  var i = 0\n  while i < 3 {\n    let t = \"abc\"\n    use(t.count)\n    i += 1\n  }\n}",
+            "func f(_ t: String) {\n  for c in t { use(c) }\n  for i in 0..<t.count { use(i) }\n  for i in stride(from: 0, to: t.count, by: 2) { use(i) }\n  for i in (0..<t.count).reversed() { use(i) }\n}",
+            "func f(_ t: String) -> Int {\n  let n = t.count\n  return n\n}",
+            "func f(_ t: String) {\n  let a = t.count\n  let b = t.count\n  use(a, b)\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < 3 {\n    // t.count\n    /* t.count */\n    use(\"t.count \\(i)\")\n    i += 1\n  }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < 3 {\n    use(\"\"\"\n    t.count\n    \"\"\")\n    i += 1\n  }\n}",
+            "func f(_ t: String) {\n  let measure = { t.count }\n  let g = { () -> Int in\n    return t.count\n  }\n}",
+            "func f(_ t: String) {\n  var i = 0\n  while i < 3 {\n    func inner() -> Int { t.count }\n    i += 1\n  }\n}",
+            "func f(_ t: String) {\n  Task { use(t.count) }\n  DispatchQueue.main.async { use(t.count) }\n}",
+            "func f(_ t: String, _ xs: [Int]) {\n  _ = xs.lazy.map { $0 + t.count }\n  _ = xs.sorted { $0 < t.count }\n  _ = xs.first { $0 < t.count }\n}",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithTheStringChangedByTheLoop_ReportsNothing() {
+        for body in [
+            "s.append(contentsOf: t)",
+            "s.insert(contentsOf: t, at: s.endIndex)",
+            "s.removeFirst()",
+            "s.removeLast()",
+            "s.removeSubrange(s.startIndex..<s.endIndex)",
+            "s.replaceSubrange(s.startIndex..<s.endIndex, with: t)",
+            "s.removeAll(keepingCapacity: true)",
+            "s.popLast()",
+            "s += t",
+            "s = s + t",
+            "s = String(s.dropFirst())",
+            "swap(&s, &other)",
+            "mutate(&s)",
+            "self.s = t",
+            "s.reserveCapacity(10)",
+            "s.write(t)",
+        ] {
+            let source = format!(
+                "func f(_ s: inout String, _ t: String) {{\n  while ready {{\n    {body}\n    use(s.count)\n  }}\n}}\n"
+            );
+            assert_eq!(count(&source), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAnotherNameChanged_StillReports() {
+        for body in [
+            "other.append(\"x\")",
+            "other += t",
+            "other = s",
+            "swap(&other, &more)",
+            "use(s == t)",
+            "use(s.hasPrefix(t))",
+            "use(s.first)",
+            "let copy = s",
+            "var copy = s\n    copy.append(\"x\")",
+        ] {
+            let source = format!(
+                "func f(_ s: String, _ t: String, _ other: inout String, _ more: inout String) {{\n  while ready {{\n    {body}\n    use(s.count)\n  }}\n}}\n"
+            );
+            assert_eq!(count(&source), 1, "{body}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithNestedLoops_ChecksTheInnermostOne() {
+        let inner_changes =
+            "func f(_ s: inout String) {\n  while a {\n    while s.count < 3 {\n      s.append(\"x\")\n    }\n  }\n}\n";
+        assert_eq!(count(inner_changes), 0);
+        let outer_changes = "func f(_ s: inout String) {\n  while a {\n    s.append(\"x\")\n    for _ in 0..<3 {\n      use(s.count)\n    }\n  }\n}\n";
+        assert_eq!(count(outer_changes), 1);
+        let both_read =
+            "func f(_ s: String) {\n  while a {\n    use(s.count)\n    while b {\n      use(s.count)\n    }\n  }\n}\n";
+        assert_eq!(count(both_read), 2);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithManyReadsInOneLoop_StaysFast() {
+        let reads: String = (0..6000).map(|i| format!("    use(t.count + {i})\n")).collect();
+        let source = format!("func f(_ t: String) {{\n  while ready {{\n{reads}  }}\n}}\n");
+        let started = std::time::Instant::now();
+        assert_eq!(count(&source), 6000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
     }
 
     #[test]
