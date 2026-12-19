@@ -277,6 +277,23 @@ fn stdlibNorms_WithATypealiasOfTheSameNameInAnotherFile_ReportNothing() {
 }
 
 #[test]
+fn stdlibNorms_WithANeverFunctionInAnotherFile_ArrayRemovalReportsNothing() {
+    let project = Project::new(
+        "never",
+        "",
+        "final class Worker {\n  var queue: [Int] = []\n  func run() {\n    while ready {\n      queue.removeFirst()\n      stop()\n    }\n  }\n}\n",
+    );
+    project.write("Other.swift", "extension Worker {\n  func stop() {}\n}\n");
+    let before = stdout(&project.run(&["check", "--enable-pending", "--only", "array-remove-first-in-loop"]));
+    project.write("Other.swift", "extension Worker {\n  func stop() -> Never { fatalError(\"stopped\") }\n}\n");
+
+    let after = stdout(&project.run(&["check", "--enable-pending", "--only", "array-remove-first-in-loop"]));
+
+    assert_eq!(count(&before, "array-remove-first-in-loop"), 1, "{before}");
+    assert_eq!(count(&after, "array-remove-first-in-loop"), 0, "{after}");
+}
+
+#[test]
 fn stdlibNorms_WithAMethodThatChangesTheStringInAnotherFile_StringCountReportsNothing() {
     let source = "final class Buffer {\n  var text = \"\"\n  func run() {\n    while text.count < 10 {\n      fill()\n    }\n  }\n}\n";
     let project = Project::new("fill", "", source);

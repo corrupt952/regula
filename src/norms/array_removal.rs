@@ -1,8 +1,9 @@
-use super::control_flow::statements;
-use super::nodes::{node_range, node_text};
-use super::references::{declared_elsewhere, reference};
+use super::control_flow::{Diverging, statements};
+use super::nodes::{bare, node_range, node_text};
+use super::references::{declared_elsewhere, owner_path, reference};
 use super::safety::inside_loop_in_same_scope;
 use super::strings;
+use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
 
@@ -25,6 +26,7 @@ impl Norm for ArrayRemoveFirstInLoop {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
+        let diverging = Diverging::of(file);
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let parts = syntax.children(call);
             let Some(callee) = parts.first() else { continue };
@@ -43,7 +45,8 @@ impl Norm for ArrayRemoveFirstInLoop {
             if !inside_loop_in_same_scope(file, call) || !loop_outlives(file, call, declared_at) {
                 continue;
             }
-            if leaves_the_loop(file, call) {
+            let exit = leaves_the_loop(file, &diverging, call);
+            if matches!(exit, Exit::Leaves) {
                 continue;
             }
             let (start, end) = node_range(file, call);
@@ -55,6 +58,9 @@ impl Norm for ArrayRemoveFirstInLoop {
                 ),
             );
             reporter.unless(declared_elsewhere(nominal));
+            if let Exit::Unless(query) = exit {
+                reporter.unless(query);
+            }
         }
         Ok(())
     }
@@ -68,6 +74,7 @@ impl Norm for ArrayRemoveFirstInLoop {
                 "struct Line {\n  func removeFirst() {}\n}\nfunc f(_ line: Line) {\n  while ready {\n    line.removeFirst()\n  }\n}",
                 "func f(_ queue: inout [Int]) {\n  while !queue.isEmpty {\n    let first = queue.removeFirst()\n    return use(first)\n  }\n}",
                 "func f(_ queue: inout [Int]) {\n  for _ in 0..<3 {\n    if ready {\n      queue.removeFirst()\n      break\n    }\n  }\n}",
+                "func f(_ queue: inout [Int]) {\n  while ready {\n    queue.removeFirst()\n    fatalError(\"drained\")\n  }\n}",
                 "func f(_ rows: [[Int]]) {\n  for row in rows {\n    var copy = row\n    copy.removeFirst()\n    use(copy)\n  }\n}",
                 "func f(_ queue: inout [Int]) {\n  let drop = { queue.removeFirst() }\n  while ready {\n    register(drop)\n  }\n}",
                 "func f(_ queue: inout [Int]) {\n  while ready {\n    queue.remove(at: 1)\n    queue.insert(0, at: 1)\n  }\n}",
@@ -153,27 +160,74 @@ fn exits_the_loop(file: &SourceFile, exit: usize) -> bool {
     false
 }
 
-fn leaves_the_loop(file: &SourceFile, call: usize) -> bool {
+enum Exit {
+    Leaves,
+    Stays,
+    Unless(Query),
+}
+
+fn leaves_the_loop(file: &SourceFile, diverging: &Diverging, call: usize) -> Exit {
     let syntax = &file.syntax;
     let mut statement = call;
     while let Some(parent) = syntax.parent(statement) {
         if matches!(syntax.kind(parent), NodeKind::ReturnStmt | NodeKind::ThrowStmt) {
-            return exits_the_loop(file, parent);
+            return if exits_the_loop(file, parent) { Exit::Leaves } else { Exit::Stays };
         }
         if matches!(syntax.kind(parent), NodeKind::CodeBlock | NodeKind::SwitchCase | NodeKind::ClosureExpr) {
             let siblings = statements(file, parent);
-            return siblings
-                .iter()
-                .position(|&sibling| sibling == statement)
-                .and_then(|at| siblings.get(at + 1))
-                .is_some_and(|&next| {
-                    matches!(syntax.kind(next), NodeKind::BreakStmt | NodeKind::ReturnStmt | NodeKind::ThrowStmt)
-                        && exits_the_loop(file, next)
-                });
+            let next = siblings.iter().position(|&sibling| sibling == statement).and_then(|at| siblings.get(at + 1));
+            return next.map_or(Exit::Stays, |&next| after(file, diverging, next));
         }
         statement = parent;
     }
-    false
+    Exit::Stays
+}
+
+fn after(file: &SourceFile, diverging: &Diverging, next: usize) -> Exit {
+    let syntax = &file.syntax;
+    if matches!(syntax.kind(next), NodeKind::BreakStmt | NodeKind::ReturnStmt | NodeKind::ThrowStmt) {
+        return if exits_the_loop(file, next) { Exit::Leaves } else { Exit::Stays };
+    }
+    if diverging.ends(next) {
+        return Exit::Leaves;
+    }
+    let Some((name, own)) = own_callee(file, next) else { return Exit::Stays };
+    if diverging.never_returns(name) {
+        return Exit::Leaves;
+    }
+    if !diverging.unknown_here(name) {
+        return Exit::Stays;
+    }
+    let never = vec!["Never".to_string()];
+    let method = owner_path(file, node_range(file, next).0).map(|owner| Query::StoredOfType {
+        owner,
+        member: name.to_string(),
+        written: never.clone(),
+        if_unknown: None,
+    });
+    let function = (!own).then(|| Query::ReturnsType(name.to_string(), never));
+    match (function, method) {
+        (Some(function), Some(method)) => Exit::Unless(Query::Either(Box::new(function), Box::new(method))),
+        (Some(query), None) | (None, Some(query)) => Exit::Unless(query),
+        (None, None) => Exit::Stays,
+    }
+}
+
+fn own_callee(file: &SourceFile, call: usize) -> Option<(&str, bool)> {
+    let syntax = &file.syntax;
+    (syntax.kind(call) == NodeKind::FunctionCallExpr).then_some(())?;
+    let callee = syntax.children(call).first()?;
+    match syntax.kind(callee) {
+        NodeKind::DeclReferenceExpr => Some((bare(node_text(file, callee).trim()), false)),
+        NodeKind::MemberAccessExpr => {
+            let base = syntax.children(callee).first()?;
+            (syntax.kind(base) == NodeKind::DeclReferenceExpr && node_text(file, base).trim() == "self")
+                .then(|| node_text(file, callee).rsplit('.').next().map(str::trim))
+                .flatten()
+                .map(|name| (bare(name), true))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +432,64 @@ mod tests {
         assert_eq!(count(after_other), 1);
         let continued = "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    continue\n  }\n}\n";
         assert_eq!(count(continued), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithACallThatNeverReturnsDirectlyAfter_ReportsNothing() {
+        for exit in [
+            "fatalError(\"drained\")",
+            "fatalError()",
+            "preconditionFailure(\"drained\")",
+            "exit(1)",
+            "abort()",
+            "Swift.fatalError(\"drained\")",
+        ] {
+            assert_eq!(count(&in_loop(&format!("q.removeFirst()\n    {exit}"))), 0, "{exit}");
+        }
+        let declared = "func fail() -> Never { fatalError() }\nfunc f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    fail()\n  }\n}\n";
+        assert_eq!(count(declared), 0);
+        let method = "final class W {\n  var q: [Int] = []\n  func stop() -> Never { fatalError() }\n  func run() {\n    while ready {\n      q.removeFirst()\n      self.stop()\n    }\n  }\n}\n";
+        assert_eq!(count(method), 0);
+        let in_closure = "func f(_ q: inout [Int], _ xs: [Int]) {\n  xs.forEach { _ in\n    q.removeFirst()\n    fatalError()\n  }\n}\n";
+        assert_eq!(count(in_closure), 0);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithACallThatReturnsDirectlyAfter_Reports() {
+        for next in ["assertionFailure(\"drained\")", "use(q)", "print(\"x\")", "precondition(q.isEmpty)"] {
+            assert_eq!(count(&in_loop(&format!("q.removeFirst()\n    {next}"))), 1, "{next}");
+        }
+        let shadowed = "func fatalError(_ s: String) {}\nfunc f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    fatalError(\"x\")\n  }\n}\n";
+        assert_eq!(count(shadowed), 1);
+        let returning = "func fail() -> Int { 0 }\nfunc f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    fail()\n  }\n}\n";
+        assert_eq!(count(returning), 1);
+        let earlier = "func f(_ q: inout [Int]) {\n  while ready {\n    fatalError()\n    q.removeFirst()\n  }\n}\n";
+        assert_eq!(count(earlier), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithANeverFunctionInAnotherFile_FollowsItsReturnType() {
+        let caller = "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    fail()\n  }\n}\n";
+        for (other, expected) in [
+            ("func fail() -> Never { fatalError() }\n", 0),
+            ("func fail() -> Swift.Never { fatalError() }\n", 0),
+            ("func fail() {}\n", 1),
+            ("func other() -> Never { fatalError() }\n", 1),
+        ] {
+            let found = crate::module::settled(ArrayRemoveFirstInLoop, &[caller, other]);
+
+            assert_eq!(found[0].len(), expected, "{other}");
+        }
+        let method_caller = "final class Worker {\n  var queue: [Int] = []\n  func run() {\n    while ready {\n      queue.removeFirst()\n      stop()\n    }\n  }\n}\n";
+        for (other, expected) in [
+            ("extension Worker {\n  func stop() -> Never { fatalError() }\n}\n", 0),
+            ("extension Worker {\n  func stop() {}\n}\n", 1),
+            ("extension Other {\n  func stop() -> Never { fatalError() }\n}\n", 1),
+        ] {
+            let found = crate::module::settled(ArrayRemoveFirstInLoop, &[method_caller, other]);
+
+            assert_eq!(found[0].len(), expected, "{other}");
+        }
     }
 
     #[test]

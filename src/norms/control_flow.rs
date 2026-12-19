@@ -402,12 +402,15 @@ impl<'f> Diverging<'f> {
         Self { file, mentions_never: std::cell::OnceCell::new(), declared: std::cell::OnceCell::new() }
     }
 
+    pub(super) fn ends(&self, call: usize) -> bool {
+        self.callee(call).is_some_and(|name| self.never_returns(name))
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "a quick rejection: a file that never spells `Never` declares no function returning it, and the declarations decide"
     )]
-    pub(super) fn ends(&self, call: usize) -> bool {
-        let Some(name) = self.callee(call) else { return false };
+    pub(super) fn never_returns(&self, name: &str) -> bool {
         let file = self.file;
         let listed = NEVER_RETURNING.contains(&name);
         if !listed && !*self.mentions_never.get_or_init(|| file.text.contains("Never")) {
@@ -418,10 +421,13 @@ impl<'f> Diverging<'f> {
     }
 
     pub(super) fn declared_elsewhere(&self, call: usize) -> Option<String> {
-        let name = self.callee(call)?;
+        self.callee(call).filter(|name| self.unknown_here(name)).map(str::to_string)
+    }
+
+    pub(super) fn unknown_here(&self, name: &str) -> bool {
         let declared = self.declared.get_or_init(|| declared_functions(self.file));
         let here = declared.never.contains(&name) || declared.returning.contains(&name);
-        (!here && !NEVER_RETURNING.contains(&name)).then(|| name.to_string())
+        !here && !NEVER_RETURNING.contains(&name)
     }
 
     #[expect(clippy::disallowed_methods, reason = "`Swift.` qualifies a name with the standard library's module")]

@@ -82,6 +82,25 @@ fn origin(file: &SourceFile, node: usize) -> Option<(Origin<'_>, usize)> {
     }
 }
 
+pub(super) fn owner_path(file: &SourceFile, at: usize) -> Option<String> {
+    let mut current = super::lint::enclosing_decl(file, at)
+        .and_then(|decl| file.decls.iter().position(|candidate| std::ptr::eq(candidate, decl)));
+    while let Some(index) = current {
+        let decl = &file.decls[index];
+        if decl.kind.is_type() || decl.kind == DeclKind::Extension {
+            break;
+        }
+        current = decl.parent;
+    }
+    let mut names = Vec::new();
+    while let Some(index) = current {
+        names.push(file.decls[index].name.as_deref()?);
+        current = file.decls[index].parent;
+    }
+    names.reverse();
+    (!names.is_empty()).then(|| names.join("."))
+}
+
 fn property_of_enclosing_type(file: &SourceFile, name: &str, at: usize) -> Option<usize> {
     let mut owner = super::lint::enclosing_decl(file, at)
         .and_then(|decl| file.decls.iter().position(|candidate| std::ptr::eq(candidate, decl)));
