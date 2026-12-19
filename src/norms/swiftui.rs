@@ -1009,8 +1009,46 @@ fn written_url_argument(file: &SourceFile, argument: usize) -> bool {
     }
 }
 
+fn constant_text(file: &SourceFile, at: usize, written: &str) -> Option<String> {
+    let declared = match written.split_once('.') {
+        Some((qualifier, name)) => member_decl(file, at, Some(qualifier), name, false)?,
+        None => file.bindings().declared_by(written, at)?,
+    };
+    let decl = &file.decls[declared];
+    if decl.kind != SourceDeclKind::Let {
+        return None;
+    }
+    let name = decl.name.as_deref()?;
+    let value = file
+        .bound_of(decl)
+        .iter()
+        .find_map(|bound| if unquoted(file.token_text(bound.token)) == name { bound.value } else { None })?;
+    if file.syntax.kind(value) != NodeKind::StringLiteralExpr {
+        return None;
+    }
+    let text = node_text(file, value).trim_matches(['#', '"']);
+    text.match_indices("\\(").next().is_none().then(|| text.to_string())
+}
+
+fn leading_interpolation(text: &str) -> Option<(&str, &str)> {
+    if text.get(..2) != Some("\\(") {
+        return None;
+    }
+    let close = text.find(')')?;
+    Some((text.get(2..close)?.trim(), text.get(close + 1..)?))
+}
+
 fn http_literal(file: &SourceFile, node: usize) -> bool {
-    let text = node_text(file, node).trim_start_matches(['#', '"']);
+    let written = node_text(file, node).trim_start_matches(['#', '"']);
+    let resolved;
+    let text = match leading_interpolation(written) {
+        Some((name, rest)) => {
+            let Some(head) = constant_text(file, file.syntax.nodes[node].start as usize, name) else { return false };
+            resolved = format!("{head}{rest}");
+            resolved.as_str()
+        }
+        None => written,
+    };
     text.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
         || text.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
@@ -1030,27 +1068,130 @@ fn url_source(
         | NodeKind::LabeledExpr => {
             syntax.children(expression).exact().and_then(|[inner]| url_source(file, inner, through_names, source))
         }
-        NodeKind::FunctionCallExpr => source(file, expression),
+        NodeKind::FunctionCallExpr => source(file, expression)
+            .or_else(|| if through_names { url_function_result(file, expression, source) } else { None }),
         NodeKind::DeclReferenceExpr if through_names => {
             let name = unquoted(node_text(file, expression).trim());
             let declared = file.bindings().declared_by(name, syntax.nodes[expression].start as usize)?;
-            let decl = &file.decls[declared];
-            let constant = decl.kind == SourceDeclKind::Let
-                || decl.kind == SourceDeclKind::Var
-                    && decl.context == Context::CodeBody
-                    && !super::nodes::reassigned(file, declared, name);
-            if !constant {
+            url_property(file, declared, source)
+        }
+        NodeKind::MemberAccessExpr if through_names => {
+            let [base, dot, name] = file.code_of(expression) else { return None };
+            if file.code_text(*dot) != "." {
                 return None;
             }
-            file.bound_of(decl).iter().find_map(|bound| {
-                if unquoted(file.token_text(bound.token)) != name {
-                    return None;
-                }
-                bound.value.and_then(|value| url_source(file, value, false, source))
-            })
+            let at = syntax.nodes[expression].start as usize;
+            let declared = member_decl(file, at, Some(file.code_text(*base)), unquoted(file.code_text(*name)), false)?;
+            url_property(file, declared, source)
         }
         _ => None,
     }
+}
+
+fn url_property(
+    file: &SourceFile,
+    declared: usize,
+    source: fn(&SourceFile, usize) -> Option<&'static str>,
+) -> Option<&'static str> {
+    let decl = &file.decls[declared];
+    let name = decl.name.as_deref()?;
+    let constant = decl.kind == SourceDeclKind::Let
+        || decl.kind == SourceDeclKind::Var
+            && decl.context == Context::CodeBody
+            && !super::nodes::reassigned(file, declared, name);
+    if constant {
+        return file.bound_of(decl).iter().find_map(|bound| {
+            if unquoted(file.token_text(bound.token)) != name {
+                return None;
+            }
+            bound.value.and_then(|value| url_source(file, value, false, source))
+        });
+    }
+    if decl.kind == SourceDeclKind::Var && decl.computed {
+        let result = result_expression(file, declaration_node(file, declared)?)?;
+        return url_source(file, result, false, source);
+    }
+    None
+}
+
+fn url_function_result(
+    file: &SourceFile,
+    call: usize,
+    source: fn(&SourceFile, usize) -> Option<&'static str>,
+) -> Option<&'static str> {
+    let syntax = &file.syntax;
+    if call_arguments(file, call).is_some_and(|arguments| !syntax.children(arguments).is_empty())
+        || syntax
+            .children(call)
+            .into_iter()
+            .skip(1)
+            .any(|part| matches!(syntax.kind(part), NodeKind::TrailingClosure | NodeKind::ClosureExpr))
+    {
+        return None;
+    }
+    let callee = syntax.children(call).first()?;
+    let at = syntax.nodes[call].start as usize;
+    let declared = match syntax.kind(callee) {
+        NodeKind::DeclReferenceExpr => member_decl(file, at, None, unquoted(node_text(file, callee).trim()), true)?,
+        NodeKind::MemberAccessExpr => {
+            let [base, dot, name] = file.code_of(callee) else { return None };
+            if file.code_text(*dot) != "." {
+                return None;
+            }
+            member_decl(file, at, Some(file.code_text(*base)), unquoted(file.code_text(*name)), true)?
+        }
+        _ => return None,
+    };
+    if !parameter_labels(file, declared).is_empty() {
+        return None;
+    }
+    let result = result_expression(file, declaration_node(file, declared)?)?;
+    url_source(file, result, false, source)
+}
+
+fn member_decl(file: &SourceFile, at: usize, qualifier: Option<&str>, name: &str, function: bool) -> Option<usize> {
+    let type_name = match qualifier {
+        None | Some("self" | "Self") => enclosing_type(file, at).and_then(|owner| file.decls[owner].name.as_deref()),
+        Some(written) => Some(written),
+    };
+    file.decls.iter().position(|decl| {
+        let kind_fits = if function { decl.kind == SourceDeclKind::Func } else { decl.kind.is_property() };
+        decl.name.as_deref() == Some(name)
+            && kind_fits
+            && match decl.context {
+                Context::TypeBody => type_name.is_some_and(|written| {
+                    decl.parent.is_some_and(|parent| file.decls[parent].name.as_deref() == Some(written))
+                }),
+                Context::File => qualifier.is_none() && function,
+                Context::CodeBody => false,
+            }
+    })
+}
+
+fn declaration_node(file: &SourceFile, declared: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let keyword = file.tokens[file.decls[declared].keyword].start();
+    [DeclKind::Func, DeclKind::Var, DeclKind::Let]
+        .into_iter()
+        .flat_map(|kind| syntax.of_kind(NodeKind::Decl(kind)))
+        .filter(|&node| {
+            let span = syntax.nodes[node];
+            span.start as usize <= keyword && keyword < span.end as usize
+        })
+        .min_by_key(|&node| syntax.nodes[node].end - syntax.nodes[node].start)
+}
+
+fn result_expression(file: &SourceFile, declaration: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let body = [NodeKind::CodeBlock, NodeKind::AccessorBlock]
+        .into_iter()
+        .filter_map(|kind| syntax.of_kind_within(kind, declaration).next())
+        .min_by_key(|&block| syntax.nodes[block].start)?;
+    let [statement] = syntax.children(body).exact()?;
+    if syntax.kind(statement) == NodeKind::ReturnStmt {
+        return syntax.children(statement).exact().map(|[inner]| inner);
+    }
+    Some(statement)
 }
 
 fn first_argument_label(file: &SourceFile, call: usize) -> Option<&str> {
@@ -1690,7 +1831,7 @@ impl Norm for SyncReadOnMain {
         description: "Do not read with `Data(contentsOf:)`, `String(contentsOf:)`, `String(contentsOfFile:)`, `NSData(contentsOf:)` or the `contentsOf` and `contentsOfFile` initializers of `NSString`, `NSArray`, `NSDictionary`, `UIImage` and `NSImage` (also through a type alias) where the main thread runs it: a `View`'s `init`, stored property (`lazy` too) or closure-valued property initializer, or `body`, a `Button` action, an `.onAppear`, `.onChange`, `.onChanged`, `.onEnded`, `.onDisappear`, `.onTapGesture`, `.onLongPressGesture` or `.onSubmit` closure, a `DispatchQueue.main` closure, a `@MainActor` type or function, a helper method of the same type that such code calls, `viewDidLoad`, `viewWillAppear`, `tableView(_:cellForRowAt:)` or `collectionView(_:cellForItemAt:)`; the call blocks until the read finishes, and the interface hangs. A read of a URL written as an `http` or `https` literal is reported everywhere. Test files are left out by default",
         known_problems: &[
             "A read in a closure that is not one of the callbacks above, a content closure of a SwiftUI view such as a stack, `Form`, `Group`, `Section`, `ScrollView`, `Menu` or `Button`, the content closure of a project type whose initializer or memberwise `@ViewBuilder` stored property takes it, a content closure of `.overlay`, `.background`, `.toolbar`, `.sheet`, `.contextMenu` or a similar modifier, or a collection method such as `map` (a `lazy` one is skipped), goes unreported. The `View` protocol is `@MainActor` in the SwiftUICore interface, so a view builder closure runs on the main actor even when it is `@escaping`; a closure of a type from another package or of a type that no file declares with a `@ViewBuilder` parameter is not followed.",
-            "A URL that reaches the call through a property, a function result or an interpolated scheme is not followed to its `http` literal.",
+            "A URL that reaches the call through a property or a function declared in another file is not followed to its `http` literal.",
             "A helper method is matched to its callers by the name of its type, the method name and the argument labels, not by argument types, and a helper called only from an extension of a `@MainActor` type declared in another file is not followed.",
         ],
         references: &[
@@ -5609,6 +5750,37 @@ extension Row {
             assert_eq!(found[0].len(), 1, "{source}");
             assert!(found[0][0].message.starts_with("Do not read an `http` or `https` URL with `"), "{source}");
             assert!(found[0][0].message.ends_with("(contentsOf:)`; the call blocks its thread on the network. Fetch it with `URLSession` and await the data."), "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAnHttpUrlThroughAPropertyFunctionOrInterpolation_ReportsTheNetworkMessage() {
+        let literal = "URL(string: \"https://example.com/a.json\")!";
+        for source in [
+            format!("struct Loader {{\n  static let remote = {literal}\n  func load() {{ _ = try? Data(contentsOf: Self.remote) }}\n}}\n"),
+            format!("struct Loader {{\n  static let remote = {literal}\n  func load() {{ _ = try? Data(contentsOf: Loader.remote) }}\n}}\n"),
+            format!("struct Loader {{\n  let remote = {literal}\n  func load() {{ _ = try? Data(contentsOf: self.remote) }}\n}}\n"),
+            format!("struct Loader {{\n  let remote = {literal}\n  func load() {{ _ = try? Data(contentsOf: remote) }}\n}}\n"),
+            format!("struct Loader {{\n  var remote: URL {{ {literal} }}\n  func load() {{ _ = try? Data(contentsOf: remote) }}\n}}\n"),
+            format!("struct Loader {{\n  var remote: URL {{\n    return {literal}\n  }}\n  func load() {{ _ = try? Data(contentsOf: self.remote) }}\n}}\n"),
+            format!("struct Loader {{\n  func remote() -> URL {{ {literal} }}\n  func load() {{ _ = try? Data(contentsOf: remote()) }}\n}}\n"),
+            format!("struct Loader {{\n  func remote() -> URL {{\n    return {literal}\n  }}\n  func load() {{ _ = try? Data(contentsOf: self.remote()) }}\n}}\n"),
+            format!("func remote() -> URL {{ {literal} }}\nfunc load() {{ _ = try? Data(contentsOf: remote()) }}\n"),
+            "func load() {\n  let scheme = \"https\"\n  _ = try? Data(contentsOf: URL(string: \"\\(scheme)://example.com/a\")!)\n}\n".to_string(),
+            "struct Loader {\n  static let base = \"http://example.com\"\n  func load() { _ = try? Data(contentsOf: URL(string: \"\\(Self.base)/a\")!) }\n}\n".to_string(),
+        ] {
+            let found = settled(SyncReadOnMain, &[&source]);
+            assert_eq!(found[0].len(), 1, "{source}");
+            assert!(found[0][0].message.starts_with("Do not read an `http` or `https` URL with `"), "{source}");
+        }
+        for source in [
+            format!("struct Loader {{\n  func remote(_ name: String) -> URL {{ {literal} }}\n  func load() {{ _ = try? Data(contentsOf: remote(\"a\")) }}\n}}\n"),
+            format!("struct Loader {{\n  static var remote = {literal}\n  func load() {{ Self.remote = other; _ = try? Data(contentsOf: Self.remote) }}\n}}\n"),
+            "func load() {\n  let scheme = \"ftp\"\n  _ = try? Data(contentsOf: URL(string: \"\\(scheme)://example.com/a\")!)\n}\n".to_string(),
+            "func load(scheme: String) {\n  _ = try? Data(contentsOf: URL(string: \"\\(scheme)://example.com/a\")!)\n}\n".to_string(),
+            format!("struct Other {{ static let remote = {literal} }}\nstruct Loader {{\n  func load() {{ _ = try? Data(contentsOf: Self.remote) }}\n}}\n"),
+        ] {
+            assert!(read_ranges(&source).is_empty(), "{source}");
         }
     }
 
