@@ -1221,39 +1221,82 @@ fn written_path(file: &SourceFile, target: usize) -> Option<(Vec<String>, usize)
     Some((names, node))
 }
 
-fn member_property(file: &SourceFile, at: usize, name: &str, through_self: bool) -> Option<usize> {
-    let property = if through_self {
-        let mut owner = super::lint::enclosing_decl(file, at)
-            .and_then(|decl| file.decls.iter().position(|d| std::ptr::eq(d, decl)));
-        while let Some(index) = owner {
-            if matches!(
-                file.decls[index].kind,
-                SourceDeclKind::Struct | SourceDeclKind::Class | SourceDeclKind::Actor | SourceDeclKind::Extension
-            ) {
-                break;
-            }
-            owner = file.decls[index].parent;
-        }
-        let owner = owner?;
-        let type_name = file.decls[owner].name.as_deref();
-        file.decls.iter().position(|decl| {
-            decl.name.as_deref() == Some(name)
-                && decl.context == Context::TypeBody
-                && decl.kind.is_property()
-                && decl.parent.is_some_and(|parent| {
-                    parent == owner || type_name.is_some() && file.decls[parent].name.as_deref() == type_name
-                })
-        })?
-    } else {
-        file.bindings().declared_by(name, at)?
-    };
-    let decl = &file.decls[property];
-    (decl.kind.is_property() && decl.context == Context::TypeBody).then_some(property)
+enum WrittenProperty {
+    Here(usize),
+    Member(String),
+    Unknown,
 }
 
-fn property_type(file: &SourceFile, property: &crate::syntax::Decl) -> Option<String> {
+fn enclosing_type(file: &SourceFile, at: usize) -> Option<usize> {
+    let mut owner =
+        super::lint::enclosing_decl(file, at).and_then(|decl| file.decls.iter().position(|d| std::ptr::eq(d, decl)));
+    while let Some(index) = owner {
+        if matches!(
+            file.decls[index].kind,
+            SourceDeclKind::Struct | SourceDeclKind::Class | SourceDeclKind::Actor | SourceDeclKind::Extension
+        ) {
+            return Some(index);
+        }
+        owner = file.decls[index].parent;
+    }
+    None
+}
+
+fn type_path_of(file: &SourceFile, owner: usize) -> Option<String> {
+    let mut parts = vec![file.decls[owner].name.as_deref()?];
+    let mut current = file.decls[owner].parent;
+    while let Some(index) = current {
+        let decl = &file.decls[index];
+        if !decl.kind.is_type() && decl.kind != SourceDeclKind::Extension {
+            return None;
+        }
+        parts.push(decl.name.as_deref()?);
+        current = decl.parent;
+    }
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+fn written_property(file: &SourceFile, at: usize, name: &str, through_self: bool) -> WrittenProperty {
+    if !through_self && let Some(declared) = file.bindings().declared_by(name, at) {
+        let decl = &file.decls[declared];
+        return if decl.kind.is_property() && decl.context == Context::TypeBody {
+            WrittenProperty::Here(declared)
+        } else {
+            WrittenProperty::Unknown
+        };
+    }
+    if !through_self && file.bindings().hides(name, at) {
+        return WrittenProperty::Unknown;
+    }
+    let Some(owner) = enclosing_type(file, at) else { return WrittenProperty::Unknown };
+    let type_name = file.decls[owner].name.as_deref();
+    let found = file.decls.iter().position(|decl| {
+        decl.name.as_deref() == Some(name)
+            && decl.context == Context::TypeBody
+            && decl.kind.is_property()
+            && decl.parent.is_some_and(|parent| {
+                parent == owner || type_name.is_some() && file.decls[parent].name.as_deref() == type_name
+            })
+    });
+    match found {
+        Some(property) => WrittenProperty::Here(property),
+        None => type_path_of(file, owner).map_or(WrittenProperty::Unknown, WrittenProperty::Member),
+    }
+}
+
+pub(crate) fn holds_view_state(property: &crate::syntax::Decl) -> bool {
+    property.has_attribute("@State") || property.has_attribute("@Binding")
+}
+
+pub(crate) fn held_type(file: &SourceFile, property: &crate::syntax::Decl) -> Option<String> {
     if let Some(annotation) = &property.type_annotation {
         return Some(annotation.trim_end_matches(['?', '!']).to_string());
+    }
+    if let Some(attribute) = property.attributes.iter().find(|attribute| attribute.name == "@Environment")
+        && let Some(held) = environment_attribute_type(file, attribute)
+    {
+        return Some(held);
     }
     let (first, last) = property.value?;
     let tokens: Vec<&str> = file.code_between(first, last).map(|token| file.token_text(token)).collect();
@@ -1272,35 +1315,21 @@ fn layout_state_write(file: &SourceFile, target: usize) -> Option<Vec<Query>> {
     } else {
         (head, false, rest)
     };
+    let nested = !rest.is_empty();
     let at = file.syntax.nodes[root].start as usize;
-    let property = &file.decls[member_property(file, at, head, through_self)?];
-    if property.has_attribute("@State") || property.has_attribute("@Binding") {
-        let plain_class = !rest.is_empty()
-            && property_type(file, property).is_some_and(|ty| {
-                file.decls.iter().any(|decl| {
-                    decl.kind == SourceDeclKind::Class
-                        && decl.name.as_deref() == Some(ty.as_str())
-                        && !decl.has_attribute("@Observable")
-                })
-            });
-        return (!plain_class).then(Vec::new);
+    let property = match written_property(file, at, head, through_self) {
+        WrittenProperty::Here(property) => &file.decls[property],
+        WrittenProperty::Member(owner) => {
+            return Some(vec![Query::Not(Box::new(Query::ViewStateWrite(owner, head.clone(), nested)))]);
+        }
+        WrittenProperty::Unknown => return None,
+    };
+    let state = holds_view_state(property);
+    match (nested, held_type(file, property)) {
+        (false, _) | (true, None) => state.then(Vec::new),
+        (true, Some(held)) if state => Some(vec![Query::PlainClass(held)]),
+        (true, Some(held)) => Some(vec![Query::Not(Box::new(Query::ObservableType(held)))]),
     }
-    if rest.is_empty() {
-        return None;
-    }
-    let ty = property_type(file, property)?;
-    let own = file.decls.iter().any(|decl| {
-        decl.kind == SourceDeclKind::Class
-            && decl.name.as_deref() == Some(ty.as_str())
-            && decl.has_attribute("@Observable")
-    });
-    if own {
-        return Some(Vec::new());
-    }
-    Some(vec![Query::Not(Box::new(Query::Either(
-        Box::new(Query::Conforms(ty.clone(), "ObservableObject".to_string())),
-        Box::new(Query::MacroConforms(ty, "Observable".to_string())),
-    )))])
 }
 
 pub(super) struct GuardedLayoutWrite;
@@ -1311,10 +1340,8 @@ impl Norm for GuardedLayoutWrite {
         group: Lint,
         description: "In the action of `onGeometryChange(for:of:action:)`, test whether the change is bigger than a threshold before writing a `@State`, `@Binding` or observable property; a view's geometry can change often, and Apple advises this test to reduce how often the write updates the views that depend on it",
         known_problems: &[
-            "Only a write to a `@State` or `@Binding` property of the enclosing type, or to a property of an observable object held in such a property, is reported, and only where the type declares the property; a write through a function call, a key path or a type the run cannot see goes unreported.",
+            "Only a write to a `@State` or `@Binding` property, or to a property of an observable object held in a property, is reported; a write through a function call, a key path or a type the run cannot see goes unreported.",
             "A guard counts when an `if` or `guard` around the write, or an earlier `if` that leaves the closure, compares with `==`, `!=`, `<`, `>`, `<=` or `>=`; a flag that is not a comparison does not.",
-            "A property declared in the type and written from an `extension` of it goes unreported, and an `@Observable` class declared in another file is not recognised as observable.",
-            "A write to a property of a plain class held in `@State` or `@Binding` is skipped only when the class is declared in the same file; one declared in another file is reported.",
         ],
         references: &[
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
@@ -2302,7 +2329,7 @@ fn attribute_root(path: &str, name: &str, module: Option<&str>) -> Option<String
     }
 }
 
-fn observable_macro(file: &SourceFile, declaration: &crate::syntax::Decl) -> bool {
+pub(crate) fn observable_macro(file: &SourceFile, declaration: &crate::syntax::Decl) -> bool {
     declaration.attributes.iter().any(|attribute| {
         let Some(path) = attribute_path(file, attribute) else { return false };
         let Some(root) = attribute_root(&path, "Observable", None)
@@ -4950,6 +4977,88 @@ extension Row {
         assert_eq!(layout_ranges(nested), ["width = newWidth"]);
         let direct = "import SwiftUI\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      if newWidth == width { return }\n      width = newWidth\n    }\n  }\n}\n";
         assert!(layout_ranges(direct).is_empty());
+    }
+
+    fn geometry_panel(properties: &str, action: &str) -> String {
+        format!(
+            "import SwiftUI\nstruct Panel: View {{\n  {properties}\n  var body: some View {{\n    Color.clear.onGeometryChange(for: CGFloat.self) {{ $0.size.width }} action: {{ {action} }}\n  }}\n}}\n"
+        )
+    }
+
+    fn layout_count(sources: &[&str]) -> usize {
+        settled(GuardedLayoutWrite, sources)[0].len()
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAClassHeldInStateDeclaredInAnotherFile_ReportsOnlyAnObservableOne() {
+        for state in ["@State private var tracker = Tracker()", "@State private var tracker: Tracker = Tracker()"] {
+            let source = geometry_panel(state, "tracker.width = $0");
+            assert_eq!(layout_count(&[&source, "final class Tracker { var width: CGFloat = 0 }"]), 0, "{state}");
+            assert_eq!(layout_count(&[&source, "class Tracker { var width: CGFloat = 0 }"]), 0, "{state}");
+            for reported in [
+                "@Observable final class Tracker { var width: CGFloat = 0 }",
+                "@Observation.Observable final class Tracker { var width: CGFloat = 0 }",
+                "final class Tracker: ObservableObject { @Published var width: CGFloat = 0 }",
+                "struct Tracker { var width: CGFloat = 0 }",
+                "struct Unrelated {}",
+            ] {
+                assert_eq!(layout_count(&[&source, reported]), 1, "{state} {reported}");
+            }
+        }
+        let bound = geometry_panel("@Binding var tracker: Tracker", "tracker.width = $0");
+        assert_eq!(layout_count(&[&bound, "final class Tracker { var width: CGFloat = 0 }"]), 0);
+        assert_eq!(layout_count(&[&bound, "struct Tracker { var width: CGFloat = 0 }"]), 1);
+        let inherited = geometry_panel("@State private var tracker = Tracker()", "tracker.width = $0");
+        let base = "class Base: ObservableObject {}\nfinal class Tracker: Base { @Published var width: CGFloat = 0 }";
+        assert_eq!(layout_count(&[&inherited, base]), 1);
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAnObservableClassDeclaredInAnotherFile_ReportsTheWrite() {
+        for holder in [
+            "var model: Model",
+            "let model: Model",
+            "@Bindable var model: Model",
+            "@Environment(Model.self) private var model",
+            "var model = Model()",
+        ] {
+            let source = geometry_panel(holder, "model.width = $0");
+            let observable = "@Observable final class Model { var width: CGFloat = 0 }";
+            assert_eq!(layout_count(&[&source, observable]), 1, "{holder}");
+            assert_eq!(layout_count(&[&source, "final class Model { var width: CGFloat = 0 }"]), 0, "{holder}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAWriteFromAnExtension_ResolvesTheProperty() {
+        let content = "extension Panel {\n  var content: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { WRITE }\n  }\n}\n";
+        let view = |properties: &str| {
+            format!("import SwiftUI\nstruct Panel: View {{\n  {properties}\n  var body: some View {{ content }}\n}}\n")
+        };
+        for write in ["width = $0", "self.width = $0", "width += $0"] {
+            let extension = content.replace("WRITE", write);
+            for wrapper in ["@State private var width: CGFloat = 0", "@Binding var width: CGFloat"] {
+                let together = format!("{}{extension}", view(wrapper));
+                assert_eq!(layout_count(&[&together]), 1, "{write} {wrapper}");
+                assert_eq!(layout_count(&[&extension, &view(wrapper)]), 1, "{write} {wrapper}");
+            }
+            let plain = view("var width: CGFloat = 0");
+            assert_eq!(layout_count(&[&format!("{plain}{extension}")]), 0, "{write}");
+            assert_eq!(layout_count(&[&extension, &plain]), 0, "{write}");
+            assert_eq!(layout_count(&[&extension, "struct Unrelated {}"]), 0, "{write}");
+            let other_type = "import SwiftUI\nstruct Other: View {\n  @State private var width: CGFloat = 0\n  var body: some View { Color.clear }\n}\n";
+            assert_eq!(layout_count(&[&extension, other_type]), 0, "{write}");
+        }
+        let shadowed = content.replace("action: { WRITE }", "action: { width in width = 1 }");
+        assert_eq!(layout_count(&[&shadowed, &view("@State private var width: CGFloat = 0")]), 0);
+        let nested = content.replace("WRITE", "tracker.width = $0");
+        let held = view("@State private var tracker = Tracker()");
+        assert_eq!(layout_count(&[&nested, &held, "final class Tracker { var width: CGFloat = 0 }"]), 0);
+        assert_eq!(layout_count(&[&nested, &held, "struct Tracker { var width: CGFloat = 0 }"]), 1);
+        let model = content.replace("WRITE", "model.width = $0");
+        let observed = view("let model: Model");
+        assert_eq!(layout_count(&[&model, &observed, "@Observable final class Model { var width: CGFloat = 0 }"]), 1);
+        assert_eq!(layout_count(&[&model, &observed, "final class Model { var width: CGFloat = 0 }"]), 0);
     }
 
     #[test]

@@ -1072,6 +1072,8 @@ struct AttributeFacts {
     macro_conformances: Vec<(u64, u64)>,
     wrapped: Vec<u64>,
     types: Vec<(u64, Box<str>)>,
+    view_members: Vec<(u64, bool, u64)>,
+    observable_types: Vec<u64>,
 }
 
 fn takes_wrapped_value(file: &SourceFile, decl: &crate::syntax::Decl) -> bool {
@@ -1897,6 +1899,20 @@ impl Declared {
                     scratch.stored_types.push((member_key(owner, name), ty));
                 }
             }
+            if decl.kind.is_property()
+                && decl.context == Context::TypeBody
+                && !decl.is_static()
+                && let Some(owner) = outer
+            {
+                let state = crate::norms::holds_view_state(decl);
+                let held = crate::norms::held_type(file, decl).map_or(0, |held| name_key(&held));
+                if state || held != 0 {
+                    let facts = declared.attributes.get_or_insert_default();
+                    for name in decl.names.iter().chain(decl.name.as_ref()) {
+                        facts.view_members.push((member_key(owner, name), state, held));
+                    }
+                }
+            }
             if let Some((_, key)) = function {
                 if returns_bool(file, decl) {
                     scratch.functions.push(key & !TAG | BOOL_FUNCTION);
@@ -2016,6 +2032,9 @@ impl Declared {
                                 if !crate::norms::is_inert_attribute(text) {
                                     facts.types.push((owner, text.into()));
                                 }
+                            }
+                            if crate::norms::observable_macro(file, decl) {
+                                facts.observable_types.push(owner);
                             }
                         }
                     }
@@ -2509,6 +2528,8 @@ pub(crate) struct Index {
     macro_conformances: NameRows<u64>,
     wrapped: Vec<u64>,
     type_attributes: NameRows<Box<str>>,
+    view_members: Vec<(u64, bool, u64)>,
+    observable_types: Vec<u64>,
     ui_roots: Vec<(u64, u32, u32)>,
     ui_names: Vec<Box<[u64]>>,
     dotted: KeySet,
@@ -3178,6 +3199,8 @@ impl Index {
                 }
                 macros.extend(attributes.macro_conformances);
                 index.wrapped.extend(attributes.wrapped);
+                index.view_members.extend(attributes.view_members);
+                index.observable_types.extend(attributes.observable_types);
                 attributes_by_type.extend(attributes.types);
             }
             let mut member_start = 0;
@@ -3265,6 +3288,10 @@ impl Index {
         index.globals = NameRows::of_sorted(globals);
         index.watched_members.sort_unstable();
         index.watched_members.dedup();
+        index.view_members.sort_unstable();
+        index.view_members.dedup();
+        index.observable_types.sort_unstable();
+        index.observable_types.dedup();
         index.shape_refs.sort_unstable_by_key(|shape| shape.owner);
         index.shape_refs.shrink_to_fit();
         index.shape_words.shrink_to_fit();
@@ -3492,7 +3519,10 @@ impl Index {
             | Query::WitnessesRequirement(name, _)
             | Query::WitnessesRequirementOf(name, _)
             | Query::RequiresKnown(name, _)
-            | Query::RequiredOutsideTheRun(name, _) => !self.symbols.matching(TypeRef::written(name)).is_empty(),
+            | Query::RequiredOutsideTheRun(name, _)
+            | Query::ObservableType(name)
+            | Query::PlainClass(name) => !self.symbols.matching(TypeRef::written(name)).is_empty(),
+            Query::ViewStateWrite(owner, member, _) => self.view_members_of(owner, member).next().is_some(),
             Query::Subclassed(name) | Query::OverriddenBelow(name, _) => {
                 self.subclasses.contains_key(&name_key(simple_name(name)))
             }
@@ -3587,6 +3617,30 @@ impl Index {
     fn objc_class_conforms(&self, name: u64, protocol: u64, target: u32) -> bool {
         self.kinds_in(TypeRef::simple(name), target) & KINDS == 0
             && self.external().is_some_and(|ext| ext.objc_class_conforms(name, protocol))
+    }
+
+    fn observable_type(&self, name: u64, module: usize) -> bool {
+        let observable = name_key("Observable");
+        self.observable_types.binary_search(&name).is_ok()
+            || self.conforms_keys(name, name_key("ObservableObject"), module)
+            || self.type_attributes.get(&name).is_some_and(|attributes| {
+                attributes.iter().any(|attribute| {
+                    self.macro_conformances.get(&name_key(attribute)).is_some_and(|added| added.contains(&observable))
+                })
+            })
+    }
+
+    fn plain_class_key(&self, name: u64, module: usize) -> bool {
+        let target = u32::try_from(module).unwrap_or(u32::MAX);
+        let own = self.kinds_in(TypeRef::simple(name), target) & (KINDS | PROTOCOL);
+        let kinds = if own == 0 { self.external().map_or(0, |ext| ext.kinds_of(name)) } else { own };
+        kinds == CLASS && !self.observable_type(name, module)
+    }
+
+    fn view_members_of(&self, owner: &str, member: &str) -> impl Iterator<Item = &(u64, bool, u64)> {
+        let key = member_key(qualified_key(owner), member);
+        let first = self.view_members.partition_point(|&(other, ..)| other < key);
+        self.view_members[first..].iter().take_while(move |&&(other, ..)| other == key)
     }
 
     fn conforms_keys(&self, name: u64, protocol: u64, module: usize) -> bool {
@@ -4532,6 +4586,18 @@ impl Index {
                             added.iter().any(|&added| added == wanted || added == codable && parts.contains(&wanted))
                         })
                     })
+                })
+            }
+            Query::ObservableType(name) => self.observable_type(name_key(name), module),
+            Query::PlainClass(name) => {
+                let imports = slot.and_then(|slot| self.file_imports.get(slot));
+                self.kinds_written_in(name, imports, target) == CLASS && !self.observable_type(name_key(name), module)
+            }
+            Query::ViewStateWrite(owner, member, nested) => {
+                self.view_members_of(owner, member).any(|&(_, state, held)| match (*nested, held) {
+                    (false, _) | (true, 0) => state,
+                    (true, held) if state => !self.plain_class_key(held, module),
+                    (true, held) => self.observable_type(held, module),
                 })
             }
             Query::AliasOf(name, target) => {
