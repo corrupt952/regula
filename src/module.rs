@@ -82,7 +82,8 @@ impl ScanNeeds {
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
     pub(crate) const CHANGES: Self = Self(1 << 7);
     pub(crate) const NOMINALS: Self = Self(1 << 8);
-    pub(crate) const EACH: [Self; 8] = [
+    pub(crate) const PLUS_OPERANDS: Self = Self(1 << 12);
+    pub(crate) const EACH: [Self; 9] = [
         Self::TEST_REFERENCES,
         Self::DELEGATES,
         Self::ENVIRONMENT,
@@ -91,6 +92,7 @@ impl ScanNeeds {
         Self::TYPE_SHAPES,
         Self::CHANGES,
         Self::NOMINALS,
+        Self::PLUS_OPERANDS,
     ];
     pub(crate) const ALL: Self = {
         let mut union = 0;
@@ -1703,6 +1705,7 @@ impl Declared {
         let closures = needs.has(ScanNeeds::CLOSURES);
         let type_shapes = needs.has(ScanNeeds::TYPE_SHAPES);
         let nominals = needs.has(ScanNeeds::NOMINALS);
+        let plus_operands = needs.has(ScanNeeds::PLUS_OPERANDS);
         let references = needs.has(ScanNeeds::TEST_REFERENCES);
         if needs.has(ScanNeeds::ENVIRONMENT) {
             collect_environment_providers(file, &mut declared);
@@ -1928,7 +1931,7 @@ impl Declared {
             {
                 scratch.stored_types.push((member_key(owner, name), name_key(written)));
             }
-            if let Some(operand) = crate::norms::plus_operand(file, index) {
+            if plus_operands && let Some(operand) = crate::norms::plus_operand(file, index) {
                 scratch.plus_operands.push(match operand {
                     crate::norms::Operand::Any => ANY_OPERAND,
                     crate::norms::Operand::Named(name) => name_key(name),

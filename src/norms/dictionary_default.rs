@@ -51,7 +51,7 @@ impl Norm for DictionaryDefaultSubscript {
         group: Safety,
         autocorrect: Unsafe,
         description: "Change a dictionary value in place with `d[k, default: …]` instead of copying `d[k]` into a variable, mutating it and writing it back, which copies the whole value on every update",
-        scan_needs: crate::module::ScanNeeds::NOMINALS,
+        scan_needs: crate::module::ScanNeeds::NOMINALS.with(crate::module::ScanNeeds::PLUS_OPERANDS),
         references: &[
             "https://developer.apple.com/documentation/swift/dictionary/subscript(_:default:)",
             "https://stackoverflow.com/questions/42486686",

@@ -1329,6 +1329,21 @@ fn scanNeeds_IndividualFlags_GateOnlyRequestedFacts() {
 }
 
 #[test]
+fn scanNeeds_PlusOperands_AreCollectedOnlyWhenAsked() {
+    let source = "struct Money {}\nfunc + (left: Money, right: Money) -> Money { left }\n";
+    let file = SourceFile::parse("Money.swift", source.to_string());
+    let query = Query::PlusOverloaded(None);
+
+    let nominals = Declared::scan_with(&file, false, ScanNeeds::NOMINALS);
+    let asked = Declared::scan_with(&file, false, ScanNeeds::PLUS_OPERANDS);
+    let nothing = Declared::scan_with(&file, false, ScanNeeds::NONE);
+
+    assert!(!Index::build([nominals]).answers(&query, 0));
+    assert!(!Index::build([nothing]).answers(&query, 0));
+    assert!(Index::build([asked]).answers(&query, 0));
+}
+
+#[test]
 fn scanNeeds_EachConstant_IsADistinctSingleBitAndAllIsTheirUnion() {
     let mut seen = 0u16;
     for needs in ScanNeeds::EACH {

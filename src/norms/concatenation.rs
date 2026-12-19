@@ -19,7 +19,7 @@ impl Norm for ConcatenationReassignment {
         description: "Append with `a += b` instead of `a = a + b` for a `String` or an array, which builds a second copy of `a` on every assignment",
         references: &["https://github.com/swiftlang/swift/blob/main/stdlib/public/core/RangeReplaceableCollection.swift"],
         autocorrect: Safe,
-        scan_needs: crate::module::ScanNeeds::NOMINALS,
+        scan_needs: crate::module::ScanNeeds::NOMINALS.with(crate::module::ScanNeeds::PLUS_OPERANDS),
     }
     fn pending(&self) -> bool {
         true
