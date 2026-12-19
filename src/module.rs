@@ -80,7 +80,8 @@ impl ScanNeeds {
     pub(crate) const CLOSURES: Self = Self(1 << 3);
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
-    pub(crate) const ALL: Self = Self((1 << 6) - 1);
+    pub(crate) const LAZY_ROWS: Self = Self(1 << 6);
+    pub(crate) const ALL: Self = Self((1 << 7) - 1);
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -1074,6 +1075,8 @@ struct AttributeFacts {
     types: Vec<(u64, Box<str>)>,
     view_members: Vec<(u64, bool, u64)>,
     observable_types: Vec<u64>,
+    lazy_rows: Vec<u64>,
+    helper_refs: Vec<(u64, u64)>,
 }
 
 fn takes_wrapped_value(file: &SourceFile, decl: &crate::syntax::Decl) -> bool {
@@ -2105,6 +2108,23 @@ impl Declared {
                 superclass,
             });
         }
+        if needs.has(ScanNeeds::LAZY_ROWS) {
+            for (index, name) in crate::norms::lazy_row_names(file) {
+                if let Some(owner) = owner_keys[index] {
+                    declared.attributes.get_or_insert_default().lazy_rows.push(member_key(owner, name));
+                }
+            }
+            for (index, name) in crate::norms::helper_reference_names(file) {
+                let decl = &file.decls[index];
+                if let (Some(owner), Some(helper)) = (decl.parent.and_then(|parent| owner_keys[parent]), &decl.name) {
+                    declared
+                        .attributes
+                        .get_or_insert_default()
+                        .helper_refs
+                        .push((member_key(owner, name), member_key(owner, helper)));
+                }
+            }
+        }
         let mut callers = read_uses(file, needs, delegate_owners, &mut scratch);
         if !callers.is_empty() {
             callers.sort_unstable();
@@ -2529,6 +2549,8 @@ pub(crate) struct Index {
     wrapped: Vec<u64>,
     type_attributes: NameRows<Box<str>>,
     view_members: Vec<(u64, bool, u64)>,
+    lazy_rows: Vec<u64>,
+    helper_refs: Vec<(u64, u64)>,
     observable_types: Vec<u64>,
     ui_roots: Vec<(u64, u32, u32)>,
     ui_names: Vec<Box<[u64]>>,
@@ -3200,6 +3222,8 @@ impl Index {
                 macros.extend(attributes.macro_conformances);
                 index.wrapped.extend(attributes.wrapped);
                 index.view_members.extend(attributes.view_members);
+                index.lazy_rows.extend(attributes.lazy_rows);
+                index.helper_refs.extend(attributes.helper_refs);
                 index.observable_types.extend(attributes.observable_types);
                 attributes_by_type.extend(attributes.types);
             }
@@ -3290,6 +3314,10 @@ impl Index {
         index.watched_members.dedup();
         index.view_members.sort_unstable();
         index.view_members.dedup();
+        index.lazy_rows.sort_unstable();
+        index.lazy_rows.dedup();
+        index.helper_refs.sort_unstable();
+        index.helper_refs.dedup();
         index.observable_types.sort_unstable();
         index.observable_types.dedup();
         index.shape_refs.sort_unstable_by_key(|shape| shape.owner);
@@ -3523,6 +3551,7 @@ impl Index {
             | Query::ObservableType(name)
             | Query::PlainClass(name) => !self.symbols.matching(TypeRef::written(name)).is_empty(),
             Query::ViewStateWrite(owner, member, _) => self.view_members_of(owner, member).next().is_some(),
+            Query::LazyRows(..) => false,
             Query::Subclassed(name) | Query::OverriddenBelow(name, _) => {
                 self.subclasses.contains_key(&name_key(simple_name(name)))
             }
@@ -3635,6 +3664,24 @@ impl Index {
         let own = self.kinds_in(TypeRef::simple(name), target) & (KINDS | PROTOCOL);
         let kinds = if own == 0 { self.external().map_or(0, |ext| ext.kinds_of(name)) } else { own };
         kinds == CLASS && !self.observable_type(name, module)
+    }
+
+    fn lazy_rows_shown(&self, member: u64) -> bool {
+        let mut pending = vec![member];
+        let mut seen = KeySet::default();
+        while let Some(key) = pending.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            if self.lazy_rows.binary_search(&key).is_ok() {
+                return true;
+            }
+            let first = self.helper_refs.partition_point(|&(target, _)| target < key);
+            pending.extend(
+                self.helper_refs[first..].iter().take_while(|&&(target, _)| target == key).map(|&(_, user)| user),
+            );
+        }
+        false
     }
 
     fn view_members_of(&self, owner: &str, member: &str) -> impl Iterator<Item = &(u64, bool, u64)> {
@@ -4593,6 +4640,7 @@ impl Index {
                 let imports = slot.and_then(|slot| self.file_imports.get(slot));
                 self.kinds_written_in(name, imports, target) == CLASS && !self.observable_type(name_key(name), module)
             }
+            Query::LazyRows(owner, member) => self.lazy_rows_shown(member_key(qualified_key(owner), member)),
             Query::ViewStateWrite(owner, member, nested) => {
                 self.view_members_of(owner, member).any(|&(_, state, held)| match (*nested, held) {
                     (false, _) | (true, 0) => state,

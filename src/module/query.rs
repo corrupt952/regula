@@ -84,6 +84,7 @@ pub(crate) enum Query {
     ObservableType(String),
     PlainClass(String),
     ViewStateWrite(String, String, bool),
+    LazyRows(String, String),
     AliasOf(String, String),
     TypeKeepsMember(String, String),
     MainActorByDefault,

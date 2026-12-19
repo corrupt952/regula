@@ -224,7 +224,127 @@ fn closure_owner_call(file: &SourceFile, closure: usize) -> Option<usize> {
 const LAZY_CONTAINERS: [&str; 4] = ["List", "LazyVStack", "LazyHStack", "Table"];
 const TRANSPARENT_CONTAINERS: [&str; 3] = ["Section", "Group", "ForEach"];
 
-fn lazy_container(file: &SourceFile, call: usize) -> Option<(&'static str, &'static str, Vec<&'static str>)> {
+enum RowsIn {
+    Container(&'static str, &'static str),
+    Helper(String, String),
+}
+
+fn decl_index_of(file: &SourceFile, node: usize) -> Option<usize> {
+    let span = &file.syntax.nodes[node];
+    let (start, end) = (span.start as usize, span.end as usize);
+    (0..file.decls.len())
+        .filter(|&index| (start..end).contains(&file.tokens[file.decls[index].keyword].start()))
+        .min_by_key(|&index| file.tokens[file.decls[index].keyword].start())
+}
+
+fn view_returned(file: &SourceFile, decl: &crate::syntax::Decl) -> bool {
+    if decl.has_attribute("@ViewBuilder") {
+        return true;
+    }
+    let written =
+        |text: &str| matches!(text.split_whitespace().collect::<String>().as_str(), "someView" | "someSwiftUI.View");
+    if decl.kind == SourceDeclKind::Var {
+        return decl.type_annotation.as_deref().is_some_and(written);
+    }
+    let end = decl.body.map_or(decl.last + 1, |(open, _)| open);
+    let mut after_arrow = false;
+    let mut returned = String::new();
+    for token in file.code_between(decl.first, end.saturating_sub(1)) {
+        let text = file.token_text(token);
+        if after_arrow {
+            returned.push_str(text);
+        } else {
+            after_arrow = text == "->";
+        }
+    }
+    written(&returned)
+}
+
+fn rows_helper(file: &SourceFile, declaration: usize) -> Option<RowsIn> {
+    let index = decl_index_of(file, declaration)?;
+    let decl = &file.decls[index];
+    if !matches!(decl.kind, SourceDeclKind::Func | SourceDeclKind::Var)
+        || decl.context != Context::TypeBody
+        || (decl.kind == SourceDeclKind::Var && !decl.computed)
+        || !view_returned(file, decl)
+    {
+        return None;
+    }
+    let member = decl.name.clone()?;
+    let mut path = Vec::new();
+    let mut parent = decl.parent;
+    while let Some(owner) = parent {
+        path.push(file.decls[owner].name.as_deref()?);
+        parent = file.decls[owner].parent;
+    }
+    path.reverse();
+    Some(RowsIn::Helper(path.join("."), member))
+}
+
+pub(crate) fn lazy_row_names(file: &SourceFile) -> Vec<(usize, &str)> {
+    #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+    if !LAZY_CONTAINERS.iter().any(|name| file.text.contains(name)) {
+        return Vec::new();
+    }
+    let syntax = &file.syntax;
+    let mut names = Vec::new();
+    for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+        if view_call_among(file, call, &LAZY_CONTAINERS).is_none() {
+            continue;
+        }
+        let Some(owner) = syntax.ancestors(call).find(|&ancestor| {
+            matches!(
+                syntax.kind(ancestor),
+                NodeKind::Decl(
+                    DeclKind::Struct | DeclKind::Class | DeclKind::Enum | DeclKind::Actor | DeclKind::Extension
+                )
+            )
+        }) else {
+            continue;
+        };
+        let Some(index) = decl_index_of(file, owner) else { continue };
+        for closure in syntax.of_kind_within(NodeKind::ClosureExpr, call) {
+            if closure_owner_call(file, closure) != Some(call) {
+                continue;
+            }
+            for &token in code_slice(file, closure) {
+                if matches!(
+                    file.code_token(token).kind,
+                    crate::syntax::TokenKind::Ident | crate::syntax::TokenKind::RawIdent
+                ) {
+                    names.push((index, unquoted(file.code_text(token))));
+                }
+            }
+        }
+    }
+    names
+}
+
+pub(crate) fn helper_reference_names(file: &SourceFile) -> Vec<(usize, &str)> {
+    #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+    if !file.text.contains("View") {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for (index, decl) in file.decls.iter().enumerate() {
+        let Some((open, close)) = decl.body else { continue };
+        if !matches!(decl.kind, SourceDeclKind::Func | SourceDeclKind::Var)
+            || decl.context != Context::TypeBody
+            || decl.parent.is_none()
+            || !view_returned(file, decl)
+        {
+            continue;
+        }
+        for token in file.code_between(open, close) {
+            if matches!(file.tokens[token].kind, crate::syntax::TokenKind::Ident | crate::syntax::TokenKind::RawIdent) {
+                names.push((index, unquoted(file.token_text(token))));
+            }
+        }
+    }
+    names
+}
+
+fn lazy_container(file: &SourceFile, call: usize) -> Option<(RowsIn, Vec<&'static str>)> {
     let syntax = &file.syntax;
     let mut node = call;
     let mut passed = Vec::new();
@@ -236,11 +356,12 @@ fn lazy_container(file: &SourceFile, call: usize) -> Option<(&'static str, &'sta
             {
                 node = parent;
             }
+            NodeKind::Decl(DeclKind::Func | DeclKind::Var) => return Some((rows_helper(file, parent)?, passed)),
             NodeKind::FunctionCallExpr | NodeKind::Decl(_) | NodeKind::SourceFile => return None,
             NodeKind::ClosureExpr => {
                 let owner = closure_owner_call(file, parent)?;
                 if let Some((name, root)) = view_call_among(file, owner, &LAZY_CONTAINERS) {
-                    return Some((name, root, passed));
+                    return Some((RowsIn::Container(name, root), passed));
                 }
                 let (name, root) = view_call_among(file, owner, &TRANSPARENT_CONTAINERS)?;
                 if name == "Section" && matches!(closure_label(file, parent), Some("header" | "footer")) {
@@ -379,9 +500,7 @@ impl Norm for ForEachConstantViews {
         id: "foreach-constant-views",
         group: Idioms,
         description: "Make each `ForEach` element in a `List`, `LazyVStack`, `LazyHStack` or `Table` produce a constant number of views: do not put an `if` without `else` or an `AnyView`, with or without modifiers, among the views its content makes, alone or beside other views or inside a `Group`; wrap the condition in a `VStack`, `HStack` or `ZStack`",
-        known_problems: &[
-            "Only a `ForEach` written inside the container's own closure, through `Section`, `Group` or another `ForEach`, is followed; one in a helper `@ViewBuilder` or in a property goes unreported.",
-        ],
+        scan_needs: crate::module::ScanNeeds::LAZY_ROWS,
         references: &[
             "https://developer.apple.com/documentation/swiftui/foreach",
             "https://developer.apple.com/videos/play/wwdc2023/10160/",
@@ -400,7 +519,14 @@ impl Norm for ForEachConstantViews {
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let Some((_, foreach_root)) = view_call(file, call, "ForEach") else { continue };
             let Some(content) = foreach_content(file, call) else { continue };
-            let Some((container, container_root, passed)) = lazy_container(file, call) else { continue };
+            let Some((origin, passed)) = lazy_container(file, call) else { continue };
+            let (place, container_unless) = match origin {
+                RowsIn::Container(name, root) => (format!("`{name}`"), Query::Global(root.to_string())),
+                RowsIn::Helper(owner, member) => (
+                    format!("the lazy container that shows `{member}`"),
+                    Query::Not(Box::new(Query::LazyRows(owner, member))),
+                ),
+            };
             let mut rows = Rows::default();
             for statement in block_statements(file, content) {
                 row_views(file, statement, &passed, &mut rows);
@@ -427,11 +553,11 @@ impl Norm for ForEachConstantViews {
                     token.start(),
                     token.end(),
                     format!(
-                        "Give each `ForEach` element in `{container}` a constant number of views: this `if` has no `else`, so a row can be empty. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
+                        "Give each `ForEach` element in {place} a constant number of views: this `if` has no `else`, so a row can be empty. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
                     ),
                 );
                 reporter.unless(Query::Global(foreach_root.to_string()));
-                reporter.unless(Query::Global(container_root.to_string()));
+                reporter.unless(container_unless.clone());
                 for root in &through {
                     reporter.unless(Query::Global((*root).to_string()));
                 }
@@ -444,11 +570,11 @@ impl Norm for ForEachConstantViews {
                     span.start(),
                     span.end(),
                     format!(
-                        "Return a concrete view instead of `AnyView` from this `ForEach` in `{container}`; SwiftUI cannot tell how many views each element makes and has to build the rows to find out."
+                        "Return a concrete view instead of `AnyView` from this `ForEach` in {place}; SwiftUI cannot tell how many views each element makes and has to build the rows to find out."
                     ),
                 );
                 reporter.unless(Query::Global(foreach_root.to_string()));
-                reporter.unless(Query::Global(container_root.to_string()));
+                reporter.unless(container_unless.clone());
                 reporter.unless(Query::Global(any_root.to_string()));
                 for root in &through {
                     reporter.unless(Query::Global((*root).to_string()));
@@ -4117,8 +4243,6 @@ extension Row {
         }
         for source in [
             "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }\n}\n",
-            "import SwiftUI\nstruct Rows: View {\n  @ViewBuilder func rows() -> some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }\n  var body: some View { List { rows() } }\n}\n",
-            "import SwiftUI\nstruct Rows: View {\n  var rows: some View {\n    ForEach(items) { item in\n      AnyView(Text(\"a\"))\n    }\n  }\n  var body: some View { List { rows } }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List {\n      VStack {\n        ForEach(items) { item in\n          if item.ok { Text(\"a\") }\n        }\n      }\n    }\n  }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    LazyVStack {\n      HStack {\n        ForEach(items) { item in\n          AnyView(Text(\"a\"))\n        }\n      }\n    }\n  }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List(items) { item in\n      Text(item.name).background(ForEach(item.tags) { tag in if tag.ok { Text(\"a\") } })\n    }\n  }\n}\n",
@@ -4199,6 +4323,123 @@ extension Row {
             );
             assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{call}");
         }
+    }
+
+    fn helper_rows(helper: &str, shown: &str) -> String {
+        format!(
+            "import SwiftUI\nstruct Rows: View {{\n  {helper}\n  var body: some View {{\n    List {{ {shown} }}\n  }}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAForEachInAHelperTheLazyContainerShows_ReportsItsRows() {
+        let condition = "ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }";
+        for (helper, shown, name) in [
+            (format!("@ViewBuilder func rows() -> some View {{\n    {condition}\n  }}"), "rows()", "if"),
+            (format!("@ViewBuilder func rows() -> some View {{\n    {condition}\n  }}"), "self.rows()", "if"),
+            (format!("func rows() -> some View {{\n    {condition}\n  }}"), "rows()", "if"),
+        ] {
+            let source = helper_rows(&helper, shown);
+
+            let found = settled(ForEachConstantViews, &[&source]);
+
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), [name], "{helper}");
+            assert!(found[0][0].message.contains("lazy container"), "{helper}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAForEachInAComputedPropertyTheLazyContainerShows_ReportsItsRows() {
+        let condition = "ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }";
+        let erased = "ForEach(items) { item in\n      AnyView(Text(\"a\"))\n    }";
+        for (helper, name) in [
+            (format!("var rows: some View {{\n    {erased}\n  }}"), "AnyView"),
+            (format!("@ViewBuilder var rows: some SwiftUI.View {{\n    {erased}\n  }}"), "AnyView"),
+            (format!("var rows: some View {{\n    Section {{ {condition} }}\n  }}"), "if"),
+        ] {
+            let source = helper_rows(&helper, "rows");
+
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), [name], "{helper}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAHelperThatOnlyAnotherHelperNames_ReportsItsRows() {
+        let rows = "var rows: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }";
+        for outer in [
+            "var shown: some View { rows }",
+            "func shown() -> some View { rows }",
+            "var shown: some View { Section { self.middle() } }\n  func middle() -> some View { rows }",
+        ] {
+            let source = format!(
+                "import SwiftUI\nstruct Rows: View {{\n  {rows}\n  {outer}\n  var body: some View {{\n    List {{ shown{} }}\n  }}\n}}\n",
+                if outer.starts_with("func") { "()" } else { "" }
+            );
+
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["if"], "{outer}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_WithTheHelpersInDifferentFiles_ReportsItsRows() {
+        let owner = "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List { shown }\n  }\n  var shown: some View { rows }\n}\n";
+        let helper = "import SwiftUI\nextension Rows {\n  var rows: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }\n}\n";
+
+        let found = settled(ForEachConstantViews, &[owner, helper]);
+
+        assert!(found[0].is_empty());
+        assert_eq!(found[1].len(), 1);
+        let hidden = "import SwiftUI\nextension Rows {\n  var shown: some View { rows }\n}\n";
+        let list = "import SwiftUI\nstruct Rows: View {\n  var body: some View { List { shown } }\n}\n";
+        assert_eq!(settled(ForEachConstantViews, &[helper, hidden, list])[0].len(), 1);
+    }
+
+    #[test]
+    fn foreachConstantViews_WithHelpersThatNameEachOther_EndsWithoutAFindingWhenNoContainerShowsThem() {
+        let rows = "var rows: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n    other\n  }";
+        let other = "var other: some View { rows }";
+        let unshown = format!(
+            "import SwiftUI\nstruct Rows: View {{\n  {rows}\n  {other}\n  var body: some View {{ VStack {{ rows }} }}\n}}\n"
+        );
+        let shown = format!(
+            "import SwiftUI\nstruct Rows: View {{\n  {rows}\n  {other}\n  var body: some View {{ List {{ other }} }}\n}}\n"
+        );
+
+        assert!(ranges(ForEachConstantViews, &[&unshown]).is_empty());
+        assert_eq!(ranges(ForEachConstantViews, &[&shown]), ["if"]);
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAHelperInAnExtensionInAnotherFile_ReportsItInThatFile() {
+        let owner = "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    LazyVStack { rows }\n  }\n}\n";
+        let helper = "import SwiftUI\nextension Rows {\n  var rows: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }\n}\n";
+
+        let found = settled(ForEachConstantViews, &[owner, helper]);
+
+        assert!(found[0].is_empty());
+        assert_eq!(found[1].len(), 1);
+        assert_eq!(&helper[found[1][0].start..found[1][0].end], "if");
+        let other = "import SwiftUI\nstruct Other: View {\n  var body: some View {\n    LazyVStack { rows }\n  }\n}\n";
+        assert!(settled(ForEachConstantViews, &[other, helper])[1].is_empty());
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAHelperTheLazyContainerDoesNotShow_ReportsNothing() {
+        let condition = "ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }";
+        let constant = "ForEach(items) { item in\n      VStack { if item.ok { Text(\"a\") } }\n    }";
+        for (helper, shown) in [
+            (format!("var rows: some View {{\n    {constant}\n  }}"), "rows"),
+            (format!("var rows: some View {{\n    {condition}\n  }}"), "Text(\"rows\")"),
+            (format!("func rows() -> [Item] {{\n    {condition}\n  }}"), "rows()"),
+            (format!("var rows: Int {{\n    {condition}\n  }}"), "rows"),
+            (format!("var rows: some View {{\n    VStack {{ {condition} }}\n  }}"), "rows"),
+            (format!("var rows: some View {{\n    {condition}\n  }}"), "other"),
+        ] {
+            let source = helper_rows(&helper, shown);
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{helper} {shown}");
+        }
+        let in_stack = "import SwiftUI\nstruct Rows: View {\n  var rows: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }\n  var body: some View { VStack { rows } }\n}\n";
+        assert!(ranges(ForEachConstantViews, &[in_stack]).is_empty());
     }
 
     #[test]
