@@ -477,13 +477,13 @@ mod tests {
         for (receiver, body) in [
             ("page.text", "page = pages[i]"),
             ("page.text", "page = pages[i]\n    i += 1"),
-            ("self.book.page.text", "book = other"),
+            ("self.book.page.text", "book = Book()"),
             ("self.book.page.text", "self.book.page = other"),
             ("book.page.text", "book.page = other"),
             ("self.page.text", "self.page = pages[i]"),
         ] {
             let source = format!(
-                "{page}final class Book {{\n  var page: Page = Page()\n  var book: Book? = nil\n  func run(_ pages: [Page], _ other: Page) {{\n    var page: Page = pages[0]\n    var i = 0\n    while i < {receiver}.count {{\n      {body}\n      i += 1\n    }}\n  }}\n}}\n"
+                "{page}final class Book {{\n  var page: Page = Page()\n  var book: Book! = nil\n  func run(_ pages: [Page], _ other: Page) {{\n    var page: Page = pages[0]\n    var i = 0\n    while i < {receiver}.count {{\n      {body}\n      i += 1\n    }}\n  }}\n}}\n"
             );
 
             assert_eq!(count(&source), 0, "{receiver}: {body}");
