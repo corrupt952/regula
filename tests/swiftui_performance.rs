@@ -212,3 +212,47 @@ fn check_WithAnOnGeometryChangeDeclaredInAnotherFile_ReportsNoLayoutWrite() {
 
     assert!(!report.contains("[guarded-layout-write]"), "{report}");
 }
+
+#[test]
+fn check_WithRefinedSwiftUiNorms_ReportsEmptyViewMainActorAndUnrelatedComparisonGuards() {
+    let project = Project::temporary("swiftui-refined");
+    project.write("regula.toml", "pending_norms = \"enable\"\n");
+    project.write(
+        "Refined.swift",
+        "import SwiftUI
+
+struct Refined: View {
+  @State private var width: Float = 0
+  let isEnabled = true
+  let loadSendable = { try? Data(contentsOf: fileURL) }
+
+  var body: some View {
+    List {
+      ForEach(items) { item in
+        if item.visible { Text(item.name) } else { EmptyView() }
+      }
+    }
+    .onAppear {
+      Task.detached { @MainActor in _ = try? Data(contentsOf: fileURL) }
+      Task { @concurrent in _ = try? Data(contentsOf: fileURL) }
+    }
+    .onGeometryChange(for: Swift.Float.self, of: { Float($0.size.width) }) { newWidth in
+      if isEnabled == true { width = newWidth }
+    }
+    .onGeometryChange(for: CoreGraphics.CGFloat.self, of: { $0.size.width }) { newWidth in
+      if newWidth.isLess(than: 100) { width = Float(newWidth) }
+    }
+  }
+}
+",
+    );
+
+    let report = check(&project, &[]);
+
+    assert!(report.contains("Refined.swift:11:9: warning[foreach-constant-views]"), "{report}");
+    assert!(report.contains("Refined.swift:6:29: warning[sync-read-on-main]"), "{report}");
+    assert!(report.contains("Refined.swift:15:46: warning[sync-read-on-main]"), "{report}");
+    assert!(!report.contains("Refined.swift:16:"), "{report}");
+    assert!(report.contains("Refined.swift:19:30: warning[guarded-layout-write]"), "{report}");
+    assert!(!report.contains("Refined.swift:22:"), "{report}");
+}
