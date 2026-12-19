@@ -888,8 +888,30 @@ const MAIN_QUEUE_DISPATCHES: [(&str, &str); 6] = [
     ("Dispatch.DispatchQueue.main.sync", "Dispatch"),
     ("Dispatch.DispatchQueue.main.asyncAfter", "Dispatch"),
 ];
-const SYNCHRONOUS_ITERATORS: [&str; 10] =
-    ["map", "compactMap", "flatMap", "filter", "forEach", "reduce", "contains", "allSatisfy", "first", "sorted"];
+const SYNCHRONOUS_ITERATORS: [&str; 22] = [
+    "map",
+    "compactMap",
+    "flatMap",
+    "filter",
+    "forEach",
+    "reduce",
+    "contains",
+    "allSatisfy",
+    "first",
+    "sorted",
+    "sort",
+    "min",
+    "max",
+    "firstIndex",
+    "lastIndex",
+    "last",
+    "removeAll",
+    "mapValues",
+    "compactMapValues",
+    "drop",
+    "prefix",
+    "withLock",
+];
 
 fn annotated_initializer_type(file: &SourceFile, call: usize) -> Option<String> {
     let syntax = &file.syntax;
@@ -1472,8 +1494,25 @@ fn called_member_name(file: &SourceFile, call: usize) -> Option<&str> {
 }
 
 fn asks_builder(queries: &[Query]) -> bool {
-    queries.iter().any(|query| matches!(query, Query::Not(inner) if matches!(**inner, Query::ViewBuilderClosure(..))))
+    queries.iter().any(|query| match query {
+        Query::Not(inner) => match &**inner {
+            Query::ViewBuilderClosure(..) => true,
+            Query::Either(first, _) => matches!(**first, Query::ViewBuilderClosure(..)),
+            _ => false,
+        },
+        _ => false,
+    })
 }
+
+fn project_closure_query(name: &str, label: Option<&str>) -> Query {
+    let label = label.map(str::to_string);
+    Query::Not(Box::new(Query::Either(
+        Box::new(Query::ViewBuilderClosure(name.to_string(), label.clone())),
+        Box::new(Query::SynchronousClosure(name.to_string(), label)),
+    )))
+}
+
+const SYNCHRONOUS_FUNCTIONS: [&str; 3] = ["withAnimation", "withTransaction", "autoreleasepool"];
 
 enum Isolation {
     Main(Vec<Query>),
@@ -1651,11 +1690,15 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     if !builder_call(file, owner, ancestor, name) {
                         return Isolation::Off;
                     }
+                    if SYNCHRONOUS_FUNCTIONS.contains(&name)
+                        && !file.bindings().hides(name, syntax.nodes[callee].start as usize)
+                    {
+                        continue;
+                    }
                     shadows.push(if SWIFTUI_BUILDER_VIEWS.contains(&name) {
                         Query::Global(name.to_string())
                     } else {
-                        let label = closure_label(file, ancestor).map(str::to_string);
-                        Query::Not(Box::new(Query::ViewBuilderClosure(name.to_string(), label)))
+                        project_closure_query(name, closure_label(file, ancestor))
                     });
                     continue;
                 }
@@ -1670,6 +1713,15 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                 }
                 if let Some(modifier) = INHERITING_MODIFIERS.into_iter().find(|&modifier| modifier == name) {
                     shadows.push(Query::DeclaresMember(modifier));
+                    continue;
+                }
+                if let [base, dot, _] = file.code_of(callee)
+                    && file.code_text(*base) == "self"
+                    && file.code_text(*dot) == "."
+                    && !SYNCHRONOUS_ITERATORS.contains(&name)
+                    && !BUILDER_MODIFIERS.contains(&name)
+                {
+                    shadows.push(project_closure_query(name, closure_label(file, ancestor)));
                     continue;
                 }
                 if let Some(modifier) = BUILDER_MODIFIERS.into_iter().find(|&modifier| modifier == name) {
@@ -1830,7 +1882,7 @@ impl Norm for SyncReadOnMain {
         group: Concurrency,
         description: "Do not read with `Data(contentsOf:)`, `String(contentsOf:)`, `String(contentsOfFile:)`, `NSData(contentsOf:)` or the `contentsOf` and `contentsOfFile` initializers of `NSString`, `NSArray`, `NSDictionary`, `UIImage` and `NSImage` (also through a type alias) where the main thread runs it: a `View`'s `init`, stored property (`lazy` too) or closure-valued property initializer, or `body`, a `Button` action, an `.onAppear`, `.onChange`, `.onChanged`, `.onEnded`, `.onDisappear`, `.onTapGesture`, `.onLongPressGesture` or `.onSubmit` closure, a `DispatchQueue.main` closure, a `@MainActor` type or function, a helper method of the same type that such code calls, `viewDidLoad`, `viewWillAppear`, `tableView(_:cellForRowAt:)` or `collectionView(_:cellForItemAt:)`; the call blocks until the read finishes, and the interface hangs. A read of a URL written as an `http` or `https` literal is reported everywhere. Test files are left out by default",
         known_problems: &[
-            "A read in a closure that is not one of the callbacks above, a content closure of a SwiftUI view such as a stack, `Form`, `Group`, `Section`, `ScrollView`, `Menu` or `Button`, the content closure of a project type whose initializer or memberwise `@ViewBuilder` stored property takes it, a content closure of `.overlay`, `.background`, `.toolbar`, `.sheet`, `.contextMenu` or a similar modifier, or a collection method such as `map` (a `lazy` one is skipped), goes unreported. The `View` protocol is `@MainActor` in the SwiftUICore interface, so a view builder closure runs on the main actor even when it is `@escaping`; a closure of a type from another package or of a type that no file declares with a `@ViewBuilder` parameter is not followed.",
+            "A closure of a type declared in another package is not followed: the run has no declaration for it.",
             "A URL that reaches the call through a property or a function declared in another file is not followed to its `http` literal.",
             "A helper method is matched to its callers by the name of its type, the method name and the argument labels, not by argument types, and a helper called only from an extension of a `@MainActor` type declared in another file is not followed.",
         ],
@@ -6499,12 +6551,12 @@ extension Row {
     }
 
     #[test]
-    fn syncReadOnMain_WithAProjectTypeTakingAClosureThatIsNotAViewBuilder_ReportsNothing() {
+    fn syncReadOnMain_WithAProjectTypeTakingAClosureThatIsNotAViewBuilder_ReportsOnlyANonEscapingOne() {
         let read = "let data = try? Data(contentsOf: fileURL)";
         let view = view_with(&format!("Row(item: 1) {{\n      {read}\n    }}"));
-        for parameter in ["content: () -> Text", "content: @escaping () -> Text"] {
+        for (parameter, expected) in [("content: () -> Text", 1), ("content: @escaping () -> Text", 0)] {
             let declaration = format!("import SwiftUI\nextension Row {{\n  init(item: Int, {parameter}) {{}}\n}}\n");
-            assert_eq!(settled(SyncReadOnMain, &[&view, &declaration])[0].len(), 0, "{parameter}");
+            assert_eq!(settled(SyncReadOnMain, &[&view, &declaration])[0].len(), expected, "{parameter}");
         }
     }
 
@@ -6530,7 +6582,7 @@ extension Row {
         for body in [
             "let content: () -> Content",
             "@ViewBuilder let content: () -> Content\n  init(_ content: @escaping () -> Content) { self.content = content }",
-            "@ViewBuilder let content: Content\n  init(content: () -> Content) { self.content = content() }",
+            "@ViewBuilder let content: Content\n  init(content: @escaping () -> Content) { self.content = content() }",
         ] {
             let declaration = format!(
                 "import SwiftUI\nstruct Card<Content: View>: View {{\n  {body}\n  var body: some View {{ EmptyView() }}\n}}\n"
@@ -6569,6 +6621,33 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithASynchronousClosureOfAProjectFunction_ReportsTheRead() {
+        let read = "_ = try? Data(contentsOf: fileURL)";
+        let body = |call: &str| view_with(&format!("{call}\n    return Text(\"Row\")"));
+        let direct = body(&format!("run {{ {read} }}"));
+        let labelled = body(&format!("run(work: {{ {read} }})"));
+        let on_self = body(&format!("self.run {{ {read} }}"));
+        let function = "func run(_ work: () -> Void) { work() }";
+        let labelled_function = "func run(work: () -> Void) { work() }";
+        for source in [&direct, &on_self] {
+            assert_eq!(settled(SyncReadOnMain, &[source, function])[0].len(), 1, "{source}");
+            assert!(settled(SyncReadOnMain, &[source, "func run(_ work: @escaping () -> Void) {}"])[0].is_empty());
+            assert!(settled(SyncReadOnMain, &[source, "func run(_ work: (() -> Void)?) {}"])[0].is_empty());
+            assert!(settled(SyncReadOnMain, &[source, "func run(_ count: Int) {}"])[0].is_empty());
+            assert!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].is_empty());
+        }
+        assert_eq!(settled(SyncReadOnMain, &[&labelled, labelled_function])[0].len(), 1);
+        assert!(settled(SyncReadOnMain, &[&labelled, function])[0].is_empty());
+        for call in [
+            format!("withAnimation {{ {read} }}"),
+            format!("autoreleasepool {{ {read} }}"),
+            format!("items.sort {{ _, _ in {read}; return true }}"),
+        ] {
+            assert_eq!(read_ranges(&body(&call)).len(), 1, "{call}");
+        }
     }
 
     #[test]

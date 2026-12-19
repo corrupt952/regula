@@ -483,6 +483,7 @@ struct ClosureParameter {
     defaulted: bool,
     variadic: bool,
     view_builder: bool,
+    synchronous: bool,
 }
 
 impl ClosureParameter {
@@ -560,6 +561,9 @@ impl Signatures {
             } else {
                 result.map_or(0, |result| shape_of_result(result, text))
             };
+            let written_type: Vec<&str> = tokens.iter().map(text).take_while(|&token| token != "=").collect();
+            let synchronous = written_type.contains(&"->")
+                && !written_type.iter().any(|&token| matches!(token, "@escaping" | "escaping" | "?" | "!"));
             let start = names.len();
             names.push_str(label_before_colon(tokens, text).unwrap_or("_"));
             let label_end = names.len();
@@ -580,6 +584,7 @@ impl Signatures {
                     .take_while(|&token| token != "=")
                     .any(|token| matches!(token, "..." | "repeat")),
                 view_builder,
+                synchronous,
             });
         }
         self.entries.push(ClosureSignature { name, initializer, parameters: first..self.parameters.len() });
@@ -598,6 +603,7 @@ impl Signatures {
                 defaulted: false,
                 variadic: false,
                 view_builder,
+                synchronous: false,
             });
         }
         self.entries.push(ClosureSignature { name, initializer: true, parameters: first..self.parameters.len() });
@@ -3083,6 +3089,19 @@ impl Index {
         })
     }
 
+    fn synchronous_closure(&self, name: &str, label: Option<&str>) -> bool {
+        let names = &self.signatures.names;
+        self.closure_signatures(name).any(|signature| {
+            let parameters = &self.signatures.parameters[signature.parameters.clone()];
+            match label {
+                Some(label) => {
+                    parameters.iter().any(|parameter| parameter.label(names) == label && parameter.synchronous)
+                }
+                None => parameters.last().is_some_and(|parameter| parameter.synchronous),
+            }
+        })
+    }
+
     fn match_closure(&self, signature: &ClosureSignature, call: &ClosureOf) -> u64 {
         let parameters = &self.signatures.parameters[signature.parameters.clone()];
         let names = &self.signatures.names;
@@ -3712,6 +3731,7 @@ impl Index {
             Query::MacroConforms(..)
             | Query::ClosureReturnsVoid(..)
             | Query::ViewBuilderClosure(..)
+            | Query::SynchronousClosure(..)
             | Query::KnownType(_)
             | Query::ReferenceType(_)
             | Query::DeclaresMember(_)
@@ -4761,6 +4781,7 @@ impl Index {
             }
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
             Query::ViewBuilderClosure(name, label) => self.view_builder_closure(name, label.as_deref()),
+            Query::SynchronousClosure(name, label) => self.synchronous_closure(name, label.as_deref()),
             Query::GlobalActor(name) => self.global_actor(name_key(name)),
             Query::KnownAttribute(name) => {
                 let key = name_key(name);
