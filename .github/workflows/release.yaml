@@ -83,7 +83,6 @@ jobs:
           cache: false
           install_args: ${{ matrix.tools }}
 
-      # Plan requires a green CI Result on this commit, and CI runs the tests on all three platforms.
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
@@ -174,7 +173,6 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     steps:
-      # The page comes from the linux-x64 binary the build job made for this release.
       - name: Download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

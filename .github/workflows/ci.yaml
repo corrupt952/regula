@@ -13,7 +13,6 @@ concurrency:
 permissions: {}
 
 env:
-  # Debug info only slows the test build here; a failing assertion still reports its file and line.
   CARGO_PROFILE_DEV_DEBUG: "false"
 
 defaults:
@@ -45,8 +44,6 @@ jobs:
       - name: Lint
         run: caim lint
 
-      # The tests include every norm's examples (tests/examples.rs), and the release
-      # workflow runs them once more through each built binary.
       - name: Test
         run: caim test
 
@@ -59,7 +56,6 @@ jobs:
           - runner: ubuntu-26.04
             tools: rust github:tang3cko/Caim
             lint: true
-          # The release builds linux-arm64 too; this is the only place its tests run.
           - runner: ubuntu-26.04-arm
             tools: rust
             lint: false
