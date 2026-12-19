@@ -257,15 +257,9 @@ fn receiver(file: &SourceFile, base: usize, need_value_type: bool) -> Option<Vec
         return known_dictionary(file, base, need_value_type).then(Vec::new);
     }
     match resolve(file, base, &["Dictionary"])? {
-        Resolved::Here(..) => {
-            (!need_value_type || local_written(file, base).is_some_and(value_semantic_value)).then(Vec::new)
-        }
+        Resolved::Here(..) => local_written(file, base).map_or(!need_value_type, value_semantic_value).then(Vec::new),
         Resolved::Elsewhere(_, lookup) => {
-            let mut queries = vec![lookup.unless_other_than(&["Dictionary"])];
-            if need_value_type {
-                queries.push(lookup.values().unless_other_than(VALUE_SEMANTIC));
-            }
-            Some(queries)
+            Some(vec![lookup.unless_other_than(&["Dictionary"]), lookup.values().unless_other_than(VALUE_SEMANTIC)])
         }
     }
 }
@@ -1019,6 +1013,18 @@ mod tests {
         let found = across(&[declaration, &users]);
 
         assert_eq!(found[1].len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAConstructedDefaultAndAClassValue_ReportsOnlyTheValueTypedOnes() {
+        let declaration = "final class Box: ExpressibleByArrayLiteral {\n  init(arrayLiteral elements: Int...) {}\n  func append(_ x: Int) {}\n}\nfinal class Index {\n  var boxes: [String: Box] = [:]\n  var groups: [String: [Int]] = [:]\n}\n";
+        let users = "extension Index {\n  func box(_ k: String) {\n    var v = boxes[k] ?? []\n    v.append(1)\n    boxes[k] = v\n  }\n  func group(_ k: String) {\n    var v = groups[k] ?? []\n    v.append(1)\n    groups[k] = v\n  }\n}\n";
+
+        let found = across(&[declaration, users]);
+
+        assert_eq!(found[1].len(), 1, "{found:?}");
+        let closures = "func f(_ items: [Int], _ k: String) {\n  items.forEach { (d: inout [String: Box]) in\n    var v = d[k] ?? []\n    v.append(1)\n    d[k] = v\n  }\n  items.forEach { (d: inout [String: [Int]]) in\n    var v = d[k] ?? []\n    v.append(1)\n    d[k] = v\n  }\n  items.forEach { (d: inout [String: Box]) in\n    d[k] = (d[k] ?? []) + [1]\n  }\n}\n";
+        assert_eq!(findings(closures).len(), 1);
     }
 
     #[test]
