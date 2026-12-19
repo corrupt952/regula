@@ -5545,6 +5545,18 @@ extension Row {
     }
 
     #[test]
+    fn syncReadOnMain_WithEveryCallbackNameTheRunDeclaresItself_ReportsNothingInsideIt() {
+        for callback in MAIN_CALLBACKS {
+            let source = format!(
+                "func run(_ job: Job, _ fileURL: URL) {{\n  job.{callback} {{ _ = try? Data(contentsOf: fileURL) }}\n}}\n"
+            );
+            let own = format!("struct Job {{\n  func {callback}(_ handler: () -> Void) {{}}\n}}\n");
+            assert_eq!(settled(SyncReadOnMain, &[&source])[0].len(), 1, "{callback}");
+            assert!(settled(SyncReadOnMain, &[&source, &own])[0].is_empty(), "{callback}");
+        }
+    }
+
+    #[test]
     fn syncReadOnMain_WithCommentsStringsAndInterpolation_ReportsOnlyTheCall() {
         let source = view_with(
             "// Data(contentsOf: fileURL)\n    /* String(contentsOf: fileURL) */\n    let a = \"Data(contentsOf: fileURL)\"\n    let b = \"\"\"\n    NSData(contentsOf: fileURL)\n    \"\"\"\n    let c = \"read \\(name) with Data(contentsOf: \\(name))\"\n    let d = #\"Data(contentsOf: fileURL)\"#\n    return Text(a + b + c + d)",
