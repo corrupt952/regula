@@ -1253,8 +1253,15 @@ fn written_path(file: &SourceFile, target: usize) -> Option<(Vec<String>, usize)
     let syntax = &file.syntax;
     let mut names = Vec::new();
     let mut node = target;
-    while syntax.kind(node) == NodeKind::MemberAccessExpr {
-        names.push(unquoted(file.code_text(*file.code_of(node).last()?)).to_string());
+    loop {
+        match syntax.kind(node) {
+            NodeKind::MemberAccessExpr => {
+                names.push(unquoted(file.code_text(*file.code_of(node).last()?)).to_string());
+            }
+            NodeKind::SubscriptCallExpr => names.push("[]".to_string()),
+            NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {}
+            _ => break,
+        }
         node = syntax.children(node).first()?;
     }
     if syntax.kind(node) != NodeKind::DeclReferenceExpr {
@@ -5061,6 +5068,35 @@ extension Row {
 
     fn layout_count(sources: &[&str]) -> usize {
         settled(GuardedLayoutWrite, sources)[0].len()
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithASubscriptOrOptionalChainingTarget_ReportsTheWrite() {
+        for (properties, write) in [
+            ("@State private var sizes: [CGFloat] = []", "sizes[0] = $0"),
+            ("@State private var sizes: [CGFloat] = []", "self.sizes[0] = $0"),
+            ("@Binding var sizes: [CGFloat]", "sizes[index] = $0"),
+            ("@State private var sizes: [String: CGFloat] = [:]", "sizes[\"a\"] = $0"),
+            ("@State private var size: CGSize? = nil", "size?.width = $0"),
+            ("@State private var size: CGSize? = nil", "self.size?.width = $0"),
+            ("@State private var size: CGSize? = nil", "size!.width = $0"),
+            ("@State private var frames: [CGRect] = []", "frames[0].size.width = $0"),
+        ] {
+            let source = geometry_panel(properties, write);
+            assert_eq!(layout_ranges(&source), [write], "{write}");
+        }
+        for (properties, write) in [
+            ("var sizes: [CGFloat] = []", "sizes[0] = $0"),
+            ("@State private var sizes: [CGFloat] = []", "if sizes[0] != $0 { sizes[0] = $0 }"),
+            ("@State private var sizes: [CGFloat] = []", "others[0] = $0"),
+            ("@State private var size: CGSize? = nil", "other?.width = $0"),
+        ] {
+            let source = geometry_panel(properties, write);
+            assert!(layout_ranges(&source).is_empty(), "{write}");
+        }
+        let held = geometry_panel("@State private var tracker: Tracker? = nil", "tracker?.width = $0");
+        assert_eq!(layout_count(&[&held, "final class Tracker { var width: CGFloat = 0 }"]), 0);
+        assert_eq!(layout_count(&[&held, "struct Tracker { var width: CGFloat = 0 }"]), 1);
     }
 
     #[test]
