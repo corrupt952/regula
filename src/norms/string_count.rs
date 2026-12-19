@@ -391,6 +391,18 @@ mod tests {
     }
 
     #[test]
+    fn stringCountInLoop_WithAGenericParameterNamedLikeTheType_ReportsNothing() {
+        for source in [
+            "protocol Sized { var count: Int { get } }\nfunc f<String: Sized>(_ t: String) {\n  var i = 0\n  while i < t.count { i += 1 }\n}",
+            "protocol Sized { var count: Int { get } }\nfinal class Box<Substring: Sized> {\n  func f(_ t: Substring) {\n    var i = 0\n    while i < t.count { i += 1 }\n  }\n}",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+        let other = "protocol Sized { var count: Int { get } }\nfunc g<String: Sized>(_ t: String) {}\nfunc f(_ t: String) {\n  var i = 0\n  while i < t.count { i += 1 }\n}";
+        assert_eq!(count(other), 1);
+    }
+
+    #[test]
     fn stringCountInLoop_WithAPrefixOfTheChainReassigned_ReportsNothing() {
         let page = "final class Page {\n  var text: String = \"\"\n}\n";
         for (receiver, body) in [

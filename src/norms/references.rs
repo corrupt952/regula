@@ -1,4 +1,4 @@
-use super::nodes::{bare, closure_parameters, node_code, node_range, node_text};
+use super::nodes::{bare, closure_parameters, generic_shadows, node_code, node_range, node_text};
 use super::types::Types;
 use crate::syntax::{Context, DeclKind, NodeKind, SourceFile};
 
@@ -13,7 +13,7 @@ pub(super) fn reference(file: &SourceFile, node: usize) -> Option<(&str, usize)>
         Origin::Parameter(parameter) => file.types().nominal(node).or_else(|| inout_nominal(file, parameter))?,
         Origin::Declared(declared, name) => declared_type(file, declared, name)?,
     };
-    (!declares_type(file, nominal)).then_some((nominal, declared_at))
+    (!declares_type(file, nominal) && !generic_shadows(file, node, nominal)).then_some((nominal, declared_at))
 }
 
 pub(super) enum Resolved<'a> {
@@ -94,6 +94,11 @@ pub(crate) fn property_written<'a>(file: &'a SourceFile, index: usize, name: &st
 }
 
 pub(super) fn resolve<'a>(file: &'a SourceFile, node: usize, wanted: &[&str]) -> Option<Resolved<'a>> {
+    resolve_named(file, node, wanted)
+        .filter(|found| !matches!(found, Resolved::Here(nominal, _) if generic_shadows(file, node, nominal)))
+}
+
+fn resolve_named<'a>(file: &'a SourceFile, node: usize, wanted: &[&str]) -> Option<Resolved<'a>> {
     match reference(file, node) {
         Some((nominal, declared_at)) if wanted.contains(&nominal) => Some(Resolved::Here(nominal, declared_at)),
         Some((_, declared_at)) => call_lookup(file, node).map(|lookup| Resolved::Elsewhere(declared_at, lookup)),

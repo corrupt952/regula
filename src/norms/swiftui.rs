@@ -1,5 +1,5 @@
 use super::control_flow::has_comment_between;
-use super::nodes::{closure_parameters, code_slice, last_code_token, node_text, unquoted};
+use super::nodes::{closure_parameters, code_slice, generic_shadows, last_code_token, node_text, unquoted};
 use super::{removal_of, strings};
 use crate::module::{Query, type_path};
 use crate::norm::{Examples, Norm, Options, Reporter};
@@ -174,25 +174,6 @@ impl Norm for ForEachIdSelf {
             ..Examples::default()
         }
     }
-}
-
-fn generic_shadows(file: &SourceFile, declaration: usize, name: &str) -> bool {
-    let syntax = &file.syntax;
-    std::iter::once(declaration)
-        .chain(syntax.ancestors(declaration))
-        .filter_map(|owner| {
-            syntax.children(owner).into_iter().find(|&part| syntax.kind(part) == NodeKind::GenericParameterClause)
-        })
-        .flat_map(|clause| syntax.children(clause))
-        .filter(|&parameter| syntax.kind(parameter) == NodeKind::GenericParameter)
-        .any(|parameter| {
-            code_slice(file, parameter)
-                .iter()
-                .map(|&token| file.code_text(token))
-                .take_while(|&text| text != ":")
-                .last()
-                .is_some_and(|text| unquoted(text) == name)
-        })
 }
 
 fn view_conformance(file: &SourceFile, declaration: usize) -> Option<&'static str> {

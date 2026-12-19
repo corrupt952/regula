@@ -300,6 +300,18 @@ mod tests {
     }
 
     #[test]
+    fn arrayRemoveFirstInLoop_WithAGenericParameterNamedLikeTheType_ReportsNothing() {
+        for source in [
+            "protocol Queue { mutating func removeFirst() }\nfunc f<Array: Queue>(_ q: inout Array) {\n  while ready { q.removeFirst() }\n}",
+            "protocol Queue { mutating func removeFirst() }\nfinal class Box<ContiguousArray: Queue> {\n  func f(_ q: inout ContiguousArray) {\n    while ready { q.removeFirst() }\n  }\n}",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+        let other = "protocol Queue { mutating func removeFirst() }\nfunc g<Array: Queue>(_ q: inout Array) {}\nfunc f(_ q: inout [Int]) {\n  while ready { q.removeFirst() }\n}";
+        assert_eq!(count(other), 1);
+    }
+
+    #[test]
     fn arrayRemoveFirstInLoop_WithAMemberOfAValueDeclaredInsideTheLoop_ReportsOnlyTheOutsideOnes() {
         let declaration = "final class Inbox {\n  var queue: [Int] = []\n}\n";
         let inside =

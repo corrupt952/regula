@@ -227,6 +227,24 @@ mod tests {
     }
 
     #[test]
+    fn concatenationReassignment_WithAGenericParameterNamedLikeTheType_ReportsNothing() {
+        for source in [
+            "func f<String: Joinable>(_ s: inout String, _ x: String) {\n  s = s + x\n}",
+            "func f<Data: Joinable>(_ bytes: inout Data, _ more: Data) {\n  bytes = bytes + more\n}",
+            "func f<Array: Joinable>(_ rows: inout Array, _ more: Array) {\n  var a: Array = rows\n  a = a + more\n}",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
+        assert_eq!(
+            findings(
+                "func g<String: Joinable>(_ x: String) {}\nfunc f(_ s: inout String, _ x: String) {\n  s = s + x\n}"
+            )
+            .0,
+            1
+        );
+    }
+
+    #[test]
     fn concatenationReassignment_WithALocalCollection_ReportsOnlyTheString() {
         assert_eq!(findings("func f(_ m: [Int]) {\n  var a: [Int] = []\n  a = a + m\n}").0, 0);
         assert_eq!(findings("func f(_ m: [Int]) {\n  var a = [Int]()\n  a = a + m\n}").0, 0);
