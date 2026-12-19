@@ -1327,3 +1327,16 @@ fn scanNeeds_IndividualFlags_GateOnlyRequestedFacts() {
     assert!(!Index::build([none]).answers(&query, 0));
     assert!(Index::build([env]).answers(&query, 0));
 }
+
+#[test]
+fn scan_needs_EveryConstant_IsDistinctSingleBitAndAllIsTheirUnion() {
+    let mut union = ScanNeeds::NONE;
+    for (position, constant) in ScanNeeds::DEFINED.iter().enumerate() {
+        assert_eq!(constant.0.count_ones(), 1, "constant {position} is not a single bit");
+        assert!(!union.has(*constant), "constant {position} repeats an earlier bit");
+        union = union.with(*constant);
+    }
+    assert!(ScanNeeds::ALL == union);
+    assert_eq!(ScanNeeds::LAZY_ROWS.0, 1 << 9);
+    assert_eq!(ScanNeeds::MAIN_HELPERS.0, 1 << 10);
+}

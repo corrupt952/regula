@@ -80,9 +80,21 @@ impl ScanNeeds {
     pub(crate) const CLOSURES: Self = Self(1 << 3);
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
-    pub(crate) const LAZY_ROWS: Self = Self(1 << 6);
-    pub(crate) const MAIN_HELPERS: Self = Self(1 << 7);
-    pub(crate) const ALL: Self = Self((1 << 8) - 1);
+    pub(crate) const LAZY_ROWS: Self = Self(1 << 9);
+    pub(crate) const MAIN_HELPERS: Self = Self(1 << 10);
+    pub(crate) const ALL: Self = Self(0b110_0011_1111);
+
+    #[cfg(test)]
+    pub(crate) const DEFINED: [Self; 8] = [
+        Self::TEST_REFERENCES,
+        Self::DELEGATES,
+        Self::ENVIRONMENT,
+        Self::CLOSURES,
+        Self::ORDERED,
+        Self::TYPE_SHAPES,
+        Self::LAZY_ROWS,
+        Self::MAIN_HELPERS,
+    ];
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
