@@ -254,7 +254,9 @@ impl Norm for NoSemaphoreAsyncBridge {
             }
             let Some(base) = syntax.children(callee).first() else { continue };
             if member == Some("wait") {
-                waits.push((call, base));
+                if !times_out_at_once(file, call) {
+                    waits.push((call, base));
+                }
                 continue;
             }
             for task in syntax.ancestors(call) {
@@ -344,6 +346,7 @@ impl Norm for NoSemaphoreAsyncBridge {
                 "func load() {\n  var semaphore = DispatchSemaphore(value: 0)\n  Task {\n    semaphore.signal()\n  }\n  semaphore = DispatchSemaphore(value: 1)\n  semaphore.wait()\n}",
                 "final class Cache {\n  let lock = DispatchSemaphore(value: 1)\n  func update() {\n    lock.wait()\n    lock.signal()\n    Task {\n      lock.wait()\n      await refresh()\n      lock.signal()\n    }\n  }\n}",
                 "func load() {\n  Task {\n    let semaphore = DispatchSemaphore(value: 0)\n    Task {\n      semaphore.signal()\n    }\n    semaphore.wait()\n  }\n}",
+                "func poll() -> Bool {\n  let semaphore = DispatchSemaphore(value: 0)\n  Task {\n    await work()\n    semaphore.signal()\n  }\n  return semaphore.wait(timeout: .now()) == .success\n}",
             ]),
             invalid: strings(&[
                 "func load() -> Int {\n  let semaphore = DispatchSemaphore(value: 0)\n  var result = 0\n  Task {\n    result = await compute()\n    semaphore.signal()\n  }\n  semaphore.wait()\n  return result\n}",
@@ -561,6 +564,22 @@ impl Norm for NonisolatedExtension {
             ..Examples::default()
         }
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`wait(timeout:)` and `wait(wallTimeout:)` take their deadline after the label"
+)]
+fn times_out_at_once(file: &SourceFile, call: usize) -> bool {
+    let syntax = &file.syntax;
+    let Some(list) = syntax.children(call).into_iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList) else {
+        return false;
+    };
+    let arguments = syntax.children(list);
+    let (Some(argument), 1) = (arguments.first(), arguments.len()) else { return false };
+    let written: String = node_text(file, argument).split_whitespace().collect();
+    let deadline = written.strip_prefix("timeout:").or_else(|| written.strip_prefix("wallTimeout:"));
+    matches!(deadline, Some(".now()" | "DispatchTime.now()" | "DispatchWallTime.now()"))
 }
 
 pub(super) struct NoDispatchSyncInAsync;
@@ -1793,7 +1812,7 @@ mod tests {
 
     #[test]
     fn noSemaphoreAsyncBridge_WithASecondWait_ReportsEachWait() {
-        let source = "func f() {\n  let done = DispatchSemaphore(value: 0)\n  Task {\n    done.signal()\n  }\n  done.wait()\n  _ = done.wait(timeout: .now())\n}\n";
+        let source = "func f() {\n  let done = DispatchSemaphore(value: 0)\n  Task {\n    done.signal()\n  }\n  done.wait()\n  _ = done.wait(timeout: .now() + 1)\n}\n";
 
         assert_eq!(bridge(source).len(), 2);
     }
@@ -2284,6 +2303,26 @@ mod tests {
                 bridge_at(source, "done", "done.wait(timeout: .distantFuture)"),
             ]
         );
+    }
+
+    #[test]
+    fn noSemaphoreAsyncBridge_WithAWaitThatTimesOutAtOnce_ReportsOnlyTheWaitsThatBlock() {
+        for polling in [
+            "semaphore.wait(timeout: .now())",
+            "semaphore.wait(timeout: DispatchTime.now())",
+            "semaphore.wait(wallTimeout: .now())",
+            "semaphore.wait(wallTimeout: DispatchWallTime.now())",
+        ] {
+            let source = format!(
+                "func poll() -> Bool {{\n  let semaphore = DispatchSemaphore(value: 0)\n  Task {{\n    await work()\n    semaphore.signal()\n  }}\n  _ = {polling}\n  return semaphore.wait(timeout: .now() + 1) == .success\n}}\n"
+            );
+
+            assert_eq!(
+                bridge_in(&[&source]),
+                [bridge_at(&source, "semaphore", "semaphore.wait(timeout: .now() + 1)")],
+                "{polling}"
+            );
+        }
     }
 
     #[test]
