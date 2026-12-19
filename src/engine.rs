@@ -218,13 +218,15 @@ fn leave_out_options(built_in: &dyn Norm, skipped: &crate::lua::LuaNorm, config:
     }
     let id = built_in.id();
     let (top, overrides) = (config.written_in(&format!("norms.{id}")), config.written_in("overrides"));
-    let tables = config.norms.get_mut(id).map(|settings| (format!("{top}: norms.{id}"), settings)).into_iter().chain(
+    let top_by_key: Vec<(&String, String)> =
+        declared.iter().map(|key| (key, config.written_in(&format!("norms.{id}.{key}")))).collect();
+    let tables = config.norms.get_mut(id).map(|settings| (None, settings)).into_iter().chain(
         config.overrides.iter_mut().enumerate().filter_map(|(index, entry)| {
-            Some((format!("{overrides}: overrides[{index}].norms.{id}"), entry.norms.get_mut(id)?))
+            Some((Some(format!("{overrides}: overrides[{index}].norms.{id}")), entry.norms.get_mut(id)?))
         }),
     );
     let mut known: Option<Vec<String>> = None;
-    for (at, settings) in tables {
+    for (in_override, settings) in tables {
         let keys: Vec<String> = settings.options.values.keys().filter(|key| declared.contains(key)).cloned().collect();
         for key in keys {
             let known = known.get_or_insert_with(|| {
@@ -236,6 +238,10 @@ fn leave_out_options(built_in: &dyn Norm, skipped: &crate::lua::LuaNorm, config:
                 continue;
             }
             settings.options.values.remove(&key);
+            let at = in_override.clone().unwrap_or_else(|| {
+                let file = top_by_key.iter().find(|(name, _)| **name == key).map_or(&top, |(_, file)| file);
+                format!("{file}: norms.{id}")
+            });
             warn_once(format!(
                 "regula: {at}: {key} is an option of the skipped Lua norm {id:?} in {}, not of the built-in norm, so it is left out",
                 skipped.file()

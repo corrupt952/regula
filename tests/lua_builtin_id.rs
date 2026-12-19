@@ -609,6 +609,30 @@ fn check_WithReportUnusedTodoAndAnOptionOnlyTheSkippedLuaNormDeclares_WarnsOnce(
 }
 
 #[test]
+fn check_WithATodoEntryOfTheShadowedIdAndAnOptionOnlyTheLuaNormDeclares_NamesTheOptionsFileOnce() {
+    let project = Project::temporary("lua-option-todo-same-norm");
+    fixture(
+        &project,
+        "inherit = [\"regula.todo.toml\"]\nlua = [\"norms.lua\"]\n\n[norms.duplicate-imports]\nword = \"x\"\n",
+        &copy_and_custom(),
+    );
+    project.write("regula.todo.toml", "[norms.duplicate-imports]\nexclude = [\"B.swift\"]\n");
+
+    let unused = both_jobs(&project, &["check", "--report-unused-todo"]);
+    let check = both_jobs(&project, &["check"]);
+
+    let path = project.root.canonicalize().unwrap().join("norms.lua");
+    let warned = format!(
+        "{}regula: regula.toml: norms.duplicate-imports: word is an option of the skipped Lua norm \"duplicate-imports\" in {}, not of the built-in norm, so it is left out\n",
+        warning(&project, "norms.lua", "duplicate-imports"),
+        path.display()
+    );
+    assert_eq!(stderr(&unused), warned);
+    assert_eq!(unused.status.code(), Some(0), "{}", stdout(&unused));
+    assert_eq!(stderr(&check), warned);
+}
+
+#[test]
 fn check_WithAnOptionNeitherNormDeclares_StillExitsTwo() {
     let project = Project::temporary("lua-option-unknown");
     classes(&project, "lua = [\"norms.lua\"]\n\n[norms.final-class]\nenabled = true\nbogus = 1\n");
