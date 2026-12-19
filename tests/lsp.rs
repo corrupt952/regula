@@ -371,6 +371,33 @@ fn lsp_binary_with_a_lua_norm_of_a_built_in_id_publishes_the_built_in_diagnostic
     let _ = std::fs::remove_dir_all(&control);
 }
 
+#[test]
+fn lsp_binary_with_an_option_only_the_skipped_lua_norm_declares_warns_once_across_a_reload() {
+    let text = "import Foundation\nimport Foundation\n";
+    let copy = "regula.norm { id = \"duplicate-imports\", options = { word = \"string\" }, check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n";
+    let dir = temp_dir("shadowed-option");
+    std::fs::write(dir.join("regula.toml"), "lua = [\"n.lua\"]\n\n[norms.duplicate-imports]\nword = \"x\"\n")
+        .expect("write regula.toml");
+    std::fs::write(dir.join("n.lua"), copy).expect("write n.lua");
+    std::fs::write(dir.join("A.swift"), text).expect("write A.swift");
+
+    let served = serve_reload_and_exit(&dir, text);
+
+    let lua = dir.canonicalize().expect("canonical").join("n.lua");
+    assert_eq!(served.reloaded["params"]["diagnostics"][0]["code"], "duplicate-imports", "{}", served.reloaded);
+    assert_eq!(
+        served.stderr,
+        format!(
+            "regula: the Lua norm \"duplicate-imports\" in {path} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {path}\n\
+             regula: regula.toml: norms.duplicate-imports: word is an option of the skipped Lua norm \"duplicate-imports\" in {path}, not of the built-in norm, so it is left out\n",
+            path = lua.display()
+        )
+    );
+    assert_eq!(served.code, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn open_and_fix_all(dir: &std::path::Path, name: &str, text: &str) -> (Value, Value) {
     let path = dir.join(name);
     std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");

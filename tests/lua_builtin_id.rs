@@ -588,6 +588,27 @@ fn check_WithAnOptionOnlyTheSkippedLuaNormDeclares_LeavesItOutAndWarns() {
 }
 
 #[test]
+fn check_WithReportUnusedTodoAndAnOptionOnlyTheSkippedLuaNormDeclares_WarnsOnce() {
+    let project = Project::temporary("lua-option-todo");
+    fixture(
+        &project,
+        "inherit = [\"regula.todo.toml\"]\nlua = [\"norms.lua\"]\n\n[norms.duplicate-imports]\nword = \"x\"\n",
+        &copy_and_custom(),
+    );
+    project.write("regula.todo.toml", "[norms.custom-lua]\nexclude = [\"B.swift\"]\n");
+
+    let check = both_jobs(&project, &["check", "--report-unused-todo"]);
+
+    let path = project.root.canonicalize().unwrap().join("norms.lua");
+    let left_out = format!(
+        "regula: regula.toml: norms.duplicate-imports: word is an option of the skipped Lua norm \"duplicate-imports\" in {}, not of the built-in norm, so it is left out\n",
+        path.display()
+    );
+    assert_eq!(stderr(&check), format!("{}{left_out}", warning(&project, "norms.lua", "duplicate-imports")));
+    assert_eq!(check.status.code(), Some(0), "{}", stdout(&check));
+}
+
+#[test]
 fn check_WithAnOptionNeitherNormDeclares_StillExitsTwo() {
     let project = Project::temporary("lua-option-unknown");
     classes(&project, "lua = [\"norms.lua\"]\n\n[norms.final-class]\nenabled = true\nbogus = 1\n");
