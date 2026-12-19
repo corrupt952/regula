@@ -33,12 +33,26 @@ pub(super) fn annotation(file: &SourceFile, node: usize) -> Option<&str> {
 
 pub(super) fn constructed_collection(file: &SourceFile, node: usize) -> Option<&str> {
     let Origin::Declared(declared, name) = origin(file, node)?.0 else { return None };
+    let callee = constructor(file, declared, name)?;
+    (file.syntax.kind(callee) == NodeKind::CollectionExpr || generic_name(file, callee).is_some())
+        .then(|| node_text(file, callee).trim())
+}
+
+fn constructor(file: &SourceFile, declared: usize, name: &str) -> Option<usize> {
     let bound = Types::bound_named(file, declared, name)?;
     let call = bound.value.filter(|_| bound.annotation.is_none())?;
     let syntax = &file.syntax;
     (syntax.kind(call) == NodeKind::FunctionCallExpr).then_some(())?;
-    let callee = syntax.children(call).first()?;
-    (syntax.kind(callee) == NodeKind::CollectionExpr).then(|| node_text(file, callee).trim())
+    syntax.children(call).first()
+}
+
+fn generic_name(file: &SourceFile, callee: usize) -> Option<&str> {
+    let syntax = &file.syntax;
+    (syntax.kind(callee) == NodeKind::DeclReferenceExpr).then_some(())?;
+    let clause =
+        syntax.children(callee).into_iter().find(|&child| syntax.kind(child) == NodeKind::GenericArgumentClause)?;
+    let (start, end) = (syntax.nodes[callee].start as usize, syntax.nodes[clause].start as usize);
+    Some(bare(file.text[start..end].trim()))
 }
 
 fn origin(file: &SourceFile, node: usize) -> Option<(Origin<'_>, usize)> {
@@ -89,14 +103,15 @@ fn property_of_enclosing_type(file: &SourceFile, name: &str, at: usize) -> Optio
 
 fn declared_type<'a>(file: &'a SourceFile, declared: usize, name: &str) -> Option<&'a str> {
     let types = file.types();
-    types.declared_nominal(declared, name).or_else(|| {
-        let bound = Types::bound_named(file, declared, name)?;
-        let call = bound.value.filter(|_| bound.annotation.is_none())?;
-        let syntax = &file.syntax;
-        (syntax.kind(call) == NodeKind::FunctionCallExpr).then_some(())?;
-        let callee = syntax.children(call).first()?;
-        (syntax.kind(callee) == NodeKind::CollectionExpr).then(|| types.nominal(callee)).flatten()
-    })
+    if let Some(callee) = constructor(file, declared, name) {
+        if file.syntax.kind(callee) == NodeKind::CollectionExpr {
+            return types.nominal(callee);
+        }
+        if let Some(generic) = generic_name(file, callee) {
+            return Some(generic);
+        }
+    }
+    types.declared_nominal(declared, name)
 }
 
 #[expect(

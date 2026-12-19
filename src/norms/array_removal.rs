@@ -254,7 +254,7 @@ mod tests {
     fn arrayRemoveFirstInLoop_WithTheArrayDeclaredElsewhere_FollowsItsType() {
         for (source, expected) in [
             ("func f() {\n  var q: [Int] = []\n  while ready { q.removeFirst() }\n}", 1),
-            ("func f() {\n  var q = Array<Int>()\n  while ready { q.removeFirst() }\n}", 0),
+            ("func f() {\n  var q = Array<Int>()\n  while ready { q.removeFirst() }\n}", 1),
             ("func f() {\n  var q = [Int](repeating: 0, count: 3)\n  while ready { q.removeFirst() }\n}", 1),
             ("func f() {\n  var q: ArraySlice<Int> = []\n  while ready { q.removeFirst() }\n}", 0),
             ("func f() {\n  var q = Deque<Int>()\n  while ready { q.removeFirst() }\n}", 0),
@@ -290,6 +290,28 @@ mod tests {
         ] {
             assert_eq!(count(source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithAGenericInitializer_ReportsOnlyTheArrays() {
+        for (declaration, expected) in [
+            ("var q = Array<Int>()", 1),
+            ("var q = Array<String>(repeating: \"\", count: 3)", 1),
+            ("var q = ContiguousArray<Int>()", 1),
+            ("var q = Array<[Int]>()", 1),
+            ("var q = Set<Int>()", 0),
+            ("var q = Deque<Int>()", 0),
+            ("var q = ArraySlice<Int>()", 0),
+            ("var q = Dictionary<Int, Int>()", 0),
+        ] {
+            let source = format!("func f() {{\n  {declaration}\n  while ready {{\n    q.removeFirst()\n  }}\n}}\n");
+
+            assert_eq!(count(&source), expected, "{declaration}");
+        }
+        let property = "final class A {\n  var queue = Array<Int>()\n  func run() {\n    while ready { queue.removeFirst() }\n  }\n}\n";
+        assert_eq!(count(property), 1);
+        let shadowed = "struct Array<T> {}\nfunc f() {\n  var q = Array<Int>()\n  while ready { q.removeFirst() }\n}\n";
+        assert_eq!(count(shadowed), 0);
     }
 
     #[test]

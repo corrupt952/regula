@@ -493,7 +493,12 @@ mod tests {
         for (declaration, expected) in [
             ("var d = [String: [Int]]()", 1),
             ("var d = [String: String]()", 1),
-            ("var d = Dictionary<String, [Int]>()", 0),
+            ("var d = Dictionary<String, [Int]>()", 1),
+            ("var d = Dictionary<String, Set<Int>>()", 1),
+            ("var d = Dictionary<String, String>()", 1),
+            ("var d = Dictionary<String, Box>()", 0),
+            ("var d = Dictionary<String, [Int]?>()", 0),
+            ("var d = Dictionary<String, Int>()", 0),
             ("var d = [String: Box]()", 0),
             ("var d = [String: [Int]?]()", 0),
             ("var d = [String: Int]()", 0),

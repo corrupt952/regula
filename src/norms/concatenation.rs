@@ -160,6 +160,25 @@ mod tests {
     }
 
     #[test]
+    fn concatenationReassignment_WithAGenericInitializer_ReportsTheStoredCollection() {
+        for source in [
+            "var a = Array<Int>()\na = a + [1]",
+            "var a = ContiguousArray<Int>()\na = a + b",
+            "final class A {\n  var rows = Array<String>(repeating: \"\", count: 2)\n  func f(_ x: [String]) { rows = rows + x }\n}",
+        ] {
+            assert_eq!(findings(source).0, 1, "{source}");
+        }
+        for source in [
+            "var a = Set<Int>()\na = a + b",
+            "var a = Dictionary<String, Int>()\na = a + b",
+            "func f(_ m: [Int]) {\n  var a = Array<Int>()\n  a = a + m\n}",
+            "struct Array<T> {}\nvar a = Array<Int>()\na = a + b",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
+    }
+
+    #[test]
     fn concatenationReassignment_WithALocalOrInoutData_Reports() {
         for source in [
             "func f(_ more: Data) {\n  var bytes = Data()\n  bytes = bytes + more\n}",
