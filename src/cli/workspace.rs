@@ -252,8 +252,8 @@ pub(crate) fn build_lsp_workspace(
     config_path: Option<&Path>,
     sdk_cache: Option<Arc<crate::sdk::Facts>>,
 ) -> Result<LspWorkspace, String> {
-    let config = Config::load_skipping(config_path, root, None)?;
-    let norms = engine::norms(&config)?;
+    let mut config = Config::load_skipping(config_path, root, None)?;
+    let norms = engine::norms(&mut config)?;
     let available = std::thread::available_parallelism().map_or(1, |count| count.get());
     let sdk = sdk_cache
         .unwrap_or_else(|| Arc::new(crate::sdk::Facts::new(crate::sdk::Lookup::of(available, config.seed.platforms))));
