@@ -146,41 +146,52 @@ fn at_front(file: &SourceFile, call: usize, method: &str) -> bool {
 
 fn bounded_window(file: &SourceFile, call: usize, receiver: usize) -> bool {
     let syntax = &file.syntax;
-    let Some(enclosing) = syntax.ancestors(call).find(|&ancestor| {
-        matches!(
-            syntax.kind(ancestor),
-            NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt | NodeKind::ClosureExpr
-        )
-    }) else {
-        return false;
-    };
     let name: Vec<&str> = node_code(file, receiver).iter().map(|&token| file.token_text(token)).collect();
-    let (start, end) = node_range(file, enclosing);
-    let appends = code_in(file, start, end).windows(name.len() + 2).any(|window| {
-        window.iter().zip(name.iter().chain(&[".", "append"])).all(|(&token, &want)| file.token_text(token) == want)
-    });
-    appends
-        && syntax
-            .ancestors(call)
-            .take_while(|&ancestor| ancestor != enclosing)
-            .any(|ancestor| syntax.kind(ancestor) == NodeKind::IfExpr && grows_past_a_limit(file, ancestor, &name))
+    syntax.ancestors(call).any(|ancestor| {
+        matches!(syntax.kind(ancestor), NodeKind::IfExpr | NodeKind::GuardStmt | NodeKind::WhileStmt)
+            && keeps_within_a_limit(file, ancestor, &name)
+            && syntax
+                .ancestors(ancestor)
+                .find(|&outer| {
+                    matches!(
+                        syntax.kind(outer),
+                        NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt | NodeKind::ClosureExpr
+                    )
+                })
+                .is_some_and(|outer| {
+                    let (start, end) = node_range(file, outer);
+                    code_in(file, start, end).windows(name.len() + 2).any(|window| {
+                        window
+                            .iter()
+                            .zip(name.iter().chain(&[".", "append"]))
+                            .all(|(&token, &want)| file.token_text(token) == want)
+                    })
+                })
+    })
 }
 
-fn grows_past_a_limit(file: &SourceFile, branch: usize, name: &[&str]) -> bool {
+fn keeps_within_a_limit(file: &SourceFile, statement: usize, name: &[&str]) -> bool {
     let syntax = &file.syntax;
-    let (start, _) = node_range(file, branch);
-    let Some(block) = syntax.children(branch).into_iter().find(|&part| syntax.kind(part) == NodeKind::CodeBlock) else {
+    let (start, _) = node_range(file, statement);
+    let Some(block) = syntax.children(statement).into_iter().find(|&part| syntax.kind(part) == NodeKind::CodeBlock)
+    else {
         return false;
     };
+    let guard = syntax.kind(statement) == NodeKind::GuardStmt;
     let condition = code_in(file, start, node_range(file, block).0);
     let texts: Vec<&str> = condition.iter().map(|&token| file.token_text(token)).collect();
+    let (forward, reversed): (&[&str], &[&str]) =
+        if guard { (&["<=", "<", "=="], &[">=", ">", "=="]) } else { (&[">", ">=", "=="], &["<", "<=", "=="]) };
     let wanted = name.len() + 2;
     (0..texts.len()).any(|at| {
         texts[at..].starts_with(name)
             && texts.get(at + name.len()) == Some(&".")
             && texts.get(at + name.len() + 1) == Some(&"count")
-            && matches!(texts.get(at + wanted), Some(&(">" | ">=")))
-            && condition.get(at + wanted + 1).is_some_and(|&bound| fixed_limit(file, bound))
+            && (texts.get(at + wanted).is_some_and(|operator| forward.contains(operator))
+                && condition.get(at + wanted + 1).is_some_and(|&bound| fixed_limit(file, bound))
+                || at >= 2
+                    && texts.get(at - 1).is_some_and(|operator| reversed.contains(operator))
+                    && fixed_limit(file, condition[at - 2]))
     })
 }
 
@@ -620,6 +631,42 @@ mod tests {
         ] {
             assert_eq!(count(&window(declaration, guard, append)), 1, "{declaration} {guard} {append}");
         }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithOtherBoundForms_ReportsOnlyTheUnbounded() {
+        let wrap = |body: &str| {
+            format!(
+                "func smooth(_ samples: [Double], _ limit: Int) {{\n  var window: [Double] = []\n  for sample in samples {{\n    window.append(sample)\n    {body}\n  }}\n}}\n"
+            )
+        };
+        for body in [
+            "if limit < window.count { window.removeFirst() }",
+            "if limit <= window.count { window.removeFirst() }",
+            "if 5 < window.count { window.removeFirst() }",
+            "if window.count == limit { window.removeFirst() }",
+            "if limit == window.count { window.removeFirst() }",
+            "guard window.count <= limit else {\n      window.removeFirst()\n      continue\n    }",
+            "guard window.count < limit else {\n      window.removeFirst()\n      continue\n    }",
+            "guard limit >= window.count else {\n      window.removeFirst()\n      continue\n    }",
+            "while window.count > limit { window.removeFirst() }",
+            "while limit < window.count { window.removeFirst() }",
+        ] {
+            assert_eq!(count(&wrap(body)), 0, "{body}");
+        }
+        for body in [
+            "if limit > window.count { window.removeFirst() }",
+            "if window.count < limit { window.removeFirst() }",
+            "guard window.count >= limit else {\n      window.removeFirst()\n      continue\n    }",
+            "while window.count < limit { window.removeFirst() }",
+            "while ready { window.removeFirst() }",
+        ] {
+            assert_eq!(count(&wrap(body)), 1, "{body}");
+        }
+        let without_append = "func f(_ window: inout [Int], _ limit: Int) {\n  while window.count > limit {\n    window.removeFirst()\n  }\n}\n";
+        assert_eq!(count(without_append), 1);
+        let outer_without_append = "func f(_ window: inout [Int], _ limit: Int, _ xs: [Int]) {\n  for _ in xs {\n    while window.count > limit {\n      window.removeFirst()\n    }\n  }\n}\n";
+        assert_eq!(count(outer_without_append), 1);
     }
 
     #[test]
