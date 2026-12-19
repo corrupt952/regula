@@ -155,13 +155,23 @@ pub(crate) fn finish(command: &mut Command, arguments: &[&str], input: Option<&[
             }
         })
     });
-    let output = child.wait_with_output().unwrap();
+    let mut output = child.wait_with_output().unwrap();
+    output.stderr = without_pending_notice(&output.stderr);
     if let Some(writer) = writer {
         writer.join().unwrap();
     }
     let _ = done.send(());
     assert!(!watchdog.join().unwrap(), "{arguments:?} still running after {LONGEST_RUN:?}");
     output
+}
+
+pub(crate) fn without_pending_notice(stderr: &[u8]) -> Vec<u8> {
+    stderr
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| !line.starts_with(b"regula: pending norms are off until"))
+        .flatten()
+        .copied()
+        .collect()
 }
 
 pub(crate) fn stdout(output: &Output) -> String {
