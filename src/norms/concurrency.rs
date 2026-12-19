@@ -448,7 +448,10 @@ impl<'a> Stability<'a> {
                             syntax.kind(operator) == NodeKind::AssignmentExpr
                                 || (syntax.kind(operator) == NodeKind::BinaryOperatorExpr
                                     && node_text(file, operator).trim().ends_with('=')
-                                    && !matches!(node_text(file, operator).trim(), "==" | "!=" | "<=" | ">=" | "==="))
+                                    && !matches!(
+                                        node_text(file, operator).trim(),
+                                        "==" | "!=" | "<=" | ">=" | "===" | "!=="
+                                    ))
                         })
                 }
                 _ => false,
@@ -2317,6 +2320,13 @@ mod tests {
                 bridge_at(source, "done", "done.wait(timeout: .distantFuture)"),
             ]
         );
+    }
+
+    #[test]
+    fn noSemaphoreAsyncBridge_WithAnIdentityComparisonOfTheSemaphore_ReportsTheWait() {
+        let source = "func f(_ other: DispatchSemaphore) {\n  var done = DispatchSemaphore(value: 0)\n  if done !== other {}\n  Task {\n    done.signal()\n  }\n  done.wait()\n}\n";
+
+        assert_eq!(bridge_in(&[source]), [bridge_at(source, "done", "done.wait()")]);
     }
 
     #[test]
