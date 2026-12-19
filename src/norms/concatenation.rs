@@ -565,6 +565,15 @@ mod tests {
     }
 
     #[test]
+    fn concatenationReassignment_WithShorthandClosureParameters_FollowsTheSeed() {
+        let source = "func f(_ items: [String]) {\n  _ = items.reduce(into: \"\") { $0 = $0 + $1 }\n  _ = items.reduce(into: 0) { $0 = $0 + 1 }\n  _ = items.reduce(into: [Int]()) { $0 = $0 + [1] }\n}\n";
+
+        let found = crate::module::settled(ConcatenationReassignment, &[source]);
+
+        assert_eq!(found[0].len(), 1);
+    }
+
+    #[test]
     fn concatenationReassignment_WithFixes_RewritesOnlyTheOperator() {
         for (source, expected) in [
             ("var s = \"\"\ns = s + \"x\"\n", "var s = \"\"\ns += \"x\"\n"),

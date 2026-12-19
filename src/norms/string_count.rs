@@ -357,6 +357,25 @@ mod tests {
     }
 
     #[test]
+    fn stringCountInLoop_WithShorthandClosureParameters_FollowsTheElementType() {
+        let source = "func f(_ lines: [String], _ numbers: [Int]) {\n  var i = 0\n  lines.forEach { while i < $0.count { i += 1 } }\n  numbers.forEach { while i < $0.count { i += 1 } }\n  _ = numbers.reduce(into: \"\") { while i < $0.count { i += 1 } }\n  _ = lines.reduce(into: 0) { while i < $1.count { i += 1 } }\n}\n";
+
+        let found = crate::module::settled(StringCountInLoop, &[source]);
+
+        assert_eq!(found[0].len(), 3);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithShorthandElementsDeclaredInAnotherFile_Reports() {
+        let declaration = "final class Page {\n  var lines: [String] = []\n  var numbers: [Int] = []\n}\nfunc makeLines() -> [String] { [] }\n";
+        let users = "extension Page {\n  func run() {\n    var i = 0\n    lines.forEach { while i < $0.count { i += 1 } }\n    numbers.forEach { while i < $0.count { i += 1 } }\n    self.lines.forEach { while i < $0.count { i += 1 } }\n    let made = makeLines()\n    made.forEach { while i < $0.count { i += 1 } }\n  }\n}\n";
+
+        let found = crate::module::settled(StringCountInLoop, &[declaration, users]);
+
+        assert_eq!(found[1].len(), 3);
+    }
+
+    #[test]
     fn stringCountInLoop_WithAClosureParameter_ReportsTheString() {
         let caller = "func f(_ lines: [String]) {\n  var i = 0\n  _ = lines.reduce(into: \"\") { text, line in\n    while i < text.count { i += 1 }\n  }\n  _ = lines.reduce(into: [Int]()) { rows, line in\n    while i < rows.count { i += 1 }\n  }\n  let measure = { (note: String) in\n    while i < note.count { i += 1 }\n  }\n}\n";
 

@@ -945,6 +945,25 @@ pub(crate) fn written_nominal(written: &str) -> Option<&str> {
     (!base.is_empty() && base.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(base)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`[T]` and `Name<T>` are Swift's type syntax for the element of a standard-library collection, and `?` and `!` close an optional type"
+)]
+pub(crate) fn element_nominal(written: &str) -> Option<&str> {
+    let written = written.trim();
+    if written.ends_with(['?', '!']) {
+        return None;
+    }
+    if let Some(inner) = written.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return (written_nominal(written) == Some("Array")).then(|| written_nominal(inner)).flatten();
+    }
+    let (base, rest) = written.split_once('<')?;
+    let base = base.trim();
+    let base = base.strip_prefix("Swift.").unwrap_or(base);
+    let inner = rest.strip_suffix('>')?;
+    matches!(base, "Array" | "ContiguousArray" | "ArraySlice" | "Set").then(|| written_nominal(inner)).flatten()
+}
+
 fn annotation_of<'f>(file: &'f SourceFile, bound: &Bound) -> Option<&'f str> {
     bound.annotation.map(|node| node_text(file, node).trim())
 }

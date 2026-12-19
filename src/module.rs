@@ -1964,20 +1964,29 @@ impl Declared {
                     if let Some(nominal) = crate::norms::property_nominal(file, index, name) {
                         scratch.stored_types.push((nominal_member_key(owner, name), name_key(nominal)));
                     }
+                    if let Some(element) = crate::norms::property_element(file, index, name) {
+                        scratch.stored_types.push((nominal_member_key(owner, &format!("{name}[]")), name_key(element)));
+                    }
                 }
             }
             if nominals
                 && decl.kind == DeclKind::Func
                 && let Some((name, _)) = function
-                && let Some(nominal) = crate::norms::written_nominal(return_written(file, decl, &mut return_buffer))
             {
-                let nominal = name_key(nominal);
-                match (decl.context, outer) {
-                    (Context::TypeBody, Some(owner)) => {
-                        scratch.stored_types.push((nominal_member_key(owner, &format!("{name}()")), nominal));
+                let written = return_written(file, decl, &mut return_buffer);
+                let nominal =
+                    crate::norms::written_nominal(written).map(|written| (name.to_string(), name_key(written)));
+                let element =
+                    crate::norms::element_nominal(written).map(|written| (format!("{name}[]"), name_key(written)));
+                for (label, ty) in nominal.into_iter().chain(element) {
+                    match (decl.context, outer) {
+                        (Context::TypeBody, Some(owner)) => {
+                            let label = label.replacen(name, &format!("{name}()"), 1);
+                            scratch.stored_types.push((nominal_member_key(owner, &label), ty));
+                        }
+                        (Context::File, _) => scratch.returns.push((nominal_returns_key(&label), ty)),
+                        _ => {}
                     }
-                    (Context::File, _) => scratch.returns.push((nominal_returns_key(name), nominal)),
-                    _ => {}
                 }
             }
             if let Some((_, key)) = function {
