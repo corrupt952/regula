@@ -2972,12 +2972,19 @@ impl Index {
         shapes == VOID_CLOSURE
     }
 
-    fn closure_parameter(&self, function: &str, owner: &ClosureOwner, call: &ClosureOf, effect: ClosureEffect) -> bool {
+    fn closure_parameter(
+        &self,
+        function: &str,
+        owner: &ClosureOwner,
+        call: &ClosureOf,
+        effect: ClosureEffect,
+        target: u32,
+    ) -> bool {
         let owners: Vec<u64> = match owner {
-            ClosureOwner::Type(name) => vec![qualified_key(name)],
-            ClosureOwner::Bare(within) => {
-                [Some(0), within.as_deref().map(qualified_key)].into_iter().flatten().collect()
-            }
+            ClosureOwner::Type(name) => self.type_and_supertypes(name, target),
+            ClosureOwner::Bare(within) => std::iter::once(0)
+                .chain(within.as_deref().into_iter().flat_map(|name| self.type_and_supertypes(name, target)))
+                .collect(),
         };
         let pick = |parameter: &ClosureParameter| match parameter.effects {
             0 => ESCAPING_CLOSURE | SYNC_CLOSURE,
@@ -2992,6 +2999,26 @@ impl Index {
             ClosureEffect::Async => (ASYNC_CLOSURE, SYNC_CLOSURE),
         };
         effects & wanted != 0 && effects & other == 0
+    }
+
+    fn type_and_supertypes(&self, name: &str, target: u32) -> Vec<u64> {
+        let graph = self.inheritance();
+        let mut owners = vec![qualified_key(name)];
+        let mut pending: Vec<NodeId> = self.roots(TypeRef::written(name), target).collect();
+        let mut seen = KeySet::default();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            owners.push(self.symbols.get(graph.node(node).symbol).path);
+            let parents =
+                graph.superclasses.at(node.0 as usize).iter().copied().chain(self.conformances_of(node, target));
+            pending.extend(parents.filter_map(|parent| match parent {
+                Parent::Local(parent) => Some(parent),
+                Parent::External(_) => None,
+            }));
+        }
+        owners
     }
 
     fn match_closure(
@@ -4589,7 +4616,7 @@ impl Index {
             }
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
             Query::ClosureParameter { function, owner, call, effect } => {
-                self.closure_parameter(function, owner, call, *effect)
+                self.closure_parameter(function, owner, call, *effect, target)
             }
             Query::GlobalActor(name) => self.global_actor(name_key(name)),
             Query::KnownAttribute(name) => {

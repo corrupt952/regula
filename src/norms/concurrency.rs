@@ -584,7 +584,6 @@ fn times_out_at_once(file: &SourceFile, call: usize) -> bool {
     let deadline = written.strip_prefix("timeout:").or_else(|| written.strip_prefix("wallTimeout:"));
     matches!(deadline, Some(".now()" | "DispatchTime.now()" | "DispatchWallTime.now()"))
 }
-
 pub(super) struct NoDispatchSyncInAsync;
 
 impl Norm for NoDispatchSyncInAsync {
@@ -3187,5 +3186,24 @@ mod tests {
 
         assert_eq!(sync_in(&[source]), [sync_at(source, "self.queue.sync {}")]);
         assert_eq!(sync_in(&[source, other]), [sync_at(source, "self.queue.sync {}")]);
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithACallOfAnInheritedMethod_FollowsItsParameter() {
+        let base = "class Base {\n  func run(_ body: () -> Void) {\n    body()\n  }\n}\n";
+        let child = "final class Child: Base {\n  func show(_ queue: DispatchQueue) async {\n    run {\n      queue.sync {}\n    }\n  }\n}\n";
+        let together = format!("{child}{base}");
+        let through_self = "final class Child: Base {\n  func show(_ queue: DispatchQueue) async {\n    self.run {\n      queue.sync {}\n    }\n  }\n}\n";
+        let protocol = "protocol Runner {}\nextension Runner {\n  func run(_ body: () -> Void) {\n    body()\n  }\n}\n";
+        let conforming = "final class Child: Runner {\n  func show(_ queue: DispatchQueue) async {\n    run {\n      queue.sync {}\n    }\n  }\n}\n";
+        let escaping = "class Base {\n  func run(_ body: @escaping () -> Void) {}\n}\n";
+        let unrelated = "class Base {}\nfinal class Other {\n  func run(_ body: () -> Void) {\n    body()\n  }\n}\n";
+
+        assert_eq!(sync_in(&[child, base]), [sync_at(child, "queue.sync {}")]);
+        assert_eq!(sync_in(&[&together]), [sync_at(&together, "queue.sync {}")]);
+        assert_eq!(sync_in(&[through_self, base]), [sync_at(through_self, "queue.sync {}")]);
+        assert_eq!(sync_in(&[conforming, protocol]), [sync_at(conforming, "queue.sync {}")]);
+        assert_eq!(sync_in(&[child, escaping]), Found::new());
+        assert_eq!(sync_in(&[child, unrelated]), Found::new());
     }
 }
