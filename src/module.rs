@@ -1387,7 +1387,35 @@ const ACCESSED: &str = ":accessed";
 
 const MUTATING: &str = ":mutating";
 
-const STRING_MUTATION_OWNERS: &[&str] = &["StringProtocol", "RangeReplaceableCollection"];
+const STRING_PROTOCOLS: &[&str] = &[
+    "StringProtocol",
+    "RangeReplaceableCollection",
+    "BidirectionalCollection",
+    "Collection",
+    "Sequence",
+    "TextOutputStream",
+    "TextOutputStreamable",
+    "Hashable",
+    "Equatable",
+    "Comparable",
+    "CustomStringConvertible",
+    "CustomDebugStringConvertible",
+    "LosslessStringConvertible",
+    "CustomReflectable",
+    "ExpressibleByStringLiteral",
+    "ExpressibleByExtendedGraphemeClusterLiteral",
+    "ExpressibleByUnicodeScalarLiteral",
+    "ExpressibleByStringInterpolation",
+    "Encodable",
+    "Decodable",
+    "CodingKeyRepresentable",
+    "MirrorPath",
+    "Sendable",
+];
+
+fn mutating_method_key(method: &str) -> u64 {
+    nominal_member_key(0, &format!("{method}{MUTATING}"))
+}
 
 fn nominal_returns_key(function: &str) -> u64 {
     name_key(&format!("{function}():nominal"))
@@ -2013,11 +2041,9 @@ impl Declared {
                 && decl.has_modifier("mutating")
                 && !decl.is_static()
                 && let Some(name) = decl.name.as_deref()
-                && let Some(owner) = outer
+                && let Some(declared_in) = decl.parent.and_then(|parent| file.decls[parent].name.as_deref())
             {
-                scratch
-                    .stored_types
-                    .push((nominal_member_key(owner, &format!("{name}{MUTATING}")), name_key("mutating")));
+                scratch.stored_types.push((mutating_method_key(name), name_key(declared_in)));
             }
             if nominals
                 && decl.kind == DeclKind::Func
@@ -3033,10 +3059,12 @@ impl Index {
     }
 
     fn mutating_string_method(&self, owner: &str, method: &str) -> bool {
-        std::iter::once(owner).chain(STRING_MUTATION_OWNERS.iter().copied()).any(|owner| {
-            let key = nominal_member_key(qualified_key(owner), &format!("{method}{MUTATING}"));
-            let first = self.stored_types.partition_point(|&(other, _)| other < key);
-            self.stored_types.get(first).is_some_and(|&(other, _)| other == key)
+        let key = mutating_method_key(method);
+        let first = self.stored_types.partition_point(|&(other, _)| other < key);
+        self.stored_types[first..].iter().take_while(|&&(other, _)| other == key).any(|&(_, declared_in)| {
+            declared_in == name_key(owner)
+                || STRING_PROTOCOLS.iter().any(|&protocol| name_key(protocol) == declared_in)
+                || self.declares_protocol(&declared_in)
         })
     }
 

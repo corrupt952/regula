@@ -230,7 +230,8 @@ fn methods_called_on<'a>(file: &'a SourceFile, (start, end): (usize, usize), nam
         .filter(|&at| texts[at..].starts_with(&receiver))
         .filter_map(|at| {
             let after = at + receiver.len();
-            (texts.get(after) == Some(&".") && texts.get(after + 2) == Some(&"(")).then(|| texts[after + 1])
+            (texts.get(after) == Some(&".") && matches!(texts.get(after + 2), Some(&("(" | "{"))))
+                .then(|| texts[after + 1])
         })
         .filter(|method| !MUTATING.contains(method))
         .collect();
@@ -430,6 +431,37 @@ mod tests {
         assert_eq!(crate::module::settled(StringCountInLoop, &[unrelated])[0].len(), 1);
         let reads = "func f(_ text: String) {\n  var i = 0\n  while i < text.count {\n    use(text.hasPrefix(\"a\"))\n    i += 1\n  }\n}\n";
         assert_eq!(count(reads), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAMutatingMethodOfAConformedProtocolOrATrailingClosure_ReportsNothing() {
+        let caller = |call: &str| {
+            format!("func shorten(_ text: inout String) {{\n  while text.count > 20 {{\n    {call}\n  }}\n}}\n")
+        };
+        for (declaration, call) in [
+            (
+                "extension String {\n  mutating func edit(_ body: (inout String) -> Void) {\n    body(&self)\n  }\n}\n",
+                "text.edit { $0.removeLast() }",
+            ),
+            (
+                "extension BidirectionalCollection where Self: RangeReplaceableCollection {\n  mutating func dropTail() {\n    removeLast()\n  }\n}\n",
+                "text.dropTail()",
+            ),
+            (
+                "extension TextOutputStream {\n  mutating func line(_ text: String) {\n    write(text + \"\\n\")\n  }\n}\n",
+                "text.line(\"x\")",
+            ),
+            (
+                "protocol Trimmable {}\nextension Trimmable {\n  mutating func trim() {}\n}\nextension String: Trimmable {}\n",
+                "text.trim()",
+            ),
+        ] {
+            let source = caller(call);
+
+            assert_eq!(crate::module::settled(StringCountInLoop, &[&source, declaration])[0].len(), 0, "{declaration}");
+        }
+        let unrelated = "struct Buffer {\n  mutating func dropTail() {}\n}\n";
+        assert_eq!(crate::module::settled(StringCountInLoop, &[&caller("text.dropTail()"), unrelated])[0].len(), 1);
     }
 
     #[test]
