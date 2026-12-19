@@ -406,11 +406,12 @@ mod tests {
 
     #[test]
     fn arrayRemoveFirstInLoop_WithTheReduceAccumulator_FollowsTheSeedType() {
-        let source = "func f(_ names: [String]) {\n  _ = names.reduce(into: [Int]()) { while ready { $0.removeFirst() } }\n  _ = names.reduce(into: Set<Int>()) { while ready { $0.removeFirst() } }\n  _ = names.reduce(into: Deque<Int>()) { while ready { $0.removeFirst() } }\n}\n";
+        let source = "import DequeModule\n\nfunc f(_ names: [String]) {\n  _ = names.reduce(into: [Int]()) {\n    _ = $1\n    while ready { $0.removeFirst() }\n  }\n  _ = names.reduce(into: Set<Int>()) {\n    _ = $1\n    while ready { $0.removeFirst() }\n  }\n  _ = names.reduce(into: Deque<Int>()) {\n    _ = $1\n    while ready { $0.removeFirst() }\n  }\n}\n";
 
         let found = crate::module::settled(ArrayRemoveFirstInLoop, &[source]);
 
         assert_eq!(found[0].len(), 1);
+        assert_eq!(Some(found[0][0].start), source.find("$0.removeFirst()"));
     }
 
     #[test]
