@@ -589,7 +589,7 @@ impl Norm for NoDispatchSyncInAsync {
         id: "no-dispatch-sync-in-async",
         scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
         group: Concurrency,
-        description: "Do not call `DispatchQueue.sync` in async code: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, or a closure such code runs before the call returns; it blocks a thread of the cooperative pool, which does not grow to cover it (option: report_main_sync_outside_async, also report `DispatchQueue.main.sync` where code is not async; default false)",
+        description: "Do not call `DispatchQueue.sync` or `asyncAndWait` in async code: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, or a closure such code runs before the call returns; it blocks a thread of the cooperative pool, which does not grow to cover it (option: report_main_sync_outside_async, also report `DispatchQueue.main.sync` where code is not async; default false)",
         references: &["https://developer.apple.com/videos/play/wwdc2021/10254/"],
         source: Community,
     }
@@ -607,9 +607,7 @@ impl Norm for NoDispatchSyncInAsync {
         let scan = Scan::new(file);
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let Some(callee) = syntax.children(call).first() else { continue };
-            if member_name(file, callee) != Some("sync") {
-                continue;
-            }
+            let Some(blocking @ ("sync" | "asyncAndWait")) = member_name(file, callee) else { continue };
             let Some(base) = syntax.children(callee).first() else { continue };
             let (mut asynchronous, mut synchronous) = (None::<Cond>, None::<Cond>);
             scan.contexts(call, |branch| {
@@ -629,13 +627,15 @@ impl Norm for NoDispatchSyncInAsync {
                 reporter.report(
                     start,
                     end,
-                    "Do not call `sync` on a `DispatchQueue` in async code; it blocks a thread of the cooperative pool until the queue runs the closure. Isolate the state with an actor, or `await` an async API.",
+                    format!(
+                        "Do not call `{blocking}` on a `DispatchQueue` in async code; it blocks a thread of the cooperative pool until the queue runs the closure. Isolate the state with an actor, or `await` an async API."
+                    ),
                 );
                 for query in queue.iter().cloned().chain(cond.unless()) {
                     reporter.unless(query);
                 }
             }
-            if let Some(cond) = synchronous
+            if let Some(cond) = synchronous.filter(|_| blocking == "sync")
                 && let Some(main) = main_uses
                     .get_or_init(|| main_queue_uses(file))
                     .iter()
@@ -692,6 +692,8 @@ impl Norm for NoDispatchSyncInAsync {
                 "func read(_ queue: DispatchQueue, _ items: [Int]) async {\n  items.forEach { _ in\n    queue.sync { work() }\n  }\n}",
                 "func read(_ queue: DispatchQueue?) async {\n  queue?.sync { work() }\n}",
                 "func read() async {\n  Dispatch.DispatchQueue.main.sync { work() }\n}",
+                "func read(_ queue: DispatchQueue) async -> Int {\n  queue.asyncAndWait { 1 }\n}",
+                "func read(_ queue: DispatchQueue) async {\n  queue.asyncAndWait(flags: .barrier) { work() }\n}",
             ]),
             ..Examples::default()
         }
@@ -2302,6 +2304,40 @@ mod tests {
                 bridge_at(source, "done", "done.wait(wallTimeout: .now() + 1)"),
                 bridge_at(source, "done", "done.wait(timeout: .distantFuture)"),
             ]
+        );
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAsyncAndWait_ReportsTheCallByItsName() {
+        let message = SYNC_IN_ASYNC.replace("`sync`", "`asyncAndWait`");
+
+        for (statement, reported) in [
+            ("queue.asyncAndWait { 1 }", "queue.asyncAndWait { 1 }"),
+            ("queue.asyncAndWait(execute: { 1 })", "queue.asyncAndWait(execute: { 1 })"),
+            ("queue.asyncAndWait(flags: .barrier) { 1 }", "queue.asyncAndWait(flags: .barrier) { 1 }"),
+            ("try queue.asyncAndWait { try work() }", "queue.asyncAndWait { try work() }"),
+        ] {
+            let source = format!("func read(_ queue: DispatchQueue) async -> Int {{\n  {statement}\n}}\n");
+
+            assert_eq!(sync_in(&[&source]), [at(&source, reported, &message)], "{statement}");
+        }
+        let task = "func read(_ queue: DispatchQueue) {\n  Task {\n    queue.asyncAndWait { work() }\n  }\n}\n";
+        assert_eq!(sync_in(&[task]), [at(task, "queue.asyncAndWait { work() }", &message)]);
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAsyncAndWaitOutsideAsyncCodeOrOnAnotherType_ReportsNothing() {
+        assert_sync_reports_nothing(&[
+            "func read(_ queue: DispatchQueue) -> Int {\n  queue.asyncAndWait { 1 }\n}\n",
+            "func read() async {\n  store.asyncAndWait { work() }\n}\n",
+            "final class Store {\n  func asyncAndWait(_ body: () -> Void) {}\n}\nfunc read(_ store: Store) async {\n  store.asyncAndWait { work() }\n}\n",
+        ]);
+        assert_eq!(
+            found_with(
+                &main_option(true),
+                "func read(_ queue: DispatchQueue) {\n  DispatchQueue.main.asyncAndWait { work() }\n}\n"
+            ),
+            0
         );
     }
 
