@@ -198,16 +198,17 @@ pub(crate) fn changed_words<'a>(
 }
 
 fn changes(file: &SourceFile, region: (usize, usize), name: &str, any_receiver: bool) -> bool {
-    let mut parts = name.rsplit('.').map(str::trim);
-    let word = parts.next().unwrap_or(name);
-    let qualifier = parts.next();
+    let parts: Vec<&str> = name.split('.').map(str::trim).collect();
     changed_words(file, region, |changed, receiver| {
-        changed == word
-            && (any_receiver
-                || match receiver {
-                    Some(receiver) => Some(receiver) == qualifier || (qualifier.is_none() && receiver == "self"),
-                    None => qualifier.is_none() || qualifier == Some("self"),
-                })
+        parts.iter().enumerate().any(|(at, &word)| {
+            let qualifier = at.checked_sub(1).map(|before| parts[before]);
+            changed == word
+                && (any_receiver
+                    || match receiver {
+                        Some(receiver) => Some(receiver) == qualifier || (qualifier.is_none() && receiver == "self"),
+                        None => qualifier.is_none() || qualifier == Some("self"),
+                    })
+        })
     })
 }
 
@@ -387,6 +388,29 @@ mod tests {
         let inner_loop =
             "func f(_ names: [String]) {\n  var i = 0\n  names.forEach { while i < $0.count { i += 1 } }\n}\n";
         assert_eq!(count(inner_loop), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAPrefixOfTheChainReassigned_ReportsNothing() {
+        let page = "final class Page {\n  var text: String = \"\"\n}\n";
+        for (receiver, body) in [
+            ("page.text", "page = pages[i]"),
+            ("page.text", "page = pages[i]\n    i += 1"),
+            ("self.book.page.text", "book = other"),
+            ("self.book.page.text", "self.book.page = other"),
+            ("book.page.text", "book.page = other"),
+            ("self.page.text", "self.page = pages[i]"),
+        ] {
+            let source = format!(
+                "{page}final class Book {{\n  var page: Page = Page()\n  var book: Book? = nil\n  func run(_ pages: [Page], _ other: Page) {{\n    var page: Page = pages[0]\n    var i = 0\n    while i < {receiver}.count {{\n      {body}\n      i += 1\n    }}\n  }}\n}}\n"
+            );
+
+            assert_eq!(count(&source), 0, "{receiver}: {body}");
+        }
+        let unrelated = format!(
+            "{page}func run(_ pages: [Page]) {{\n  var page: Page = pages[0]\n  var other: Page = pages[1]\n  var i = 0\n  while i < page.text.count {{\n    other = pages[i]\n    i += 1\n  }}\n}}\n"
+        );
+        assert_eq!(count(&unrelated), 1);
     }
 
     #[test]
