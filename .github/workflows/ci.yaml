@@ -18,7 +18,7 @@ defaults:
 
 jobs:
   check:
-    name: Lint, test and examples
+    name: Lint and test (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
@@ -41,11 +41,10 @@ jobs:
       - name: Lint
         run: caim lint
 
+      # The tests include every norm's examples (tests/examples.rs), and the release
+      # workflow runs them once more through each built binary.
       - name: Test
         run: caim test
-
-      - name: Examples
-        run: caim examples
 
   linux:
     name: Lint and test (ubuntu-26.04)
