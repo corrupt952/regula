@@ -1456,10 +1456,11 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     shadows.push(Query::DeclaresMember(callback));
                     return Isolation::Main(shadows);
                 }
-                if BUILDER_MODIFIERS.contains(&name) {
+                if let Some(modifier) = BUILDER_MODIFIERS.into_iter().find(|&modifier| modifier == name) {
                     if deferred_label(closure_label(file, ancestor)) {
                         return Isolation::Off;
                     }
+                    shadows.push(Query::DeclaresMember(modifier));
                     continue;
                 }
                 if !SYNCHRONOUS_ITERATORS.contains(&name)
@@ -1534,7 +1535,7 @@ const SWIFTUI_BUILDER_VIEWS: [&str; 24] = [
     "Toggle",
     "Button",
 ];
-const BUILDER_MODIFIERS: [&str; 17] = [
+pub(crate) const BUILDER_MODIFIERS: [&str; 17] = [
     "sheet",
     "fullScreenCover",
     "popover",
@@ -6295,6 +6296,22 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithABuilderModifierNameTheRunDeclaresItself_ReportsNothingInsideIt() {
+        for modifier in BUILDER_MODIFIERS {
+            let loader = format!(
+                "@MainActor\nfinal class Loader {{\n  let runner = Runner()\n  func load(_ fileURL: URL) {{\n    runner.{modifier} {{\n      _ = try? Data(contentsOf: fileURL)\n    }}\n  }}\n}}\n"
+            );
+            let own = format!("struct Runner {{\n  func {modifier}(_ work: @escaping () -> Void) {{}}\n}}\n");
+            assert_eq!(settled(SyncReadOnMain, &[&loader, "struct Other {}"])[0].len(), 1, "{modifier}");
+            assert!(settled(SyncReadOnMain, &[&loader, &own])[0].is_empty(), "{modifier}");
+            let view = view_with(&format!(
+                "Text(\"Row\").{modifier} {{ _ = try? Data(contentsOf: fileURL) }}\n    return Text(\"Row\")"
+            ));
+            assert!(settled(SyncReadOnMain, &[&view, &own])[0].is_empty(), "{modifier}");
+        }
     }
 
     #[test]

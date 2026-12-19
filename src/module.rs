@@ -1207,6 +1207,14 @@ const WATCHED_FUNCTIONS: [&str; 14] = [
     "onGeometryChange",
 ];
 
+fn watched_function(name: &str) -> bool {
+    WATCHED_FUNCTIONS.contains(&name) || crate::norms::BUILDER_MODIFIERS.contains(&name)
+}
+
+fn watched_member(name: &str) -> bool {
+    WATCHED_MEMBERS.contains(&name) || crate::norms::BUILDER_MODIFIERS.contains(&name)
+}
+
 const ANY_OWNER: u64 = 0;
 
 #[cfg(debug_assertions)]
@@ -1964,9 +1972,9 @@ impl Declared {
                                     .as_deref()
                                     .into_iter()
                                     .chain(child.names.iter().map(String::as_str))
-                                    .filter(|name| child.kind == DeclKind::Func || !WATCHED_FUNCTIONS.contains(name))
+                                    .filter(|name| child.kind == DeclKind::Func || !watched_function(name))
                             })
-                            .filter(|name| WATCHED_MEMBERS.contains(name))
+                            .filter(|name| watched_member(name))
                             .map(|name| member_key(ANY_OWNER, name)),
                     );
                 }
