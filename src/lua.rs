@@ -38,6 +38,7 @@ struct Spec {
 pub(crate) struct LuaNorm {
     runtime: Rc<LuaRuntime>,
     spec: Spec,
+    file: String,
     needs_index: Cell<bool>,
 }
 
@@ -48,6 +49,10 @@ enum SetupState {
 }
 
 impl LuaNorm {
+    pub(crate) fn file(&self) -> &str {
+        &self.file
+    }
+
     fn build_setup(&self, setup: &Function, options: &Options) -> SetupState {
         let lua = &self.runtime.lua;
         let table = match options_to_lua(lua, options) {
@@ -291,6 +296,7 @@ impl LuaRuntime {
         install(&lua, &specs, None).map_err(|error| format!("regula Lua API: {error}"))?;
         lua.load(PRELUDE).set_name("=regula prelude").exec().map_err(|error| format!("regula Lua prelude: {error}"))?;
         Self::seal(&lua).map_err(|error| format!("regula Lua sandbox: {error}"))?;
+        let mut owners: Vec<String> = Vec::new();
         for path in files {
             let source = std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
             let name = path.display().to_string();
@@ -303,15 +309,18 @@ impl LuaRuntime {
                 Ok(result) => result.map_err(|error| error.to_string())?,
                 Err(cause) => return Err(format!("{name}: {}", cause.describe())),
             }
-            if specs.borrow().len() == before {
+            let declared = specs.borrow().len();
+            if declared == before {
                 return Err(format!("{name}: declares no norm; call regula.norm {{ id = ..., check = ... }}"));
             }
+            owners.extend(std::iter::repeat_n(name, declared - before));
         }
         let runtime = Rc::new(Self { lua, meter, limits: limits.clone(), cache: RefCell::new(None) });
         let specs = std::mem::take(&mut *specs.borrow_mut());
         Ok(specs
             .into_iter()
-            .map(|spec| LuaNorm { runtime: Rc::clone(&runtime), spec, needs_index: Cell::new(false) })
+            .zip(owners)
+            .map(|(spec, file)| LuaNorm { runtime: Rc::clone(&runtime), spec, file, needs_index: Cell::new(false) })
             .collect())
     }
 
@@ -330,8 +339,10 @@ impl LuaRuntime {
             .exec()
             .map_err(|error| format!("regula Lua prelude: {error}"))?;
         Self::seal(&lua).map_err(|error| format!("regula Lua sandbox: {error}"))?;
+        let mut owners: Vec<String> = Vec::new();
         for (name, bytecode) in &compiled.chunks {
             let env = Self::file_environment(&lua).map_err(|error| format!("regula Lua sandbox: {error}"))?;
+            let before = specs.borrow().len();
             let ran = meter.run(&lua, "", name, || {
                 lua.load(bytecode).set_name(format!("@{name}")).set_environment(env.clone()).exec()
             });
@@ -339,12 +350,14 @@ impl LuaRuntime {
                 Ok(result) => result.map_err(|error| error.to_string())?,
                 Err(cause) => return Err(format!("{name}: {}", cause.describe())),
             }
+            owners.extend(std::iter::repeat_n(name.clone(), specs.borrow().len() - before));
         }
         let runtime = Rc::new(Self { lua, meter, limits: limits.clone(), cache: RefCell::new(None) });
         let specs = std::mem::take(&mut *specs.borrow_mut());
         Ok(specs
             .into_iter()
-            .map(|spec| LuaNorm { runtime: Rc::clone(&runtime), spec, needs_index: Cell::new(false) })
+            .zip(owners)
+            .map(|(spec, file)| LuaNorm { runtime: Rc::clone(&runtime), spec, file, needs_index: Cell::new(false) })
             .collect())
     }
 

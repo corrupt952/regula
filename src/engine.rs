@@ -59,7 +59,7 @@ impl Configured {
     }
 }
 
-pub fn norms(config: &Config) -> Result<Vec<Configured>, String> {
+pub fn norms(config: &mut Config) -> Result<Vec<Configured>, String> {
     let mut all = crate::norms::all();
     append_lua(&mut all, config)?;
     configure(all, config)
@@ -168,6 +168,9 @@ impl WorkerNorms {
         let mut all = crate::norms::all();
         if let Some(compiled) = &self.compiled_lua {
             for norm in crate::lua::LuaRuntime::load_worker(compiled, &config.lua_limits, &self.lua_meta)? {
+                if all.iter().any(|known| known.id() == norm.id()) {
+                    continue;
+                }
                 all.push(Box::new(norm));
             }
         }
@@ -187,16 +190,73 @@ impl WorkerNorms {
     }
 }
 
-fn append_lua(all: &mut Vec<Box<dyn Norm>>, config: &Config) -> Result<(), String> {
+fn append_lua(all: &mut Vec<Box<dyn Norm>>, config: &mut Config) -> Result<(), String> {
     if !config.lua.is_empty() {
         for norm in crate::lua::LuaRuntime::load(&config.lua, &config.lua_limits)? {
-            if all.iter().any(|known| known.id() == norm.id()) {
-                return Err(format!("the Lua norm {:?} has the id of a built-in norm", norm.id()));
+            if let Some(built_in) = all.iter().find(|known| known.id() == norm.id()) {
+                warn_shadowed(norm.file(), norm.id());
+                leave_out_options(built_in.as_ref(), &norm, config);
+                continue;
             }
             all.push(Box::new(norm));
         }
     }
     Ok(())
+}
+
+fn warn_shadowed(file: &str, id: &str) {
+    warn_once(format!(
+        "regula: the Lua norm {id:?} in {file} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {file}"
+    ));
+}
+
+fn leave_out_options(built_in: &dyn Norm, skipped: &crate::lua::LuaNorm, config: &mut Config) {
+    let declared: Vec<String> =
+        skipped.declared_options().unwrap_or_default().into_iter().map(|option| option.name).collect();
+    if declared.is_empty() {
+        return;
+    }
+    let id = built_in.id();
+    let (top, overrides) = (config.written_in(&format!("norms.{id}")), config.written_in("overrides"));
+    let top_by_key: Vec<(&String, String)> =
+        declared.iter().map(|key| (key, config.written_in(&format!("norms.{id}.{key}")))).collect();
+    let tables = config.norms.get_mut(id).map(|settings| (None, settings)).into_iter().chain(
+        config.overrides.iter_mut().enumerate().filter_map(|(index, entry)| {
+            Some((Some(format!("{overrides}: overrides[{index}].norms.{id}")), entry.norms.get_mut(id)?))
+        }),
+    );
+    let mut known: Option<Vec<String>> = None;
+    for (in_override, settings) in tables {
+        let keys: Vec<String> = settings.options.values.keys().filter(|key| declared.contains(key)).cloned().collect();
+        for key in keys {
+            let known = known.get_or_insert_with(|| {
+                let read = options_read(built_in).into_iter().map(|(key, _)| key);
+                read.chain(built_in.declared_options().unwrap_or_default().into_iter().map(|option| option.name))
+                    .collect()
+            });
+            if known.contains(&key) {
+                continue;
+            }
+            settings.options.values.remove(&key);
+            let at = in_override.clone().unwrap_or_else(|| {
+                let file = top_by_key.iter().find(|(name, _)| **name == key).map_or(&top, |(_, file)| file);
+                format!("{file}: norms.{id}")
+            });
+            warn_once(format!(
+                "regula: {at}: {key} is an option of the skipped Lua norm {id:?} in {}, not of the built-in norm, so it is left out",
+                skipped.file()
+            ));
+        }
+    }
+}
+
+fn warn_once(message: String) {
+    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !warned.contains(&message) {
+        eprintln!("{message}");
+        warned.push(message);
+    }
 }
 
 fn validate_ids(all: &[Box<dyn Norm>], config: &Config) -> Result<(), String> {

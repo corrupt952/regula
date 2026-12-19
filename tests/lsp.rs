@@ -56,6 +56,12 @@ impl LspClient {
     fn wait(mut self) -> i32 {
         self.child.wait().expect("wait").code().unwrap_or(-1)
     }
+
+    fn wait_with_stderr(mut self) -> (i32, String) {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut self.child.stderr.take().expect("stderr"), &mut text).expect("read stderr");
+        (self.wait(), text)
+    }
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -255,6 +261,141 @@ fn lsp_binary_reports_a_failing_lua_norm_as_a_diagnostic() {
     let published = client.recv();
     let diagnostics = published["params"]["diagnostics"].as_array().expect("diagnostics");
     assert!(diagnostics.iter().any(|d| d["code"] == "regula" && d["severity"] == 1), "{published}");
+}
+
+#[test]
+fn lsp_binary_serves_a_lua_norm_of_a_built_in_id_with_the_built_in() {
+    let dir = temp_dir("shadowed-norm");
+    std::fs::write(dir.join("regula.toml"), "lua = [\"n.lua\"]\n").expect("write regula.toml");
+    std::fs::write(
+        dir.join("n.lua"),
+        "regula.norm { id = \"duplicate-imports\", check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n",
+    )
+    .expect("write n.lua");
+    let text = "import Foundation\nimport Foundation\n";
+    let swift_path = dir.join("A.swift");
+    std::fs::write(&swift_path, text).expect("write A.swift");
+
+    let mut client = LspClient::spawn();
+    client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": format!("file://{}", dir.display())}}));
+    client.recv();
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": format!("file://{}", swift_path.display()), "languageId": "swift", "version": 1, "text": text}}
+    }));
+    let published = client.recv();
+
+    let diagnostics = published["params"]["diagnostics"].as_array().expect("diagnostics");
+    assert!(diagnostics.iter().any(|d| d["code"] == "duplicate-imports"), "{published}");
+    assert!(diagnostics.iter().all(|d| d["message"] != "LUA COPY"), "{published}");
+}
+
+struct Served {
+    published: Value,
+    pulled: Value,
+    reloaded: Value,
+    code: i32,
+    stderr: String,
+}
+
+fn serve_reload_and_exit(dir: &std::path::Path, text: &str) -> Served {
+    let swift_uri = format!("file://{}", dir.join("A.swift").display());
+    let mut client = LspClient::spawn();
+    client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": format!("file://{}", dir.display())}}));
+    client.recv();
+    client.send(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": swift_uri, "languageId": "swift", "version": 1, "text": text}}
+    }));
+    let published = client.recv();
+    client.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/diagnostic", "params": {"textDocument": {"uri": swift_uri}}}));
+    let pulled = client.recv();
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWatchedFiles",
+        "params": {"changes": [{"uri": format!("file://{}", dir.join("regula.toml").display()), "type": 2}]}
+    }));
+    let reloaded = client.recv();
+    client.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}));
+    assert_eq!(client.recv()["id"], 3);
+    client.send(&json!({"jsonrpc": "2.0", "method": "exit"}));
+    let (code, stderr) = client.wait_with_stderr();
+    Served { published, pulled, reloaded, code, stderr }
+}
+
+#[test]
+fn lsp_binary_with_a_lua_norm_of_a_built_in_id_publishes_the_built_in_diagnostics_and_warns_once() {
+    let text = "import Foundation\nimport Foundation\n";
+    let copy = "regula.norm { id = \"duplicate-imports\", severity = \"error\", check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n";
+    let dir = temp_dir("shadowed-built-in");
+    std::fs::write(dir.join("regula.toml"), "lua = [\"n.lua\"]\n").expect("write regula.toml");
+    std::fs::write(dir.join("n.lua"), copy).expect("write n.lua");
+    std::fs::write(dir.join("A.swift"), text).expect("write A.swift");
+    let control = temp_dir("shadowed-built-in-control");
+    std::fs::write(control.join("regula.toml"), "").expect("write regula.toml");
+    std::fs::write(control.join("A.swift"), text).expect("write A.swift");
+
+    let served = serve_reload_and_exit(&dir, text);
+    let alone = serve_reload_and_exit(&control, text);
+
+    let expected = json!([{
+        "code": "duplicate-imports",
+        "message": "Remove this duplicate import of `Foundation`.",
+        "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 17}},
+        "severity": 2,
+        "source": "regula"
+    }]);
+    assert_eq!(served.published["params"]["diagnostics"], expected, "{}", served.published);
+    assert_eq!(served.published["params"]["diagnostics"], alone.published["params"]["diagnostics"]);
+    assert_eq!(served.pulled["result"]["items"], expected, "{}", served.pulled);
+    assert_eq!(served.pulled["result"]["items"], alone.pulled["result"]["items"]);
+    assert_eq!(served.reloaded["params"]["diagnostics"], expected, "{}", served.reloaded);
+    assert_eq!(served.reloaded["params"]["diagnostics"], alone.reloaded["params"]["diagnostics"]);
+    let lua = dir.canonicalize().expect("canonical").join("n.lua");
+    assert_eq!(
+        served.stderr,
+        format!(
+            "regula: the Lua norm \"duplicate-imports\" in {} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {}\n",
+            lua.display(),
+            lua.display()
+        )
+    );
+    assert_eq!(alone.stderr, "");
+    assert_eq!(served.code, 0);
+    assert_eq!(alone.code, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&control);
+}
+
+#[test]
+fn lsp_binary_with_an_option_only_the_skipped_lua_norm_declares_warns_once_across_a_reload() {
+    let text = "import Foundation\nimport Foundation\n";
+    let copy = "regula.norm { id = \"duplicate-imports\", options = { word = \"string\" }, check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n";
+    let dir = temp_dir("shadowed-option");
+    std::fs::write(dir.join("regula.toml"), "lua = [\"n.lua\"]\n\n[norms.duplicate-imports]\nword = \"x\"\n")
+        .expect("write regula.toml");
+    std::fs::write(dir.join("n.lua"), copy).expect("write n.lua");
+    std::fs::write(dir.join("A.swift"), text).expect("write A.swift");
+
+    let served = serve_reload_and_exit(&dir, text);
+
+    let lua = dir.canonicalize().expect("canonical").join("n.lua");
+    assert_eq!(served.reloaded["params"]["diagnostics"][0]["code"], "duplicate-imports", "{}", served.reloaded);
+    assert_eq!(
+        served.stderr,
+        format!(
+            "regula: the Lua norm \"duplicate-imports\" in {path} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {path}\n\
+             regula: regula.toml: norms.duplicate-imports: word is an option of the skipped Lua norm \"duplicate-imports\" in {path}, not of the built-in norm, so it is left out\n",
+            path = lua.display()
+        )
+    );
+    assert_eq!(served.code, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn open_and_fix_all(dir: &std::path::Path, name: &str, text: &str) -> (Value, Value) {

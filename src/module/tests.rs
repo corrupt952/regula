@@ -1352,6 +1352,9 @@ fn scanNeeds_EachConstant_IsADistinctSingleBitAndAllIsTheirUnion() {
         seen |= needs.0;
     }
     assert_eq!(ScanNeeds::ALL.0, seen);
+    assert_eq!(ScanNeeds::NONE.0, 0);
+    assert_eq!(ScanNeeds::CLOSURE_EFFECTS.0, 1 << 6);
     assert_eq!(ScanNeeds::CHANGES.0, 1 << 7);
     assert_eq!(ScanNeeds::NOMINALS.0, 1 << 8);
+    assert_eq!(ScanNeeds::PLUS_OPERANDS.0, 1 << 12);
 }

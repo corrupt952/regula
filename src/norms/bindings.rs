@@ -67,6 +67,10 @@ impl Bindings {
         })
     }
 
+    pub(crate) fn innermost_span(&self, name: &str, offset: usize) -> Option<(usize, usize)> {
+        self.innermost(key(name), name, offset).map(|entry| (entry.start as usize, entry.end as usize))
+    }
+
     fn innermost(&self, key: u64, name: &str, offset: usize) -> Option<&Entry> {
         let first = self.entries.partition_point(|entry| entry.key < key);
         self.entries[first..]

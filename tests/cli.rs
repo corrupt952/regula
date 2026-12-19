@@ -401,6 +401,99 @@ fn check_WithLuaNormWritingIntoAnEmptyDeclarationList_StopsWithAnError() {
     assert!(stderr(&check).contains("shared and read-only"), "{}", stderr(&check));
 }
 
+const SHADOWING_NORM: &str = "regula.norm { id = \"duplicate-imports\", check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n";
+
+fn shadowed_project(name: &str) -> Project {
+    let project = Project::new(name);
+    project.write("regula.toml", "lua = [\"shadow.lua\", \"other.lua\"]\n");
+    project.write("shadow.lua", SHADOWING_NORM);
+    project.write(
+        "other.lua",
+        "regula.norm { id = \"other-lua\", description = \"other\", check = function(file) file:report { start = 0, finish = 0, message = \"other seen\" } end }\n",
+    );
+    project.write("A.swift", "import Foundation\nimport Foundation\n");
+    project
+}
+
+#[test]
+fn check_WithLuaNormOfABuiltInId_UsesTheBuiltInAndWarnsOnce() {
+    let project = shadowed_project("lua-shadow-check");
+
+    let check = project.run(&["check", "--jobs", "2"]);
+
+    assert_eq!(check.status.code(), Some(0), "{}", stderr(&check));
+    let out = stdout(&check);
+    assert!(out.contains("warning[duplicate-imports] Remove this duplicate import"), "{out}");
+    assert!(out.contains("warning[other-lua] other seen"), "{out}");
+    assert!(!out.contains("LUA COPY"), "{out}");
+    let shadow = project.root.canonicalize().unwrap().join("shadow.lua");
+    assert_eq!(
+        stderr(&check),
+        format!(
+            "regula: the Lua norm \"duplicate-imports\" in {} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {}\n",
+            shadow.display(),
+            shadow.display()
+        )
+    );
+}
+
+#[test]
+fn check_WithLuaNormOfABuiltInIdAndJson_KeepsStandardOutputJson() {
+    let project = shadowed_project("lua-shadow-json");
+
+    let check = project.run(&["check", "--format", "json"]);
+
+    assert_eq!(check.status.code(), Some(0), "{}", stderr(&check));
+    for line in stdout(&check).lines() {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+    assert!(stderr(&check).contains("has the id of a built-in norm"));
+}
+
+#[test]
+fn check_WithLuaNormOfABuiltInIdAndStrict_ExitsOnTheFindingsNotOnTheShadowing() {
+    let clean = shadowed_project("lua-shadow-strict-clean");
+    clean.write("A.swift", "let a = 1\n");
+    clean.write("regula.toml", "lua = [\"shadow.lua\"]\n");
+    let dirty = shadowed_project("lua-shadow-strict-dirty");
+
+    let clean = clean.run(&["check", "--strict"]);
+    let dirty = dirty.run(&["check", "--strict"]);
+
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr(&clean));
+    assert!(stderr(&clean).contains("has the id of a built-in norm"));
+    assert_eq!(dirty.status.code(), Some(1), "{}", stderr(&dirty));
+}
+
+#[test]
+fn norms_WithLuaNormOfABuiltInId_ListsTheBuiltInOnce() {
+    let project = shadowed_project("lua-shadow-norms");
+
+    let norms = project.run(&["norms"]);
+    let explain = project.run(&["explain", "duplicate-imports"]);
+    let docs = project.run(&["docs", "--out", "site"]);
+
+    assert_eq!(norms.status.code(), Some(0), "{}", stderr(&norms));
+    assert_eq!(stdout(&norms).lines().filter(|line| line.contains("duplicate-imports")).count(), 1);
+    assert_eq!(explain.status.code(), Some(0), "{}", stderr(&explain));
+    assert!(stdout(&explain).contains("Written: built-in/community"), "{}", stdout(&explain));
+    assert_eq!(docs.status.code(), Some(0), "{}", stderr(&docs));
+}
+
+#[test]
+fn check_WithTwoLuaNormsOfOneId_StopsWithAnError() {
+    let project = Project::new("lua-twice");
+    project.write("regula.toml", "lua = [\"a.lua\", \"b.lua\"]\n");
+    project.write("a.lua", "regula.norm { id = \"dup\", check = function(file) end }\n");
+    project.write("b.lua", "regula.norm { id = \"dup\", check = function(file) end }\n");
+    project.write("A.swift", "let a = 1\n");
+
+    let check = project.run(&["check"]);
+
+    assert_eq!(check.status.code(), Some(2), "{}", stderr(&check));
+    assert!(stderr(&check).contains("declared twice"), "{}", stderr(&check));
+}
+
 #[test]
 fn check_WithLuaNormReadingIfClauses_SeesEachClauseAndItsCondition() {
     let project = Project::new("lua-if");
