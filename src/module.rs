@@ -1133,6 +1133,7 @@ struct AttributeFacts {
     types: Vec<(u64, Box<str>)>,
     view_members: Vec<(u64, bool, u64)>,
     observable_types: Vec<u64>,
+    main_actor_types: Vec<u64>,
     lazy_rows: Vec<u64>,
     helper_refs: Vec<(u64, u64)>,
 }
@@ -2144,6 +2145,9 @@ impl Declared {
                             if crate::norms::observable_macro(file, decl) {
                                 facts.observable_types.push(owner);
                             }
+                            if decl.has_attribute("@MainActor") && !decl.has_modifier("nonisolated") {
+                                facts.main_actor_types.push(owner);
+                            }
                         }
                     }
                     _ => {}
@@ -2659,6 +2663,7 @@ pub(crate) struct Index {
     lazy_rows: Vec<u64>,
     helper_refs: Vec<(u64, u64)>,
     observable_types: Vec<u64>,
+    main_actor_types: Vec<u64>,
     ui_roots: Vec<(u64, u32, u32)>,
     ui_names: Vec<Box<[u64]>>,
     dotted: KeySet,
@@ -3349,6 +3354,7 @@ impl Index {
                 index.lazy_rows.extend(attributes.lazy_rows);
                 index.helper_refs.extend(attributes.helper_refs);
                 index.observable_types.extend(attributes.observable_types);
+                index.main_actor_types.extend(attributes.main_actor_types);
                 attributes_by_type.extend(attributes.types);
             }
             let mut member_start = 0;
@@ -3444,6 +3450,8 @@ impl Index {
         index.helper_refs.dedup();
         index.observable_types.sort_unstable();
         index.observable_types.dedup();
+        index.main_actor_types.sort_unstable();
+        index.main_actor_types.dedup();
         index.shape_refs.sort_unstable_by_key(|shape| shape.owner);
         index.shape_refs.shrink_to_fit();
         index.shape_words.shrink_to_fit();
@@ -3712,6 +3720,7 @@ impl Index {
             | Query::OrderedMember(..)
             | Query::OrderedCall(_)
             | Query::MainThreadHelper(..)
+            | Query::MainActorType(_)
             | Query::CalledInTests(_)
             | Query::CalledOutsideTests(_)
             | Query::ComparesStored(..)
@@ -4816,6 +4825,7 @@ impl Index {
                 }
                 false
             }
+            Query::MainActorType(name) => self.main_actor_types.binary_search(&qualified_key(name)).is_ok(),
             Query::TypeKeepsMember(name, member) => {
                 self.type_attributes.get(&qualified_key(name)).is_some_and(|attributes| {
                     attributes.iter().any(|attribute| {

@@ -1147,6 +1147,28 @@ fn main_actor_isolated(file: &SourceFile, member: usize) -> bool {
     false
 }
 
+fn extended_type_declared_elsewhere(file: &SourceFile, member: usize) -> Option<String> {
+    let mut current = Some(member);
+    while let Some(index) = current {
+        let decl = &file.decls[index];
+        if decl.kind == SourceDeclKind::Actor || decl.has_modifier("nonisolated") || decl.has_attribute("@concurrent") {
+            return None;
+        }
+        if decl.kind == SourceDeclKind::Extension {
+            let declared_here = file.decls.iter().any(|declared| {
+                matches!(declared.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum)
+                    && declared.name == decl.name
+            });
+            return if declared_here { None } else { decl.name.clone() };
+        }
+        if matches!(decl.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum) {
+            return None;
+        }
+        current = decl.parent;
+    }
+    None
+}
+
 fn parameter_labels(file: &SourceFile, member: usize) -> Vec<&str> {
     let syntax = &file.syntax;
     let keyword = file.tokens[file.decls[member].keyword].start();
@@ -1314,7 +1336,7 @@ fn asks_builder(queries: &[Query]) -> bool {
 
 enum Isolation {
     Main(Vec<Query>),
-    Helper { owner: String, member: usize, method: String },
+    Helper { owner: String, member: usize, method: String, elsewhere: Option<String> },
     Off,
 }
 
@@ -1420,7 +1442,14 @@ pub(crate) fn main_helper_calls(
         };
         let called = call_signature(file, call, called);
         match isolation_of(file, call) {
-            Isolation::Main(queries) if !asks_builder(&queries) => direct(owner, &called),
+            Isolation::Main(queries)
+                if !asks_builder(&queries)
+                    && !queries.iter().any(
+                        |query| matches!(query, Query::Not(inner) if matches!(**inner, Query::MainActorType(_))),
+                    ) =>
+            {
+                direct(owner, &called)
+            }
             Isolation::Main(_) => {}
             Isolation::Helper { member, method, .. } => {
                 let callers = signatures.entry(member).or_insert_with(|| method_signatures(file, member, &method));
@@ -1529,6 +1558,7 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
     if main_actor_isolated(file, member) || main_thread_lifecycle(file, member) {
         return Isolation::Main(shadows);
     }
+    let elsewhere = extended_type_declared_elsewhere(file, member);
     let Some(owner) = decl.parent else { return Isolation::Off };
     let in_view_body =
         decl.kind == SourceDeclKind::Var && decl.name.as_deref() == Some("body") && decl.computed && !decl.is_static();
@@ -1539,7 +1569,7 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                 shadows.push(Query::Global(root.to_string()));
                 Isolation::Main(shadows)
             }
-            None => Isolation::Off,
+            None => main_when_actor_type(elsewhere, shadows),
         };
     }
     match (&decl.name, &file.decls[owner].name) {
@@ -1549,9 +1579,19 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                 && !decl.has_modifier("nonisolated")
                 && !asks_builder(&shadows) =>
         {
-            Isolation::Helper { owner: owner.to_string(), member, method: method.to_string() }
+            Isolation::Helper { owner: owner.to_string(), member, method: method.to_string(), elsewhere }
         }
-        _ => Isolation::Off,
+        _ => main_when_actor_type(elsewhere, shadows),
+    }
+}
+
+fn main_when_actor_type(extended: Option<String>, mut shadows: Vec<Query>) -> Isolation {
+    match extended {
+        Some(extended) => {
+            shadows.push(Query::Not(Box::new(Query::MainActorType(extended))));
+            Isolation::Main(shadows)
+        }
+        None => Isolation::Off,
     }
 }
 
@@ -1651,7 +1691,7 @@ impl Norm for SyncReadOnMain {
         known_problems: &[
             "A read in a closure that is not one of the callbacks above, a content closure of a SwiftUI view such as a stack, `Form`, `Group`, `Section`, `ScrollView`, `Menu` or `Button`, the content closure of a project type whose initializer or memberwise `@ViewBuilder` stored property takes it, a content closure of `.overlay`, `.background`, `.toolbar`, `.sheet`, `.contextMenu` or a similar modifier, or a collection method such as `map` (a `lazy` one is skipped), goes unreported. The `View` protocol is `@MainActor` in the SwiftUICore interface, so a view builder closure runs on the main actor even when it is `@escaping`; a closure of a type from another package or of a type that no file declares with a `@ViewBuilder` parameter is not followed.",
             "A URL that reaches the call through a property, a function result or an interpolated scheme is not followed to its `http` literal.",
-            "An extension of a `@MainActor` type is isolated only when the type is declared in the same file, and a helper method is matched to its callers by the name of its type, the method name and the argument labels, not by argument types.",
+            "A helper method is matched to its callers by the name of its type, the method name and the argument labels, not by argument types, and a helper called only from an extension of a `@MainActor` type declared in another file is not followed.",
         ],
         references: &[
             "https://developer.apple.com/documentation/foundation/nsdata/init(contentsof:)",
@@ -1701,10 +1741,11 @@ impl Norm for SyncReadOnMain {
             } else {
                 let (queries, helper) = match isolation_of(file, call) {
                     Isolation::Main(queries) => (queries, None),
-                    Isolation::Helper { owner, member, method } => {
+                    Isolation::Helper { owner, member, method, elsewhere } => {
                         let called = method_signatures(file, member, &method)
                             .into_iter()
                             .map(|signature| Query::MainThreadHelper(owner.clone(), signature))
+                            .chain(elsewhere.map(Query::MainActorType))
                             .reduce(|first, second| Query::Either(Box::new(first), Box::new(second)));
                         (Vec::new(), called.map(|called| Query::Not(Box::new(called))))
                     }
@@ -6356,6 +6397,22 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAnExtensionOfAMainActorTypeInAnotherFile_ReportsTheRead() {
+        let extension = "extension Model {\n  func load(_ url: URL) -> Data? { try? Data(contentsOf: url) }\n}\n";
+        let main = "@MainActor\nfinal class Model {}\n";
+        assert_eq!(settled(SyncReadOnMain, &[extension, main])[0].len(), 1);
+        assert_eq!(settled(SyncReadOnMain, &[main, extension])[1].len(), 1);
+        assert!(settled(SyncReadOnMain, &[extension, "final class Model {}"])[0].is_empty());
+        assert!(settled(SyncReadOnMain, &[extension, "struct Unrelated {}"])[0].is_empty());
+        assert!(settled(SyncReadOnMain, &[extension])[0].is_empty());
+        let nonisolated =
+            "extension Model {\n  nonisolated func load(_ url: URL) -> Data? { try? Data(contentsOf: url) }\n}\n";
+        assert!(settled(SyncReadOnMain, &[nonisolated, main])[0].is_empty());
+        let property = "extension Model {\n  var data: Data? { try? Data(contentsOf: fileURL) }\n}\n";
+        assert_eq!(settled(SyncReadOnMain, &[property, main])[0].len(), 1);
     }
 
     #[test]
