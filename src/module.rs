@@ -80,7 +80,8 @@ impl ScanNeeds {
     pub(crate) const CLOSURES: Self = Self(1 << 3);
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
-    pub(crate) const ALL: Self = Self((1 << 6) - 1);
+    pub(crate) const CHANGES: Self = Self(1 << 6);
+    pub(crate) const ALL: Self = Self((1 << 7) - 1);
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -662,6 +663,9 @@ struct Scratch {
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     plus_operands: Vec<u64>,
+    changed: Vec<(u64, u64)>,
+    called: Vec<(u64, u64)>,
+    calls: Vec<(usize, u64)>,
     refs: Vec<ShapeRef>,
     shape_words: Vec<u64>,
     aliases: Vec<(u64, u64, u64)>,
@@ -964,7 +968,7 @@ enum TypeKind {
 
 struct Shapes {
     words: Box<[u64]>,
-    cuts: [u32; 11],
+    cuts: [u32; 13],
     texts: Option<Box<Texts>>,
     flow: Option<FlowSource>,
 }
@@ -991,13 +995,15 @@ impl Shapes {
             scratch.returns.len() * 2,
             scratch.stored_types.len() * 2,
             scratch.plus_operands.len(),
+            scratch.changed.len() * 2,
+            scratch.called.len() * 2,
         ];
         let total = sections.iter().sum::<usize>();
         if total == 0 && texts.is_none() && flow.is_none() {
             return None;
         }
         let mut words = Vec::with_capacity(total);
-        let mut cuts = [0u32; 11];
+        let mut cuts = [0u32; 13];
         let mut cut = |words: &Vec<u64>, at: usize| cuts[at] = u32::try_from(words.len()).unwrap_or(u32::MAX);
         for shape in &scratch.refs {
             words.extend([
@@ -1028,6 +1034,10 @@ impl Shapes {
         words.extend(scratch.stored_types.iter().flat_map(|&(member, written)| [member, written]));
         cut(&words, 10);
         words.extend_from_slice(&scratch.plus_operands);
+        cut(&words, 11);
+        words.extend(scratch.changed.iter().flat_map(|&(callable, word)| [callable, word]));
+        cut(&words, 12);
+        words.extend(scratch.called.iter().flat_map(|&(caller, callee)| [caller, callee]));
         Some(Box::new(Self { words: words.into_boxed_slice(), cuts, texts, flow }))
     }
 
@@ -1676,6 +1686,9 @@ impl Declared {
         scratch.returns.clear();
         scratch.stored_types.clear();
         scratch.plus_operands.clear();
+        scratch.changed.clear();
+        scratch.called.clear();
+        scratch.calls.clear();
         scratch.refs.clear();
         scratch.shape_words.clear();
         scratch.aliases.clear();
@@ -1694,6 +1707,14 @@ impl Declared {
                     .then_some((syntax.nodes[declaration].start, clause))
             }));
             scratch.clauses.sort_unstable();
+        }
+        let changes = needs.has(ScanNeeds::CHANGES);
+        if changes {
+            scratch.calls.extend(syntax.of_kind(NodeKind::FunctionCallExpr).filter_map(|call| {
+                let callee = crate::norms::callee_name(file, syntax.children(call).first()?, true)?;
+                Some((syntax.nodes[call].start as usize, name_key(callee)))
+            }));
+            scratch.calls.sort_unstable();
         }
         let clauses = scratch.clauses.as_slice();
         let mut return_buffer = String::new();
@@ -1877,6 +1898,26 @@ impl Declared {
                 scratch.plus_operands.push(match operand {
                     crate::norms::Operand::Any => ANY_OPERAND,
                     crate::norms::Operand::Named(name) => name_key(name),
+                });
+            }
+            if changes
+                && matches!(decl.context, Context::File | Context::TypeBody)
+                && let Some(name) = decl.name.as_deref()
+                && let Some((open, close)) = match decl.kind {
+                    DeclKind::Func => decl.body,
+                    DeclKind::Var | DeclKind::Let => decl.value,
+                    _ => None,
+                }
+            {
+                let key = name_key(name);
+                let (start, end) = (file.tokens[open].start(), file.tokens[close].end());
+                let first = scratch.calls.partition_point(|&(at, _)| at < start);
+                scratch.called.extend(
+                    scratch.calls[first..].iter().take_while(|&&(at, _)| at < end).map(|&(_, callee)| (key, callee)),
+                );
+                crate::norms::changed_words(file, (start, end), |word, _| {
+                    scratch.changed.push((key, name_key(word)));
+                    false
                 });
             }
             if decl.kind.is_property()
@@ -2477,6 +2518,8 @@ pub(crate) struct Index {
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     plus_operands: Vec<u64>,
+    changed: Vec<(u64, u64)>,
+    called: Vec<(u64, u64)>,
     tested_references: Vec<u64>,
     untested_references: Vec<u64>,
     outside_tests: Vec<usize>,
@@ -3158,6 +3201,8 @@ impl Index {
                 index.returns.extend(pairs(9));
                 index.stored_types.extend(pairs(10));
                 index.plus_operands.extend_from_slice(shapes.section(11));
+                index.changed.extend(pairs(12));
+                index.called.extend(pairs(13));
                 flow.extend(shapes.flow);
                 if let Some(texts) = shapes.texts {
                     index.signatures.extend(texts.signatures);
@@ -3285,6 +3330,11 @@ impl Index {
         index.stored_types.dedup();
         index.plus_operands.sort_unstable();
         index.plus_operands.dedup();
+        for pairs in [&mut index.changed, &mut index.called] {
+            pairs.sort_unstable();
+            pairs.dedup();
+            pairs.shrink_to_fit();
+        }
         index.accepts.sort_unstable();
         index.accepts.dedup();
         if index.accepts.is_empty() {
@@ -3494,6 +3544,7 @@ impl Index {
             }
             Query::NotReturningBool(key) => self.kinds.contains_key(key),
             Query::PlusOverloaded(_) => !self.plus_operands.is_empty(),
+            Query::ChangesThrough(..) => false,
             Query::Either(first, second) => self.asks_for_modules(first) || self.asks_for_modules(second),
             Query::Not(inner) | Query::WithMemberTypes(_, inner) => self.asks_for_modules(inner),
             Query::StoredOfType { if_unknown, .. } => {
@@ -4350,6 +4401,24 @@ impl Index {
             Query::Global(name) => self.global_in(name_key(name), target),
             Query::HasMember(owner, member) => self.has_visible_member(qualified_key(owner), member, target),
             Query::DeclaresMember(member) => self.watched_members.binary_search(&member_key(ANY_OWNER, member)).is_ok(),
+            Query::ChangesThrough(callees, word) => {
+                let word = name_key(word);
+                let mut pending: Vec<u64> = callees.iter().map(|callee| name_key(callee)).collect();
+                let mut seen = KeySet::default();
+                while let Some(callee) = pending.pop() {
+                    if !seen.insert(callee) {
+                        continue;
+                    }
+                    if self.changed.binary_search(&(callee, word)).is_ok() {
+                        return true;
+                    }
+                    let first = self.called.partition_point(|&(caller, _)| caller < callee);
+                    pending.extend(
+                        self.called[first..].iter().take_while(|&&(caller, _)| caller == callee).map(|&(_, next)| next),
+                    );
+                }
+                false
+            }
             Query::PlusOverloaded(ty) => {
                 let wanted = ty.as_deref().map(name_key);
                 self.plus_operands.iter().any(|&operand| {

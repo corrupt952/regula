@@ -172,6 +172,13 @@ pub(super) fn annotation(file: &SourceFile, node: usize) -> Option<&str> {
     }
 }
 
+pub(super) fn declaration(file: &SourceFile, node: usize) -> Option<usize> {
+    match origin(file, node)?.0 {
+        Origin::Declared(declared, _) => Some(declared),
+        Origin::Parameter(_) => None,
+    }
+}
+
 pub(super) fn constructed_collection(file: &SourceFile, node: usize) -> Option<&str> {
     let Origin::Declared(declared, name) = origin(file, node)?.0 else { return None };
     let callee = constructor(file, declared, name)?;

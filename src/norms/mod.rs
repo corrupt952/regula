@@ -39,6 +39,7 @@ pub(crate) use delegates::{delegate_assignment, delegate_call, held_at, paramete
 pub(crate) use metrics::ordered_operands;
 pub(crate) use nodes::bare;
 pub(crate) use references::{Operand, RECEIVER_PROTOCOLS, plus_operand};
+pub(crate) use string_count::{callee_name, changed_words};
 pub(crate) use testing::{TestReferences, TestScopes};
 
 use crate::norm::{Edit, Norm, Reporter};

@@ -321,6 +321,21 @@ fn stdlibNorms_WithAMethodThatChangesTheStringInAnotherFile_StringCountReportsNo
 }
 
 #[test]
+fn stdlibNorms_WithAMethodInAnotherFileThatLeavesTheStringAlone_StringCountReports() {
+    let source = "final class Buffer {\n  var text = \"\"\n  var helper: Helper?\n  func run() {\n    while text.count < 10 {\n      fill()\n      helper?.refill()\n    }\n  }\n}\n";
+    let project = Project::new("fill-alone", "", source);
+    project.write("Ext.swift", "extension Buffer {\n  func fill() { print(text) }\n}\n");
+    project.write("Helper.swift", "final class Helper {\n  unowned let owner: Buffer\n  init(owner: Buffer) { self.owner = owner }\n  func refill() { print(owner.text) }\n}\n");
+    let alone = stdout(&project.run(&["check", "--enable-pending", "--only", "string-count-in-loop"]));
+    project.write("Helper.swift", "final class Helper {\n  unowned let owner: Buffer\n  init(owner: Buffer) { self.owner = owner }\n  func refill() { owner.text.append(\"x\") }\n}\n");
+
+    let changed = stdout(&project.run(&["check", "--enable-pending", "--only", "string-count-in-loop"]));
+
+    assert_eq!(count(&alone, "string-count-in-loop"), 1, "{alone}");
+    assert_eq!(count(&changed, "string-count-in-loop"), 0, "{changed}");
+}
+
+#[test]
 fn stdlibNorms_WithAGlobalFunctionInAnotherFile_StringCountOfAGlobalReportsNothing() {
     let project = Project::new(
         "global-fill",

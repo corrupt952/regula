@@ -58,6 +58,7 @@ pub(crate) enum Query {
     OverriddenBelow(String, String),
     DeclaresMember(&'static str),
     PlusOverloaded(Option<String>),
+    ChangesThrough(Vec<String>, String),
     NotReturningBool(u64),
     NotIntegerConstants(Vec<u64>),
     Written(String),
