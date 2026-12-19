@@ -708,6 +708,7 @@ struct Scratch {
     ordered_calls: Vec<u64>,
     main_calls: Vec<u64>,
     helper_calls: Vec<(u64, u64)>,
+    http_members: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     refs: Vec<ShapeRef>,
@@ -856,6 +857,10 @@ fn read_uses(file: &SourceFile, needs: ScanNeeds, delegate_owners: bool, scratch
                 helper_calls.push((member_key(qualified_key(owner), called), member_key(qualified_key(owner), caller)));
             },
         );
+        let http_members = &mut scratch.http_members;
+        crate::norms::http_url_members(file, |owner, member| {
+            http_members.push(member_key(qualified_key(owner), member))
+        });
     }
     for index in syntax.of_kind(NodeKind::InOutExpr).chain(syntax.of_kind(NodeKind::KeyPathExpr)) {
         written(file, index, &mut scratch.functions);
@@ -1022,7 +1027,7 @@ enum TypeKind {
 
 struct Shapes {
     words: Box<[u64]>,
-    cuts: [u32; 12],
+    cuts: [u32; 13],
     texts: Option<Box<Texts>>,
     flow: Option<FlowSource>,
 }
@@ -1051,13 +1056,14 @@ impl Shapes {
             scratch.stored_types.len() * 2,
             scratch.main_calls.len(),
             scratch.helper_calls.len() * 2,
+            scratch.http_members.len(),
         ];
         let total = sections.iter().sum::<usize>();
         if total == 0 && texts.is_none() && flow.is_none() {
             return None;
         }
         let mut words = Vec::with_capacity(total);
-        let mut cuts = [0u32; 12];
+        let mut cuts = [0u32; 13];
         let mut cut = |words: &Vec<u64>, at: usize| cuts[at] = u32::try_from(words.len()).unwrap_or(u32::MAX);
         for shape in &scratch.refs {
             words.extend([
@@ -1090,6 +1096,8 @@ impl Shapes {
         words.extend_from_slice(&scratch.main_calls);
         cut(&words, 11);
         words.extend(scratch.helper_calls.iter().flat_map(|&(called, caller)| [called, caller]));
+        cut(&words, 12);
+        words.extend_from_slice(&scratch.http_members);
         Some(Box::new(Self { words: words.into_boxed_slice(), cuts, texts, flow }))
     }
 
@@ -1783,6 +1791,7 @@ impl Declared {
         scratch.ordered_calls.clear();
         scratch.main_calls.clear();
         scratch.helper_calls.clear();
+        scratch.http_members.clear();
         scratch.returns.clear();
         scratch.stored_types.clear();
         scratch.refs.clear();
@@ -2658,6 +2667,7 @@ pub(crate) struct Index {
     ordered_calls: Vec<u64>,
     main_calls: Vec<u64>,
     helper_calls: Vec<(u64, u64)>,
+    http_members: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     tested_references: Vec<u64>,
@@ -3376,6 +3386,7 @@ impl Index {
                 index.stored_types.extend(pairs(10));
                 index.main_calls.extend_from_slice(shapes.section(11));
                 index.helper_calls.extend(pairs(12));
+                index.http_members.extend_from_slice(shapes.section(13));
                 flow.extend(shapes.flow);
                 if let Some(texts) = shapes.texts {
                     index.signatures.extend(texts.signatures);
@@ -3670,6 +3681,8 @@ impl Index {
         index.helper_calls.sort_unstable();
         index.helper_calls.dedup();
         index.helper_calls.shrink_to_fit();
+        index.http_members.sort_unstable();
+        index.http_members.dedup();
         for keys in [&mut index.ordered, &mut index.ordered_calls, &mut index.main_calls] {
             keys.sort_unstable();
             keys.dedup();
@@ -3756,6 +3769,7 @@ impl Index {
             | Query::ClosureReturnsVoid(..)
             | Query::ViewBuilderClosure(..)
             | Query::SynchronousClosure(..)
+            | Query::HttpMember(..)
             | Query::SynchronousMember(..)
             | Query::KnownType(_)
             | Query::ReferenceType(_)
@@ -4807,6 +4821,9 @@ impl Index {
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
             Query::ViewBuilderClosure(name, label) => self.view_builder_closure(name, label.as_deref()),
             Query::SynchronousClosure(name, label) => self.synchronous_closure(name, label.as_deref()),
+            Query::HttpMember(owner, member) => {
+                self.http_members.binary_search(&member_key(qualified_key(owner), member)).is_ok()
+            }
             Query::SynchronousMember(owner, name, label) => {
                 let method = member_key(qualified_key(owner), name);
                 self.synchronous_members

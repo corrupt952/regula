@@ -1171,6 +1171,112 @@ fn url_function_result(
     url_source(file, result, false, source)
 }
 
+pub(crate) fn http_url_members(file: &SourceFile, mut found: impl FnMut(&str, &str)) {
+    for (index, decl) in file.decls.iter().enumerate() {
+        let owner = match decl.context {
+            Context::TypeBody => decl.parent.and_then(|parent| file.decls[parent].name.as_deref()),
+            Context::File => Some(""),
+            Context::CodeBody => None,
+        };
+        let (Some(owner), Some(name)) = (owner, decl.name.as_deref()) else { continue };
+        let owner = owner.split('<').next().unwrap_or(owner).rsplit('.').next().unwrap_or(owner).trim();
+        if decl.kind == SourceDeclKind::Func {
+            let yields_http = parameter_labels(file, index).is_empty()
+                && declaration_node(file, index)
+                    .and_then(|node| result_expression(file, node))
+                    .is_some_and(|result| url_source(file, result, false, http_url_call).is_some());
+            if yields_http {
+                found(owner, &format!("{name}()"));
+            }
+        } else if decl.kind.is_property() && url_property(file, index, http_url_call).is_some() {
+            found(owner, name);
+        }
+    }
+}
+
+fn http_member_query(
+    file: &SourceFile,
+    at: usize,
+    qualifier: Option<&str>,
+    name: &str,
+    function: bool,
+) -> Option<Query> {
+    if member_decl(file, at, qualifier, name, function).is_some() {
+        return None;
+    }
+    let member = if function { format!("{name}()") } else { name.to_string() };
+    let owners: Vec<String> = match qualifier {
+        None | Some("self" | "Self") => enclosing_type(file, at)
+            .and_then(|owner| file.decls[owner].name.clone())
+            .into_iter()
+            .chain([String::new()].into_iter().filter(|_| qualifier.is_none()))
+            .collect(),
+        Some(written) => vec![written.to_string()],
+    };
+    owners
+        .into_iter()
+        .map(|owner| Query::HttpMember(owner, member.clone()))
+        .reduce(|first, second| Query::Either(Box::new(first), Box::new(second)))
+}
+
+fn http_url_elsewhere(file: &SourceFile, expression: usize) -> Option<Query> {
+    let syntax = &file.syntax;
+    let at = syntax.nodes[expression].start as usize;
+    match syntax.kind(expression) {
+        NodeKind::ForceUnwrapExpr
+        | NodeKind::TryExpr
+        | NodeKind::AwaitExpr
+        | NodeKind::TupleExpr
+        | NodeKind::LabeledExpr => {
+            syntax.children(expression).exact().and_then(|[inner]| http_url_elsewhere(file, inner))
+        }
+        NodeKind::DeclReferenceExpr => {
+            let name = unquoted(node_text(file, expression).trim());
+            if file.bindings().declared_by(name, at).is_some() {
+                return None;
+            }
+            http_member_query(file, at, None, name, false)
+        }
+        NodeKind::MemberAccessExpr => {
+            let [base, dot, name] = file.code_of(expression) else { return None };
+            if file.code_text(*dot) != "." {
+                return None;
+            }
+            http_member_query(file, at, Some(file.code_text(*base)), unquoted(file.code_text(*name)), false)
+        }
+        NodeKind::FunctionCallExpr => {
+            if call_arguments(file, expression).is_some_and(|arguments| !syntax.children(arguments).is_empty())
+                || syntax
+                    .children(expression)
+                    .into_iter()
+                    .skip(1)
+                    .any(|part| matches!(syntax.kind(part), NodeKind::TrailingClosure | NodeKind::ClosureExpr))
+            {
+                return None;
+            }
+            let callee = syntax.children(expression).first()?;
+            match syntax.kind(callee) {
+                NodeKind::DeclReferenceExpr => {
+                    let name = unquoted(node_text(file, callee).trim());
+                    if file.bindings().declared_by(name, at).is_some() {
+                        return None;
+                    }
+                    http_member_query(file, at, None, name, true)
+                }
+                NodeKind::MemberAccessExpr => {
+                    let [base, dot, name] = file.code_of(callee) else { return None };
+                    if file.code_text(*dot) != "." {
+                        return None;
+                    }
+                    http_member_query(file, at, Some(file.code_text(*base)), unquoted(file.code_text(*name)), true)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn member_decl(file: &SourceFile, at: usize, qualifier: Option<&str>, name: &str, function: bool) -> Option<usize> {
     let type_name = match qualifier {
         None | Some("self" | "Self") => enclosing_type(file, at).and_then(|owner| file.decls[owner].name.as_deref()),
@@ -1906,8 +2012,7 @@ impl Norm for SyncReadOnMain {
         description: "Do not read with `Data(contentsOf:)`, `String(contentsOf:)`, `String(contentsOfFile:)`, `NSData(contentsOf:)` or the `contentsOf` and `contentsOfFile` initializers of `NSString`, `NSArray`, `NSDictionary`, `UIImage` and `NSImage` (also through a type alias) where the main thread runs it: a `View`'s `init`, stored property (`lazy` too) or closure-valued property initializer, or `body`, a `Button` action, an `.onAppear`, `.onChange`, `.onChanged`, `.onEnded`, `.onDisappear`, `.onTapGesture`, `.onLongPressGesture` or `.onSubmit` closure, a `DispatchQueue.main` closure, a `@MainActor` type or function, a helper method of the same type that such code calls, `viewDidLoad`, `viewWillAppear`, `tableView(_:cellForRowAt:)` or `collectionView(_:cellForItemAt:)`; the call blocks until the read finishes, and the interface hangs. A read of a URL written as an `http` or `https` literal is reported everywhere. Test files are left out by default",
         known_problems: &[
             "A closure of a type declared in another package is not followed: the run has no declaration for it.",
-            "A URL that reaches the call through a property or a function declared in another file is not followed to its `http` literal.",
-            "A helper method is matched to its callers by the name of its type, the method name and the argument labels, not by argument types, and a helper called only from an extension of a `@MainActor` type declared in another file is not followed.",
+            "A helper method is matched to its callers by the name of its type, the method name and the argument labels, not by argument types.",
         ],
         references: &[
             "https://developer.apple.com/documentation/foundation/nsdata/init(contentsof:)",
@@ -1945,6 +2050,21 @@ impl Norm for SyncReadOnMain {
                 continue;
             }
             let (start, end) = (syntax.nodes[call].start as usize, syntax.nodes[call].end as usize);
+            let elsewhere = if remote { None } else { value.and_then(|value| http_url_elsewhere(file, value)) };
+            if let Some(query) = &elsewhere {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not read an `http` or `https` URL with `{name}({label}:)`; the call blocks its thread on the network. Fetch it with `URLSession` and await the data."
+                    ),
+                );
+                reporter.unless(Query::Not(Box::new(query.clone())));
+                reporter.unless(Query::Global("URL".to_string()));
+                if let Some(root) = read.root {
+                    reporter.unless(Query::Global(root.to_string()));
+                }
+            }
             if remote {
                 reporter.report(
                     start,
@@ -1974,7 +2094,7 @@ impl Norm for SyncReadOnMain {
                         "Do not call `{name}({label}:)` where the main thread runs it; the call blocks until the read finishes and the interface hangs. Read in `Task.detached`, a `nonisolated` async function or on a background queue and hand the result back."
                     ),
                 );
-                for query in queries.into_iter().chain(helper) {
+                for query in queries.into_iter().chain(helper).chain(elsewhere) {
                     reporter.unless(query);
                 }
             }
@@ -6693,6 +6813,38 @@ extension Row {
         assert!(settled(SyncReadOnMain, &[&trailing, "struct Unrelated {}"])[0].is_empty());
         assert_eq!(settled(SyncReadOnMain, &[&labelled, labelled_inline])[0].len(), 1);
         assert!(settled(SyncReadOnMain, &[&labelled, inline])[0].is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAUrlDeclaredInAnotherFile_ReportsTheHttpRead() {
+        let caller = |value: &str| {
+            format!("struct Loader {{\n  func load() {{\n    _ = try? Data(contentsOf: {value})\n  }}\n}}\n")
+        };
+        let property = "enum Endpoints {\n  static let feed = URL(string: \"https://example.com/feed\")!\n}\n";
+        let function =
+            "enum Endpoints {\n  static func feed() -> URL { URL(string: \"https://example.com/feed\")! }\n}\n";
+        let global = "let feedURL = URL(string: \"https://example.com/feed\")!\n";
+        let file_url = "enum Endpoints {\n  static let feed = URL(fileURLWithPath: \"/tmp/feed\")\n}\n";
+        let other =
+            "enum Endpoints {\n  static let feed = URL(string: \"https://example.com/feed\")!\n}\nenum Paths {}\n";
+        assert_eq!(settled(SyncReadOnMain, &[&caller("Endpoints.feed"), property])[0].len(), 1);
+        assert_eq!(settled(SyncReadOnMain, &[&caller("Endpoints.feed()"), function])[0].len(), 1);
+        assert_eq!(settled(SyncReadOnMain, &[&caller("feedURL"), global])[0].len(), 1);
+        assert!(settled(SyncReadOnMain, &[&caller("Endpoints.feed"), file_url])[0].is_empty());
+        assert!(settled(SyncReadOnMain, &[&caller("Paths.feed"), other])[0].is_empty());
+        assert!(settled(SyncReadOnMain, &[&caller("Endpoints.feed")])[0].is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAHelperCalledOnlyFromAnExtensionOfAMainActorTypeInAnotherFile_ReportsTheRead() {
+        let helper = "extension Model {\n  func helper() -> Data? { try? Data(contentsOf: fileURL) }\n}\n";
+        let caller = "extension Model {\n  func load() { _ = helper() }\n}\n";
+        let main = "@MainActor\nfinal class Model {}\n";
+        let plain = "final class Model {}\n";
+        assert_eq!(settled(SyncReadOnMain, &[helper, caller, main])[0].len(), 1);
+        assert!(settled(SyncReadOnMain, &[helper, caller, plain])[0].is_empty());
+        let detached = "extension Model {\n  func load() { Task.detached { _ = helper() } }\n}\n";
+        assert!(settled(SyncReadOnMain, &[helper, detached, plain])[0].is_empty());
     }
 
     #[test]
