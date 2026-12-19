@@ -91,7 +91,7 @@ impl Norm for StringCountInLoop {
                 for owner in
                     nominal.map_or(STRINGS, |nominal| if nominal == "String" { &STRINGS[..1] } else { &STRINGS[1..] })
                 {
-                    reporter.unless(Query::HasMember((*owner).to_string(), (*method).to_string()));
+                    reporter.unless(Query::MutatingStringMethod((*owner).to_string(), (*method).to_string()));
                 }
             }
             match (nominal, lookup) {
@@ -430,6 +430,33 @@ mod tests {
         assert_eq!(crate::module::settled(StringCountInLoop, &[unrelated])[0].len(), 1);
         let reads = "func f(_ text: String) {\n  var i = 0\n  while i < text.count {\n    use(text.hasPrefix(\"a\"))\n    i += 1\n  }\n}\n";
         assert_eq!(count(reads), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithMethodsOfTheSameNameOnOtherTypes_HoldsBackOnlyForAMutatingStringMethod() {
+        let caller =
+            "func shorten(_ text: inout String) {\n  while text.count > 20 {\n    text.dropLastWord()\n  }\n}\n";
+        let substring_caller =
+            "func shorten(_ text: inout Substring) {\n  while text.count > 20 {\n    text.dropLastWord()\n  }\n}\n";
+        for (extension, expected) in [
+            ("extension String {\n  mutating func dropLastWord() {}\n}\n", 0),
+            ("extension String {\n  func dropLastWord() -> String { \"\" }\n}\n", 1),
+            ("extension String {\n  static func dropLastWord() {}\n}\n", 1),
+            ("extension Array {\n  mutating func dropLastWord() {}\n}\n", 1),
+            ("extension RangeReplaceableCollection {\n  mutating func dropLastWord() {}\n}\n", 0),
+            ("extension StringProtocol {\n  func dropLastWord() -> String { \"\" }\n}\n", 1),
+            ("final class Other {\n  func dropLastWord() {}\n}\n", 1),
+        ] {
+            assert_eq!(
+                crate::module::settled(StringCountInLoop, &[caller, extension])[0].len(),
+                expected,
+                "{extension}"
+            );
+        }
+        let string_only = "extension String {\n  mutating func dropLastWord() {}\n}\n";
+        assert_eq!(crate::module::settled(StringCountInLoop, &[substring_caller, string_only])[0].len(), 1);
+        let substring_extension = "extension Substring {\n  mutating func dropLastWord() {}\n}\n";
+        assert_eq!(crate::module::settled(StringCountInLoop, &[substring_caller, substring_extension])[0].len(), 0);
     }
 
     #[test]

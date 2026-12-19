@@ -1385,6 +1385,10 @@ const PARENT: &str = "super";
 
 const ACCESSED: &str = ":accessed";
 
+const MUTATING: &str = ":mutating";
+
+const STRING_MUTATION_OWNERS: &[&str] = &["StringProtocol", "RangeReplaceableCollection"];
+
 fn nominal_returns_key(function: &str) -> u64 {
     name_key(&format!("{function}():nominal"))
 }
@@ -2002,6 +2006,18 @@ impl Declared {
                         }
                     }
                 }
+            }
+            if nominals
+                && decl.kind == DeclKind::Func
+                && decl.context == Context::TypeBody
+                && decl.has_modifier("mutating")
+                && !decl.is_static()
+                && let Some(name) = decl.name.as_deref()
+                && let Some(owner) = outer
+            {
+                scratch
+                    .stored_types
+                    .push((nominal_member_key(owner, &format!("{name}{MUTATING}")), name_key("mutating")));
             }
             if nominals
                 && decl.kind == DeclKind::Func
@@ -3016,6 +3032,14 @@ impl Index {
             .is_some_and(|ty| written.iter().any(|name| name_key(name) == ty))
     }
 
+    fn mutating_string_method(&self, owner: &str, method: &str) -> bool {
+        std::iter::once(owner).chain(STRING_MUTATION_OWNERS.iter().copied()).any(|owner| {
+            let key = nominal_member_key(qualified_key(owner), &format!("{method}{MUTATING}"));
+            let first = self.stored_types.partition_point(|&(other, _)| other < key);
+            self.stored_types.get(first).is_some_and(|&(other, _)| other == key)
+        })
+    }
+
     fn accessed_member(&self, owner: &str, steps: &[String]) -> bool {
         let Some((last, through)) = steps.split_last() else { return false };
         let mut owner = qualified_key(owner);
@@ -3723,6 +3747,7 @@ impl Index {
             | Query::ReturnsType(..)
             | Query::MemberNominal(..)
             | Query::AccessedMember(..)
+            | Query::MutatingStringMethod(..)
             | Query::ReturnNominal(..)
             | Query::AliasMember(..)
             | Query::GlobalActor(_)
@@ -4709,6 +4734,7 @@ impl Index {
             }
             Query::MemberNominal(owner, steps, written) => self.member_nominal(owner, steps, written),
             Query::AccessedMember(owner, steps) => self.accessed_member(owner, steps),
+            Query::MutatingStringMethod(owner, method) => self.mutating_string_method(owner, method),
             Query::ReturnNominal(function, written) => {
                 written_as(&self.returns, nominal_returns_key(function), written) == Some(true)
             }
