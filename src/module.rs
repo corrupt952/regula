@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 
 mod query;
-pub(crate) use query::{ArgumentType, Check, ClosureArgument, ClosureEffect, ClosureOf, MemberTypeBatch, Query};
+pub(crate) use query::{
+    ArgumentType, Check, ClosureArgument, ClosureEffect, ClosureOf, ClosureOwner, MemberTypeBatch, Query,
+};
 
 #[derive(Default)]
 pub(crate) struct Keyed(u64);
@@ -2964,16 +2966,19 @@ impl Index {
         shapes == VOID_CLOSURE
     }
 
-    fn closure_parameter(&self, function: &str, owner: Option<&str>, call: &ClosureOf, effect: ClosureEffect) -> bool {
-        let owner = owner.map(qualified_key);
+    fn closure_parameter(&self, function: &str, owner: &ClosureOwner, call: &ClosureOf, effect: ClosureEffect) -> bool {
+        let owners: Vec<u64> = match owner {
+            ClosureOwner::Type(name) => vec![qualified_key(name)],
+            ClosureOwner::Bare(within) => {
+                [Some(0), within.as_deref().map(qualified_key)].into_iter().flatten().collect()
+            }
+        };
         let pick = |parameter: &ClosureParameter| match parameter.effects {
             0 => ESCAPING_CLOSURE | SYNC_CLOSURE,
             effects => effects,
         };
         let mut effects = 0;
-        for signature in
-            self.closure_signatures(function).filter(|signature| owner.is_none_or(|key| signature.owner == key))
-        {
+        for signature in self.closure_signatures(function).filter(|signature| owners.contains(&signature.owner)) {
             effects |= self.match_closure(signature, call, &pick);
         }
         let (wanted, other) = match effect {
@@ -4578,7 +4583,7 @@ impl Index {
             }
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
             Query::ClosureParameter { function, owner, call, effect } => {
-                self.closure_parameter(function, owner.as_deref(), call, *effect)
+                self.closure_parameter(function, owner, call, *effect)
             }
             Query::GlobalActor(name) => self.global_actor(name_key(name)),
             Query::KnownAttribute(name) => {

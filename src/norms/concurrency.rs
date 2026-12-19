@@ -2,7 +2,7 @@ use super::lint::enclosing_decl;
 use super::nodes::{accessed_member, bare, code_slice, node_range, node_text, report_use, uses_of};
 use super::safety::{enclosing_type, member_of_type, self_member};
 use super::strings;
-use crate::module::{ClosureEffect, Query};
+use crate::module::{ClosureEffect, ClosureOwner, Query};
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
 use crate::project::{Family, Introduced, Version};
 use crate::swiftparse::parser::DeclKind as PortKind;
@@ -888,8 +888,10 @@ fn parameter_elsewhere(file: &SourceFile, closure: usize) -> Option<[Query; 2]> 
     let (call, _) = call_of_closure(file, closure)?;
     let callee = callee_of(file, call)?;
     let owner = match syntax.kind(callee) {
-        NodeKind::DeclReferenceExpr => None,
-        NodeKind::MemberAccessExpr => Some(receiver_owner(file, syntax.children(callee).first()?)?),
+        NodeKind::DeclReferenceExpr => ClosureOwner::Bare(
+            enclosing_type(file, syntax.nodes[callee].start as usize).map(|owner| super::qualified_name(file, owner)),
+        ),
+        NodeKind::MemberAccessExpr => ClosureOwner::Type(receiver_owner(file, syntax.children(callee).first()?)?),
         _ => return None,
     };
     let (function, call) = super::safety::called_with(file, &super::types::Types::of(file), closure)?;
@@ -1439,7 +1441,12 @@ fn same_file_function(file: &SourceFile, callee: usize) -> Option<usize> {
     let syntax = &file.syntax;
     let declared = match syntax.kind(callee) {
         NodeKind::DeclReferenceExpr => {
-            file.bindings().declared_by(bare(node_text(file, callee).trim()), syntax.nodes[callee].start as usize)?
+            let at = syntax.nodes[callee].start as usize;
+            let name = bare(node_text(file, callee).trim());
+            let declared = file.bindings().declared_by(name, at)?;
+            let member_of_enclosing =
+                || enclosing_type(file, at).and_then(|owner| member_of_type(file, owner, name)) == Some(declared);
+            (file.decls[declared].context != Context::TypeBody || member_of_enclosing()).then_some(declared)?
         }
         NodeKind::MemberAccessExpr => member_decl(file, callee, DEPTH)?.0,
         _ => return None,
@@ -2974,5 +2981,32 @@ mod tests {
         assert_eq!(bridge_in(&[across, plain]), [bridge_at(across, "done", "done.wait()")]);
         assert_eq!(bridge_in(&[across, escaping]), Found::new());
         assert_eq!(bridge_in(&[across]), Found::new());
+    }
+
+    const SCREEN: &str = "import UIKit\n\nfinal class Screen: UIViewController {\n  let queue = DispatchQueue(label: \"x\")\n\n  func show(_ next: UIViewController) async {\n    present(next, animated: true) {\n      self.queue.sync {}\n    }\n  }\n}\n";
+
+    #[test]
+    fn noDispatchSyncInAsync_WithABareCallAndAnUnrelatedTypesMethodInAnotherFile_ReportsNothing() {
+        let router = "protocol Router {\n  func present(_ name: String, animated: Bool, completion: () -> Void)\n}\n";
+
+        assert_eq!(sync_in(&[SCREEN, router]), Found::new());
+        assert_eq!(sync_in(&[SCREEN]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithABareCallAndAnUnrelatedTypesMethodInTheSameFile_ReportsNothing() {
+        let helper = "struct Helper {\n  func present(_ vc: UIViewController, animated: Bool, completion: () -> Void) {\n    completion()\n  }\n}\n";
+        let source = format!("{helper}{SCREEN}");
+
+        assert_eq!(sync_in(&[&source]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithABareCallOfTheEnclosingTypesMethod_FollowsItsParameter() {
+        let source = "final class Screen {\n  let queue = DispatchQueue(label: \"x\")\n  func run(_ body: @escaping () async -> Void) {}\n  func show() {\n    run {\n      self.queue.sync {}\n    }\n  }\n}\n";
+        let other = "struct Helper {\n  func run(_ body: @escaping () -> Void) {}\n}\n";
+
+        assert_eq!(sync_in(&[source]), [sync_at(source, "self.queue.sync {}")]);
+        assert_eq!(sync_in(&[source, other]), [sync_at(source, "self.queue.sync {}")]);
     }
 }

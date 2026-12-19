@@ -27,6 +27,12 @@ pub(crate) enum ClosureEffect {
     Async,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClosureOwner {
+    Type(String),
+    Bare(Option<String>),
+}
+
 pub(crate) enum Check {
     WeakDelegate(u64, u64, u64),
     WeakDelegateAlias(u64, u64, u64),
@@ -46,7 +52,7 @@ pub(crate) enum Query {
     ClosureReturnsVoid(String, ClosureOf),
     ClosureParameter {
         function: String,
-        owner: Option<String>,
+        owner: ClosureOwner,
         call: ClosureOf,
         effect: ClosureEffect,
     },
