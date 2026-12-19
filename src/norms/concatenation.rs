@@ -201,6 +201,25 @@ mod tests {
     }
 
     #[test]
+    fn concatenationReassignment_WithAPropertyTheObjectiveCRuntimeProvides_ReportsNothing() {
+        let managed = "import CoreData\nfinal class Note: NSManagedObject {\n  @NSManaged var body: String\n}\n";
+        let dynamic = "import Foundation\nfinal class Note: NSObject {\n  @objc dynamic var body: String = \"\"\n}\n";
+        let user = "extension Note {\n  func add(_ line: String) {\n    body = body + line\n  }\n}\n";
+        for declaration in [managed, dynamic] {
+            let together = format!("{declaration}{user}");
+
+            assert_eq!(findings(&together).0, 0, "{declaration}");
+            assert_eq!(
+                crate::module::settled(ConcatenationReassignment, &[user, declaration])[0].len(),
+                0,
+                "{declaration}"
+            );
+        }
+        let plain = "import Foundation\nfinal class Note: NSObject {\n  @objc var body: String = \"\"\n}\n";
+        assert_eq!(crate::module::settled(ConcatenationReassignment, &[user, plain])[0].len(), 1);
+    }
+
+    #[test]
     fn concatenationReassignment_WithAPropertyDeclaredInAnotherFile_ReportsOnlyAPlainStoredOne() {
         let user = "extension Log {\n  func add(_ line: String) {\n    text = text + line\n  }\n}\n";
         for (declaration, expected) in [

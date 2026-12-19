@@ -543,7 +543,6 @@ const PLAIN_ATTRIBUTES: &[&str] = &[
     "@MainActor",
     "@IBOutlet",
     "@IBInspectable",
-    "@NSManaged",
     "@usableFromInline",
     "@inlinable",
     "@preconcurrency",
@@ -552,7 +551,10 @@ const PLAIN_ATTRIBUTES: &[&str] = &[
 
 pub(crate) fn plain_storage(file: &SourceFile, declared: usize) -> bool {
     let decl = &file.decls[declared];
-    if decl.computed || decl.attributes.iter().any(|attribute| !PLAIN_ATTRIBUTES.contains(&attribute.name.as_str())) {
+    if decl.computed
+        || decl.has_modifier("dynamic")
+        || decl.attributes.iter().any(|attribute| !PLAIN_ATTRIBUTES.contains(&attribute.name.as_str()))
+    {
         return false;
     }
     let mut observes = false;
