@@ -183,7 +183,8 @@ fn elsewhere(file: &SourceFile, node: usize) -> Option<Resolved<'_>> {
             }
             let owner =
                 if base_text == "self" { owner_path(file, at)? } else { file.types().nominal(base)?.to_string() };
-            Some(Resolved::Elsewhere(0, Lookup::Member(owner, steps)))
+            let declared_at = origin(file, base).map_or(0, |(_, declared_at)| declared_at);
+            Some(Resolved::Elsewhere(declared_at, Lookup::Member(owner, steps)))
         }
         _ => None,
     }

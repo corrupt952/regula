@@ -300,6 +300,19 @@ mod tests {
     }
 
     #[test]
+    fn arrayRemoveFirstInLoop_WithAMemberOfAValueDeclaredInsideTheLoop_ReportsOnlyTheOutsideOnes() {
+        let declaration = "final class Inbox {\n  var queue: [Int] = []\n}\n";
+        let inside =
+            "func run() {\n  while ready {\n    let box: Inbox = next()\n    box.queue.removeFirst()\n  }\n}\n";
+        let outside = "func run() {\n  let box: Inbox = next()\n  while ready {\n    box.queue.removeFirst()\n  }\n}\n";
+        let parameter = "func run(_ box: Inbox) {\n  while ready {\n    box.queue.removeFirst()\n  }\n}\n";
+
+        assert_eq!(crate::module::settled(ArrayRemoveFirstInLoop, &[declaration, inside])[1].len(), 0);
+        assert_eq!(crate::module::settled(ArrayRemoveFirstInLoop, &[declaration, outside])[1].len(), 1);
+        assert_eq!(crate::module::settled(ArrayRemoveFirstInLoop, &[declaration, parameter])[1].len(), 1);
+    }
+
+    #[test]
     fn arrayRemoveFirstInLoop_WithAClosureParameter_ReportsTheArray() {
         let caller = "func f(_ items: [Int]) {\n  _ = items.reduce(into: [Int]()) { queue, item in\n    while ready { queue.removeFirst() }\n  }\n  _ = items.reduce(into: \"\") { text, item in\n    while ready { text.removeFirst() }\n  }\n  let drain = { (queue: inout [Int]) in\n    while ready { queue.removeFirst() }\n  }\n}\n";
 

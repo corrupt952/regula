@@ -390,6 +390,18 @@ mod tests {
     }
 
     #[test]
+    fn stringCountInLoop_WithAMemberOfAValueDeclaredInsideTheLoop_ReportsOnlyTheOutsideOnes() {
+        let declaration = "final class Page {\n  var text: String = \"\"\n}\n";
+        let inside = "func run(_ outside: Page) {\n  while ready {\n    let page: Page = next()\n    use(page.text.count)\n  }\n}\n";
+        let outside = "func run() {\n  let page: Page = next()\n  while ready {\n    use(page.text.count)\n  }\n}\n";
+        let parameter = "func run(_ page: Page) {\n  while ready {\n    use(page.text.count)\n  }\n}\n";
+
+        assert_eq!(crate::module::settled(StringCountInLoop, &[declaration, inside])[1].len(), 0);
+        assert_eq!(crate::module::settled(StringCountInLoop, &[declaration, outside])[1].len(), 1);
+        assert_eq!(crate::module::settled(StringCountInLoop, &[declaration, parameter])[1].len(), 1);
+    }
+
+    #[test]
     fn stringCountInLoop_WithShorthandElementsDeclaredInAnotherFile_Reports() {
         let declaration = "final class Page {\n  var lines: [String] = []\n  var numbers: [Int] = []\n}\nfunc makeLines() -> [String] { [] }\n";
         let users = "extension Page {\n  func run() {\n    var i = 0\n    lines.forEach { while i < $0.count { i += 1 } }\n    numbers.forEach { while i < $0.count { i += 1 } }\n    self.lines.forEach { while i < $0.count { i += 1 } }\n    let made = makeLines()\n    made.forEach { while i < $0.count { i += 1 } }\n  }\n}\n";
