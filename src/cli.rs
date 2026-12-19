@@ -666,7 +666,7 @@ fn load(parsed: &Arguments, start: &Path, skip: Option<&Path>) -> Result<(Config
         eprintln!("regula: {warning}");
     }
     let began = crate::stages::begin();
-    let mut norms = engine::norms(&config).map_err(|error| {
+    let mut norms = engine::norms(&mut config).map_err(|error| {
         eprintln!("regula: {error}");
         USAGE
     })?;
@@ -2467,7 +2467,7 @@ fn report_unused_todo(config: &Config, parsed: &Arguments) -> Result<i32, i32> {
     if parsed.pending.is_some() {
         base.pending_norms = parsed.pending;
     }
-    let mut norms = engine::norms(&base).map_err(failed)?;
+    let mut norms = engine::norms(&mut base).map_err(failed)?;
     select(&mut norms, &parsed.only, &parsed.except).map_err(failed)?;
     let (_, seen) = gather(&base, &norms, parsed)?;
     let unused = todo::unused(&table, &seen, &norms);

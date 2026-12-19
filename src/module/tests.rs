@@ -1352,6 +1352,8 @@ fn scan_needs_EveryConstant_IsDistinctSingleBitAndAllIsTheirUnion() {
         union = union.with(*constant);
     }
     assert!(ScanNeeds::ALL == union);
+    assert_eq!(ScanNeeds::NONE.0, 0);
+    assert_eq!(ScanNeeds::CLOSURE_EFFECTS.0, 1 << 6);
     assert_eq!(ScanNeeds::LAZY_ROWS.0, 1 << 9);
     assert_eq!(ScanNeeds::MAIN_HELPERS.0, 1 << 10);
     assert_eq!(ScanNeeds::LAYOUT_WRITES.0, 1 << 11);

@@ -426,9 +426,15 @@ fn check_WithLuaNormOfABuiltInId_UsesTheBuiltInAndWarnsOnce() {
     assert!(out.contains("warning[duplicate-imports] Remove this duplicate import"), "{out}");
     assert!(out.contains("warning[other-lua] other seen"), "{out}");
     assert!(!out.contains("LUA COPY"), "{out}");
-    let err = stderr(&check);
-    assert_eq!(err.matches("has the id of a built-in norm").count(), 1, "{err}");
-    assert!(err.contains("shadow.lua") && err.contains("remove") && err.contains("lua = [...]"), "{err}");
+    let shadow = project.root.canonicalize().unwrap().join("shadow.lua");
+    assert_eq!(
+        stderr(&check),
+        format!(
+            "regula: the Lua norm \"duplicate-imports\" in {} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {}\n",
+            shadow.display(),
+            shadow.display()
+        )
+    );
 }
 
 #[test]

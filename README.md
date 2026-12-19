@@ -1,15 +1,15 @@
 # regula
 
-A fast Swift linter written in Rust.
+A fast [Swift](https://www.swift.org) linter written in [Rust](https://www.rust-lang.org).
 
-- Parses Swift with a port of the Swift compiler's own parser, so new syntax does not trip it up.
-- Configured the way RuboCop is: inherit configurations, pick a style where conventions differ, park existing findings in a todo file and pay them down.
+- Parses Swift with a port of the [Swift compiler](https://github.com/swiftlang/swift)'s own parser, so new syntax does not trip it up.
+- Configured the way [RuboCop](https://github.com/rubocop/rubocop) is: inherit configurations, pick a style where conventions differ, park existing findings in a todo file and pay them down.
 - Fixes what it can, keeping safe fixes apart from unsafe ones.
-- Lets a project write its own norms in Lua.
+- Lets a project write its own norms in [Lua](https://www.lua.org).
 
 ## Install
 
-Download a binary from GitHub Releases, or with mise:
+Download a binary from [GitHub Releases](https://github.com/corrupt952/regula/releases), or with [mise](https://mise.jdx.dev):
 
 ```sh
 mise use github:corrupt952/regula
@@ -62,7 +62,7 @@ files = ["Tests/**"]
 max = 80
 ```
 
-`regula norms NORM` prints a norm's settings, ready to paste. `include` and `exclude` also apply to files named on the command line, and writing `exclude` replaces its default, which leaves out `.build`. Inside a git repository, what git ignores is left out too.
+`regula norms NORM` prints a norm's settings, ready to paste. `include` and `exclude` also apply to files named on the command line, and writing `exclude` replaces its default, which leaves out `.build`. Inside a [git](https://git-scm.com) repository, what git ignores is left out too.
 
 `follow_symlinks` is `true` by default, so `regula fix` writes a linked file where its target is, even outside the project; set it to `false` to keep fixes inside.
 
@@ -98,7 +98,7 @@ A norm gets no `io`, no `require`, no `debug` and of `os` only `os.clock`, so a 
 
 ## Editors
 
-`regula lsp` runs a Language Server Protocol server over standard input and output, with diagnostics, quick fixes and `source.fixAll.regula`. `regula check --stdin PATH` and `regula fix --stdin PATH` check or fix the text on standard input as the file PATH, with the settings of the project PATH is in.
+`regula lsp` runs a [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server over standard input and output, with diagnostics, quick fixes and `source.fixAll.regula`. `regula check --stdin PATH` and `regula fix --stdin PATH` check or fix the text on standard input as the file PATH, with the settings of the project PATH is in.
 
 ## Coding agents
 
@@ -117,7 +117,7 @@ A norm gets no `io`, no `require`, no `debug` and of `os` only `os.clock`, so a 
 - regula exits 1 when a finding reaches the fail level (errors by default, warnings too with `--strict`) or a file could not be read, parsed or written, 0 otherwise, 2 on a usage or configuration error, and 3 when a norm failed; the JSON lists warnings either way.
 ```
 
-To show the findings to Claude Code after every edit, add a `PostToolUse` hook to `.claude/settings.json`:
+To show the findings to [Claude Code](https://code.claude.com/docs) after every edit, add a `PostToolUse` hook to `.claude/settings.json`:
 
 ```json
 {
