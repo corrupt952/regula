@@ -136,6 +136,15 @@ pub(super) fn binding(file: &SourceFile, index: usize, alias: &str) -> Option<Ve
 const SETTLED_ATTRIBUTES: &[&str] = &["@available", "@MainActor", "@nonobjc", "@preconcurrency"];
 
 fn member_binding(file: &SourceFile, index: usize, alias: &str) -> Option<Vec<Query>> {
+    member_binding_with(file, index, alias, written_here(file, alias))
+}
+
+pub(super) fn member_binding_with(
+    file: &SourceFile,
+    index: usize,
+    alias: &str,
+    written_in_file: bool,
+) -> Option<Vec<Query>> {
     let decl = &file.decls[index];
     let owner = &file.decls[decl.parent?];
     let file_setter = decl.is_private()
@@ -147,7 +156,7 @@ fn member_binding(file: &SourceFile, index: usize, alias: &str) -> Option<Vec<Qu
         || owner.kind == DeclKind::Struct
             && !decl.is_static()
             && !owner.children.iter().any(|&child| file.decls[child].kind == DeclKind::Init)
-        || written_here(file, alias)
+        || written_in_file
     {
         return None;
     }
@@ -183,6 +192,29 @@ fn written_here(file: &SourceFile, alias: &str) -> bool {
                 && !matches!(node_text(file, operator).trim(), "==" | "!=" | "<=" | ">=" | "===" | "!==");
         assigns && names(target)
     }) || syntax.of_kind(NodeKind::InOutExpr).chain(syntax.of_kind(NodeKind::KeyPathExpr)).any(names)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in Swift's grammar an operator that ends in `=` and is not a comparison is an assignment operator"
+)]
+pub(super) fn written_names(file: &SourceFile) -> std::collections::HashSet<&str> {
+    let syntax = &file.syntax;
+    let mut written = std::collections::HashSet::new();
+    let mut add = |node: usize| written.extend(code_slice(file, node).iter().map(|&token| bare(file.code_text(token))));
+    for sequence in syntax.of_kind(NodeKind::SequenceExpr) {
+        let parts = syntax.children(sequence);
+        let Some([target, operator]) = parts.first_chunk() else { continue };
+        let assigns = syntax.kind(operator) == NodeKind::AssignmentExpr
+            || syntax.kind(operator) == NodeKind::BinaryOperatorExpr
+                && node_text(file, operator).trim().ends_with('=')
+                && !matches!(node_text(file, operator).trim(), "==" | "!=" | "<=" | ">=" | "===" | "!==");
+        if assigns {
+            add(target);
+        }
+    }
+    syntax.of_kind(NodeKind::InOutExpr).chain(syntax.of_kind(NodeKind::KeyPathExpr)).for_each(add);
+    written
 }
 
 pub(super) struct Use {

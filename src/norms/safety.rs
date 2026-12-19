@@ -475,7 +475,7 @@ impl Norm for DuplicateImports {
 }
 
 #[expect(clippy::disallowed_methods, reason = "`Task.detached` is the Swift standard library's detached task")]
-pub(super) fn task_closure(file: &SourceFile, call: usize) -> Option<usize> {
+fn task_closure(file: &SourceFile, call: usize) -> Option<usize> {
     let syntax = &file.syntax;
     let parts = syntax.children(call);
     let (mut callee, last) = (parts.first()?, parts.last()?);
@@ -1808,7 +1808,7 @@ fn unless_lock_lacks_unlock(file: &SourceFile, receiver: LockReceiver, reporter:
 }
 
 #[expect(clippy::disallowed_methods, reason = "`self.` is member access on the enclosing instance")]
-pub(super) fn receiver_type(file: &SourceFile, call: usize) -> Option<String> {
+fn receiver_type(file: &SourceFile, call: usize) -> Option<String> {
     let syntax = &file.syntax;
     let callee = syntax.children(call).first()?;
     let mut base = syntax.children(callee).first()?;
@@ -1819,9 +1819,44 @@ pub(super) fn receiver_type(file: &SourceFile, call: usize) -> Option<String> {
         return super::types::Types::of(file).nominal(base).map(str::to_string);
     }
     let member = node_text(file, base).trim().strip_prefix("self.")?;
-    let declared =
-        file.decls.iter().position(|decl| decl.context == Context::TypeBody && decl.name.as_deref() == Some(member))?;
+    let declared = self_member(file, syntax.nodes[base].start as usize, member)?;
     super::types::Types::of(file).declared_nominal(declared, member).map(str::to_string)
+}
+
+pub(super) fn self_member(file: &SourceFile, at: usize, member: &str) -> Option<usize> {
+    member_of_type(file, enclosing_type(file, at)?, member)
+}
+
+pub(super) fn enclosing_type(file: &SourceFile, at: usize) -> Option<usize> {
+    file.decls
+        .iter()
+        .enumerate()
+        .filter(|(_, decl)| holds_members(decl.kind) && file.decl_start(decl) <= at && at < file.decl_end(decl))
+        .min_by_key(|(_, decl)| file.decl_end(decl) - file.decl_start(decl))
+        .map(|(index, _)| index)
+}
+
+pub(super) fn member_of_type(file: &SourceFile, owner: usize, member: &str) -> Option<usize> {
+    let name = super::qualified_name(file, owner);
+    file.decls.iter().position(|decl| {
+        decl.context == Context::TypeBody
+            && decl.name.as_deref() == Some(member)
+            && decl.parent.is_some_and(|parent| {
+                parent == owner || holds_members(file.decls[parent].kind) && super::qualified_name(file, parent) == name
+            })
+    })
+}
+
+fn holds_members(kind: DeclKind) -> bool {
+    matches!(
+        kind,
+        DeclKind::Struct
+            | DeclKind::Class
+            | DeclKind::Enum
+            | DeclKind::Actor
+            | DeclKind::Extension
+            | DeclKind::Protocol
+    )
 }
 
 pub(super) struct BalancedGState;
