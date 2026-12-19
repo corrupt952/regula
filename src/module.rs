@@ -70,7 +70,7 @@ pub(crate) struct Declared {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ScanNeeds(u8);
+pub(crate) struct ScanNeeds(u16);
 
 impl ScanNeeds {
     pub(crate) const NONE: Self = Self(0);
@@ -81,7 +81,8 @@ impl ScanNeeds {
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
     pub(crate) const LAZY_ROWS: Self = Self(1 << 6);
-    pub(crate) const ALL: Self = Self((1 << 7) - 1);
+    pub(crate) const MAIN_HELPERS: Self = Self(1 << 7);
+    pub(crate) const ALL: Self = Self((1 << 8) - 1);
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -687,6 +688,8 @@ struct Scratch {
     accepts: Vec<(u64, u64)>,
     ordered: Vec<u64>,
     ordered_calls: Vec<u64>,
+    main_calls: Vec<u64>,
+    helper_calls: Vec<(u64, u64)>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     refs: Vec<ShapeRef>,
@@ -825,6 +828,16 @@ fn read_uses(file: &SourceFile, needs: ScanNeeds, delegate_owners: bool, scratch
                 |function| scratch.ordered_calls.push(name_key(function)),
             );
         }
+    }
+    if needs.has(ScanNeeds::MAIN_HELPERS) {
+        let (main_calls, helper_calls) = (&mut scratch.main_calls, &mut scratch.helper_calls);
+        crate::norms::main_helper_calls(
+            file,
+            |owner, called| main_calls.push(member_key(qualified_key(owner), called)),
+            |owner, caller, called| {
+                helper_calls.push((member_key(qualified_key(owner), called), member_key(qualified_key(owner), caller)));
+            },
+        );
     }
     for index in syntax.of_kind(NodeKind::InOutExpr).chain(syntax.of_kind(NodeKind::KeyPathExpr)) {
         written(file, index, &mut scratch.functions);
@@ -991,7 +1004,7 @@ enum TypeKind {
 
 struct Shapes {
     words: Box<[u64]>,
-    cuts: [u32; 10],
+    cuts: [u32; 12],
     texts: Option<Box<Texts>>,
     flow: Option<FlowSource>,
 }
@@ -1017,13 +1030,15 @@ impl Shapes {
             scratch.ordered_calls.len(),
             scratch.returns.len() * 2,
             scratch.stored_types.len() * 2,
+            scratch.main_calls.len(),
+            scratch.helper_calls.len() * 2,
         ];
         let total = sections.iter().sum::<usize>();
         if total == 0 && texts.is_none() && flow.is_none() {
             return None;
         }
         let mut words = Vec::with_capacity(total);
-        let mut cuts = [0u32; 10];
+        let mut cuts = [0u32; 12];
         let mut cut = |words: &Vec<u64>, at: usize| cuts[at] = u32::try_from(words.len()).unwrap_or(u32::MAX);
         for shape in &scratch.refs {
             words.extend([
@@ -1052,6 +1067,10 @@ impl Shapes {
         words.extend(scratch.returns.iter().flat_map(|&(function, written)| [function, written]));
         cut(&words, 9);
         words.extend(scratch.stored_types.iter().flat_map(|&(member, written)| [member, written]));
+        cut(&words, 10);
+        words.extend_from_slice(&scratch.main_calls);
+        cut(&words, 11);
+        words.extend(scratch.helper_calls.iter().flat_map(|&(called, caller)| [called, caller]));
         Some(Box::new(Self { words: words.into_boxed_slice(), cuts, texts, flow }))
     }
 
@@ -1720,6 +1739,8 @@ impl Declared {
         scratch.accepts.clear();
         scratch.ordered.clear();
         scratch.ordered_calls.clear();
+        scratch.main_calls.clear();
+        scratch.helper_calls.clear();
         scratch.returns.clear();
         scratch.stored_types.clear();
         scratch.refs.clear();
@@ -2571,6 +2592,8 @@ pub(crate) struct Index {
     written: Vec<u64>,
     ordered: Vec<u64>,
     ordered_calls: Vec<u64>,
+    main_calls: Vec<u64>,
+    helper_calls: Vec<(u64, u64)>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     tested_references: Vec<u64>,
@@ -3272,6 +3295,8 @@ impl Index {
                 index.ordered_calls.extend_from_slice(shapes.section(8));
                 index.returns.extend(pairs(9));
                 index.stored_types.extend(pairs(10));
+                index.main_calls.extend_from_slice(shapes.section(11));
+                index.helper_calls.extend(pairs(12));
                 flow.extend(shapes.flow);
                 if let Some(texts) = shapes.texts {
                     index.signatures.extend(texts.signatures);
@@ -3557,7 +3582,10 @@ impl Index {
         index.written.sort_unstable();
         index.written.dedup();
         index.written.shrink_to_fit();
-        for keys in [&mut index.ordered, &mut index.ordered_calls] {
+        index.helper_calls.sort_unstable();
+        index.helper_calls.dedup();
+        index.helper_calls.shrink_to_fit();
+        for keys in [&mut index.ordered, &mut index.ordered_calls, &mut index.main_calls] {
             keys.sort_unstable();
             keys.dedup();
             keys.shrink_to_fit();
@@ -3649,6 +3677,7 @@ impl Index {
             | Query::Written(_)
             | Query::OrderedMember(..)
             | Query::OrderedCall(_)
+            | Query::MainThreadHelper(..)
             | Query::CalledInTests(_)
             | Query::CalledOutsideTests(_)
             | Query::ComparesStored(..)
@@ -4605,6 +4634,27 @@ impl Index {
                 let key = name_key(function);
                 self.ordered_calls.binary_search(&key).is_ok()
                     && self.globals.get(&key).is_some_and(|slots| slots.len() == 1)
+            }
+            Query::MainThreadHelper(owner, method) => {
+                let owner = qualified_key(owner);
+                let mut visited = vec![member_key(owner, method)];
+                let mut pending = visited.clone();
+                while let Some(key) = pending.pop() {
+                    if self.main_calls.binary_search(&key).is_ok() {
+                        return true;
+                    }
+                    let first = self.helper_calls.partition_point(|&(called, _)| called < key);
+                    for &(called, caller) in &self.helper_calls[first..] {
+                        if called != key {
+                            break;
+                        }
+                        if !visited.contains(&caller) {
+                            visited.push(caller);
+                            pending.push(caller);
+                        }
+                    }
+                }
+                false
             }
             Query::CalledInTests(name) => self.tested_references.binary_search(&name_key(name)).is_ok(),
             Query::ComparesStored(name, compared, by_is_equal) => {

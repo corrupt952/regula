@@ -63,6 +63,7 @@ pub(crate) enum Query {
     Written(String),
     OrderedMember(String, String),
     OrderedCall(String),
+    MainThreadHelper(String, String),
     CalledInTests(String),
     CalledOutsideTests(String),
     ComparesStored(String, Vec<String>, Vec<String>),
