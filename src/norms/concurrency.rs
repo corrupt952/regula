@@ -254,7 +254,7 @@ impl Norm for NoSemaphoreAsyncBridge {
             }
             let Some(base) = syntax.children(callee).first() else { continue };
             if member == Some("wait") {
-                if !times_out_at_once(file, call) {
+                if !times_out_at_once(file, call) || repeats_in_a_loop(file, call) {
                     waits.push((call, base));
                 }
                 continue;
@@ -583,6 +583,15 @@ fn times_out_at_once(file: &SourceFile, call: usize) -> bool {
     let written: String = node_text(file, argument).split_whitespace().collect();
     let deadline = written.strip_prefix("timeout:").or_else(|| written.strip_prefix("wallTimeout:"));
     matches!(deadline, Some(".now()" | "DispatchTime.now()" | "DispatchWallTime.now()"))
+}
+
+fn repeats_in_a_loop(file: &SourceFile, call: usize) -> bool {
+    let syntax = &file.syntax;
+    let scope = scope_of(file, call);
+    syntax
+        .ancestors(call)
+        .take_while(|&ancestor| Some(ancestor) != scope)
+        .any(|ancestor| matches!(syntax.kind(ancestor), NodeKind::WhileStmt | NodeKind::RepeatStmt))
 }
 pub(super) struct NoDispatchSyncInAsync;
 
@@ -2399,6 +2408,32 @@ mod tests {
                 "{polling}"
             );
         }
+    }
+
+    #[test]
+    fn noSemaphoreAsyncBridge_WithAWaitThatTimesOutAtOnceInsideAWhileOrRepeatLoop_ReportsTheSpin() {
+        for (looped, reported) in [
+            (
+                "while semaphore.wait(timeout: .now()) == .timedOut {\n    tick()\n  }",
+                "semaphore.wait(timeout: .now())",
+            ),
+            (
+                "repeat {\n    tick()\n  } while semaphore.wait(wallTimeout: .now()) != .success",
+                "semaphore.wait(wallTimeout: .now())",
+            ),
+            (
+                "while true {\n    if semaphore.wait(timeout: DispatchTime.now()) == .success {\n      break\n    }\n    tick()\n  }",
+                "semaphore.wait(timeout: DispatchTime.now())",
+            ),
+        ] {
+            let source = format!(
+                "func load() {{\n  let semaphore = DispatchSemaphore(value: 0)\n  Task {{\n    await work()\n    semaphore.signal()\n  }}\n  {looped}\n}}\n"
+            );
+
+            assert_eq!(bridge_in(&[&source]), [bridge_at(&source, "semaphore", reported)], "{looped}");
+        }
+        let bounded = "func load() -> Bool {\n  let semaphore = DispatchSemaphore(value: 0)\n  Task {\n    await work()\n    semaphore.signal()\n  }\n  for _ in 0..<3 {\n    if semaphore.wait(timeout: .now()) == .success {\n      return true\n    }\n  }\n  return false\n}\n";
+        assert_eq!(bridge_in(&[bounded]), Found::new());
     }
 
     #[test]
