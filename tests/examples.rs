@@ -9,9 +9,9 @@ fn examples_ForEveryNorm_Hold() {
     std::fs::create_dir_all(&directory).unwrap();
     let toml = directory.join("regula.toml");
     std::fs::write(&toml, "").unwrap();
-    let config = Config::load(Some(&toml), &directory).expect("the default configuration loads");
+    let mut config = Config::load(Some(&toml), &directory).expect("the default configuration loads");
     std::fs::remove_dir_all(&directory).unwrap();
-    let norms = engine::norms(&config).expect("the norms load");
+    let norms = engine::norms(&mut config).expect("the norms load");
 
     let failures: Vec<String> = norms
         .iter()
@@ -38,8 +38,8 @@ fn examples_ForEveryLuaExample_Hold() {
     let listed: Vec<String> = files.iter().map(|path| format!("{:?}", path.display().to_string())).collect();
     let toml = directory.join("regula.toml");
     std::fs::write(&toml, format!("builtins = false\nlua = [{}]\n", listed.join(", "))).unwrap();
-    let config = Config::load(Some(&toml), &directory).expect("the configuration loads");
-    let norms = engine::norms(&config).expect("the norms load");
+    let mut config = Config::load(Some(&toml), &directory).expect("the configuration loads");
+    let norms = engine::norms(&mut config).expect("the norms load");
     std::fs::remove_dir_all(&directory).unwrap();
     let ids: Vec<String> = files.iter().map(|path| path.file_stem().unwrap().to_string_lossy().into_owned()).collect();
     let examples: Vec<_> = norms.iter().filter(|configured| ids.iter().any(|id| id == configured.id())).collect();

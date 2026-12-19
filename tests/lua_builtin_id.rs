@@ -532,6 +532,79 @@ fn check_WithALuaNormOfABuiltInIdThatIsOff_SaysTheBuiltInRunsOnlyWhenEnabled() {
     assert_eq!(check.status.code(), Some(0));
 }
 
+const FINAL_CLASS_WITH_WORD: &str = "regula.norm { id = \"final-class\", severity = \"error\", options = { word = \"string\", allowed = \"strings\" }, check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n";
+
+fn classes(project: &Project, config: &str) {
+    project.write("regula.toml", config);
+    project.write("norms.lua", FINAL_CLASS_WITH_WORD);
+    project.write("Store.swift", "class Store {}\n");
+    project.write("Cache.swift", "class Cache {}\n");
+    project.write("View.swift", "class View {}\n");
+}
+
+fn left_out(project: &Project, table: &str, key: &str) -> String {
+    let path = project.root.canonicalize().unwrap().join("norms.lua");
+    format!(
+        "regula: regula.toml: {table}: {key} is an option of the skipped Lua norm \"final-class\" in {}, not of the built-in norm, so it is left out\n",
+        path.display()
+    )
+}
+
+#[test]
+fn check_WithAnOptionOnlyTheSkippedLuaNormDeclares_LeavesItOutAndWarns() {
+    let project = Project::temporary("lua-option");
+    classes(
+        &project,
+        "lua = [\"norms.lua\"]\n\n[norms.final-class]\nenabled = true\nallowed = [\"Store\"]\nword = \"x\"\n\n\
+         [[overrides]]\nfiles = [\"Cache.swift\"]\n\n[overrides.norms.final-class]\nseverity = \"error\"\nword = \"y\"\n",
+    );
+
+    let check = both_jobs(&project, &["check"]);
+    let explain = project.run(&["explain", "final-class"]);
+
+    assert_eq!(
+        stdout(&check),
+        "Cache.swift:1:7: error[final-class] Mark `Cache` `final`; if a test double subclasses it, give it a protocol instead.\n\
+         View.swift:1:7: warning[final-class] Mark `View` `final`; if a test double subclasses it, give it a protocol instead.\n\
+         3 files, 1 errors, 1 warnings, 0 fixable\n"
+    );
+    let warned = format!(
+        "{}{}{}",
+        warning(&project, "norms.lua", "final-class"),
+        left_out(&project, "norms.final-class", "word"),
+        left_out(&project, "overrides[0].norms.final-class", "word")
+    );
+    assert_eq!(stderr(&check), warned);
+    assert_eq!(check.status.code(), Some(1));
+    assert_eq!(explain.status.code(), Some(0));
+    assert_eq!(stderr(&explain), warned);
+    assert_eq!(stdout(&explain).lines().filter(|line| line.contains("word")).count(), 0, "{}", stdout(&explain));
+    assert_eq!(
+        stdout(&explain).lines().filter(|line| line.contains("allowed = [\"Store\"]")).count(),
+        1,
+        "{}",
+        stdout(&explain)
+    );
+}
+
+#[test]
+fn check_WithAnOptionNeitherNormDeclares_StillExitsTwo() {
+    let project = Project::temporary("lua-option-unknown");
+    classes(&project, "lua = [\"norms.lua\"]\n\n[norms.final-class]\nenabled = true\nbogus = 1\n");
+
+    let check = both_jobs(&project, &["check"]);
+
+    assert_eq!(stdout(&check), "");
+    assert_eq!(
+        stderr(&check),
+        format!(
+            "{}regula: regula.toml: norms.final-class: bogus is not an option of final-class; its options are allowed, enforced_style, supported_styles, besides enabled, severity, include, exclude, fix, inherit_mode\n",
+            warning(&project, "norms.lua", "final-class")
+        )
+    );
+    assert_eq!(check.status.code(), Some(2));
+}
+
 #[test]
 fn check_WithALuaNormOfABuiltInIdAndItsSettings_AppliesThemToTheBuiltIn() {
     let raise = "[norms.duplicate-imports]\nseverity = \"error\"\nexclude = [\"B.swift\"]\n";
