@@ -1758,3 +1758,139 @@ fn check_WithUndecidedPendingNorms_NamesThemOnStandardError() {
         assert!(notice.contains(id), "{id}: {notice}");
     }
 }
+
+fn timing_findings(text: &str, norm: &str) -> Option<usize> {
+    text.lines().skip_while(|line| !line.starts_with("NORM ")).skip(1).find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == norm).then(|| fields.last()?.parse().ok()).flatten()
+    })
+}
+
+#[test]
+fn check_WithTimingsAllAndPendingCandidates_CountsOnlyFindingsKeptAfterCrossFileLookup() {
+    let project = Project::new("timings-pending");
+    project.write("regula.toml", "builtins = false\n\n[norms.bool-name-prefix]\nenabled = true\n");
+    project.write("Calls.swift", "let count = makeCount()\nlet active = makeFlag()\n");
+    project.write("Decls.swift", "func makeCount() -> Int { 1 }\nfunc makeFlag() -> Bool { true }\n");
+
+    for jobs in ["1", "4"] {
+        let output = project.run(&["check", "--timings=all", "--jobs", jobs]);
+
+        assert_eq!(output.status.code(), Some(0), "jobs={jobs}:\n{}", stderr(&output));
+        let reported = stdout(&output).matches("[bool-name-prefix]").count();
+        assert_eq!(reported, 1, "jobs={jobs}:\n{}", stdout(&output));
+        assert_eq!(
+            timing_findings(&stderr(&output), "bool-name-prefix"),
+            Some(reported),
+            "jobs={jobs}:\n{}",
+            stderr(&output)
+        );
+    }
+
+    project.write("Calls.swift", "let count = makeCount()\n");
+    for jobs in ["1", "4"] {
+        let output = project.run(&["check", "--timings=all", "--jobs", jobs]);
+
+        assert_eq!(output.status.code(), Some(0), "jobs={jobs}:\n{}", stderr(&output));
+        let reported = stdout(&output).matches("[bool-name-prefix]").count();
+        assert_eq!(reported, 0, "jobs={jobs}:\n{}", stdout(&output));
+        assert_eq!(timing_findings(&stderr(&output), "bool-name-prefix"), Some(0), "jobs={jobs}:\n{}", stderr(&output));
+    }
+}
+
+#[test]
+fn check_WithTimingsAllAndCrossFileUnlessQueries_CountsOnlyFindingsKeptAfterResolution() {
+    let dispatch = Project::new("timings-unless-dispatch");
+    dispatch.write("regula.toml", "builtins = false\n\n[norms.no-dispatch-sync-in-async]\nenabled = true\n");
+    dispatch.write(
+        "Caller.swift",
+        "func run(_ queue: DispatchQueue) async {\n  runLater {\n    queue.sync { work() }\n  }\n  runNow {\n    queue.sync { work() }\n  }\n}\n",
+    );
+    dispatch.write(
+        "Helpers.swift",
+        "func runLater(_ body: @escaping () -> Void) {}\nfunc runNow(_ body: () -> Void) { body() }\n",
+    );
+
+    for jobs in ["1", "4"] {
+        let output = dispatch.run(&["check", "--timings=all", "--jobs", jobs]);
+
+        assert_eq!(output.status.code(), Some(0), "jobs={jobs}:\n{}", stderr(&output));
+        let reported = stdout(&output).matches("[no-dispatch-sync-in-async]").count();
+        assert_eq!(reported, 1, "jobs={jobs}:\n{}", stdout(&output));
+        assert_eq!(
+            timing_findings(&stderr(&output), "no-dispatch-sync-in-async"),
+            Some(reported),
+            "jobs={jobs}:\n{}",
+            stderr(&output)
+        );
+    }
+
+    let semaphore = Project::new("timings-unless-semaphore");
+    semaphore.write("regula.toml", "builtins = false\n\n[norms.no-semaphore-async-bridge]\nenabled = true\n");
+    semaphore.write(
+        "Bridge.swift",
+        "func load() {\n  let semaphore = DispatchSemaphore(value: 0)\n  Task {\n    await run()\n    semaphore.signal()\n  }\n  semaphore.wait()\n}\n",
+    );
+
+    for jobs in ["1", "4"] {
+        let output = semaphore.run(&["check", "--timings=all", "--jobs", jobs]);
+
+        assert_eq!(output.status.code(), Some(0), "jobs={jobs}:\n{}", stderr(&output));
+        let reported = stdout(&output).matches("[no-semaphore-async-bridge]").count();
+        assert_eq!(reported, 1, "jobs={jobs}:\n{}", stdout(&output));
+        assert_eq!(
+            timing_findings(&stderr(&output), "no-semaphore-async-bridge"),
+            Some(reported),
+            "jobs={jobs}:\n{}",
+            stderr(&output)
+        );
+    }
+
+    semaphore.write(
+        "Shadow.swift",
+        "struct DispatchSemaphore {\n  init(value: Int) {}\n  func wait() {}\n  func signal() {}\n}\n",
+    );
+
+    for jobs in ["1", "4"] {
+        let output = semaphore.run(&["check", "--timings=all", "--jobs", jobs]);
+
+        assert_eq!(output.status.code(), Some(0), "jobs={jobs}:\n{}", stderr(&output));
+        let reported = stdout(&output).matches("[no-semaphore-async-bridge]").count();
+        assert_eq!(reported, 0, "jobs={jobs}:\n{}", stdout(&output));
+        assert_eq!(
+            timing_findings(&stderr(&output), "no-semaphore-async-bridge"),
+            Some(0),
+            "jobs={jobs}:\n{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn check_WithTimingsAllAndInlineSuppression_CountsSuppressedFindingsButNotDroppedCandidates() {
+    let project = Project::new("timings-suppression");
+    project.write(
+        "regula.toml",
+        "builtins = false\n\n[norms.bool-name-prefix]\nenabled = true\n\n[norms.redundant-suppression]\nenabled = true\n",
+    );
+    project.write(
+        "Calls.swift",
+        "// regula:disable-next-line bool-name-prefix\nlet count = makeCount()\n// regula:disable-next-line bool-name-prefix\nlet active = makeFlag()\n",
+    );
+    project.write("Decls.swift", "func makeCount() -> Int { 1 }\nfunc makeFlag() -> Bool { true }\n");
+
+    for jobs in ["1", "4"] {
+        let output = project.run(&["check", "--timings=all", "--jobs", jobs]);
+
+        assert_eq!(output.status.code(), Some(0), "jobs={jobs}:\n{}", stderr(&output));
+        assert_eq!(stdout(&output).matches("[bool-name-prefix]").count(), 0, "jobs={jobs}:\n{}", stdout(&output));
+        assert_eq!(stdout(&output).matches("[redundant-suppression]").count(), 1, "jobs={jobs}:\n{}", stdout(&output));
+        assert_eq!(timing_findings(&stderr(&output), "bool-name-prefix"), Some(1), "jobs={jobs}:\n{}", stderr(&output));
+        assert_eq!(
+            timing_findings(&stderr(&output), "redundant-suppression"),
+            Some(1),
+            "jobs={jobs}:\n{}",
+            stderr(&output)
+        );
+    }
+}

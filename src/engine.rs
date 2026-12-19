@@ -43,9 +43,12 @@ pub(crate) struct Spent {
 }
 
 impl Spent {
-    fn add(&self, time: Duration, findings: usize) {
+    fn add_time(&self, time: Duration) {
         self.time.set(self.time.get() + time);
-        self.findings.set(self.findings.get() + findings);
+    }
+
+    fn add_finding(&self) {
+        self.findings.set(self.findings.get() + 1);
     }
 }
 
@@ -1404,14 +1407,30 @@ fn settle(
         }
     }
     let judged = suppressions.judge(file, norms, select, &findings);
-    for finding in &judged {
-        let owner = norms.iter().find(|configured| configured.norm.id() == finding.norm);
-        if let Some(spent) = owner.and_then(|configured| configured.spent.as_ref()) {
-            spent.add(Duration::ZERO, 1);
+    findings.extend(judged);
+    record_findings(norms, &findings);
+    Ok((suppressions, findings))
+}
+
+fn record_findings(norms: &[Configured], findings: &[Finding]) {
+    if findings.is_empty() || !norms.iter().any(|configured| configured.spent.is_some()) {
+        return;
+    }
+    let mut last: Option<(&str, &Spent)> = None;
+    for finding in findings {
+        if let Some((id, spent)) = last
+            && id == finding.norm
+        {
+            spent.add_finding();
+            continue;
+        }
+        if let Some(configured) = norms.iter().find(|configured| configured.norm.id() == finding.norm)
+            && let Some(spent) = configured.spent.as_deref()
+        {
+            spent.add_finding();
+            last = Some((configured.norm.id(), spent));
         }
     }
-    findings.extend(judged);
-    Ok((suppressions, findings))
 }
 
 pub(crate) fn check_file(
@@ -1488,7 +1507,7 @@ fn run_one(configured: &Configured, file: &SourceFile, reporter: &mut Reporter<'
     }));
     checked.map_err(|panic| panicked(configured.norm.id(), panic.as_ref()))??;
     if let (Some(spent), Some(started)) = (&configured.spent, started) {
-        spent.add(started.elapsed(), reporter.findings.len() + reporter.pending.len());
+        spent.add_time(started.elapsed());
     }
     Ok(())
 }
@@ -2182,7 +2201,10 @@ regula.norm {
 
     #[test]
     fn checkFile_WithALuaNormAskingTypeKind_RunsItAgainOnceTheTableIsBuilt() {
-        let norms = lua_norms("asking");
+        let mut norms = lua_norms("asking");
+        for configured in &mut norms {
+            configured.spent = Some(Rc::default());
+        }
         let file =
             SourceFile::parse("A.swift", "struct Model {\n  let store: Store\n  let count: Int\n}\n".to_string());
         let other = SourceFile::parse("B.swift", "final class Store {}\n".to_string());
@@ -2196,6 +2218,11 @@ regula.norm {
         assert_eq!(waits, (true, true));
         let messages: Vec<&str> = found.iter().map(|finding| finding.message.as_str()).collect();
         assert_eq!(messages, ["plain", "store class", "count nil"]);
+        let counts: Vec<(&str, usize)> = norms
+            .iter()
+            .map(|configured| (configured.id(), configured.spent.as_ref().unwrap().findings.get()))
+            .collect();
+        assert_eq!(counts, [("asking", 2), ("plain", 1)]);
     }
 
     #[test]
