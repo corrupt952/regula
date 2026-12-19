@@ -211,7 +211,7 @@ fn warn_shadowed(file: &str, id: &str) {
         return;
     }
     eprintln!(
-        "regula: the Lua norm {id:?} in {file} has the id of a built-in norm, which is used instead; remove {file} from `lua = [...]`"
+        "regula: the Lua norm {id:?} in {file} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {file}"
     );
     warned.push(key);
 }

@@ -358,7 +358,7 @@ fn lsp_binary_with_a_lua_norm_of_a_built_in_id_publishes_the_built_in_diagnostic
     assert_eq!(
         served.stderr,
         format!(
-            "regula: the Lua norm \"duplicate-imports\" in {} has the id of a built-in norm, which is used instead; remove {} from `lua = [...]`\n",
+            "regula: the Lua norm \"duplicate-imports\" in {} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {}\n",
             lua.display(),
             lua.display()
         )

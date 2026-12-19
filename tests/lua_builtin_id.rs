@@ -75,7 +75,7 @@ fn warning(project: &Project, file: &str, id: &str) -> String {
     let path = project.root.canonicalize().unwrap().join(file);
     let path = path.display();
     format!(
-        "regula: the Lua norm {id:?} in {path} has the id of a built-in norm, which is used instead; remove {path} from `lua = [...]`\n"
+        "regula: the Lua norm {id:?} in {path} has the id of a built-in norm, which takes its place and runs only when it is enabled; rename the Lua norm or remove it from {path}\n"
     )
 }
 
@@ -468,6 +468,67 @@ fn check_WithALuaNormOfABuiltInIdFromAnInheritedConfig_NamesTheInheritedFile() {
 
     assert_eq!(stdout(&check), format!("{FINDINGS}3 files, 0 errors, 4 warnings, 2 fixable\n"));
     assert_eq!(stderr(&check), warning(&project, "shared/lua/copy.lua", "duplicate-imports"));
+    assert_eq!(check.status.code(), Some(0));
+}
+
+#[test]
+fn check_WithALuaFileThatDeclaresOtherNorms_SaysToRenameOrRemoveTheNormNotTheFile() {
+    let project = Project::temporary("advice");
+    fixture(&project, LUA, &copy_and_custom());
+    let shadowed = both_jobs(&project, &["check"]);
+    project.write("norms.lua", &format!("{}{CUSTOM}", COPY.replace("\"duplicate-imports\"", "\"lua-copy\"")));
+    let renamed = both_jobs(&project, &["check"]);
+    project.write("norms.lua", CUSTOM);
+    let removed = both_jobs(&project, &["check"]);
+
+    assert_eq!(stdout(&shadowed), format!("{FINDINGS}3 files, 0 errors, 4 warnings, 2 fixable\n"));
+    assert_eq!(stderr(&shadowed), warning(&project, "norms.lua", "duplicate-imports"));
+    assert_eq!(shadowed.status.code(), Some(0));
+    assert_eq!(
+        stdout(&renamed),
+        "A.swift:1:1: error[lua-copy] LUA COPY (fixable)\n\
+         A.swift:2:1: warning[duplicate-imports] Remove this duplicate import of `Foundation`. (fixable)\n\
+         B.swift:1:1: error[lua-copy] LUA COPY (fixable)\n\
+         B.swift:1:8: warning[custom-lua] Import SwiftUI instead of UIKit.\n\
+         B.swift:2:1: warning[duplicate-imports] Remove this duplicate import of `UIKit`. (fixable)\n\
+         B.swift:2:8: warning[custom-lua] Import SwiftUI instead of UIKit.\n\
+         C.swift:1:1: error[lua-copy] LUA COPY (fixable)\n\
+         3 files, 3 errors, 4 warnings, 5 fixable\n"
+    );
+    assert_eq!(stderr(&renamed), "");
+    assert_eq!(renamed.status.code(), Some(1));
+    assert_eq!(stdout(&removed), format!("{FINDINGS}3 files, 0 errors, 4 warnings, 2 fixable\n"));
+    assert_eq!(stderr(&removed), "");
+    assert_eq!(removed.status.code(), Some(0));
+}
+
+const FINAL_CLASS_COPY: &str = "regula.norm { id = \"final-class\", severity = \"error\", check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n";
+
+#[test]
+fn check_WithALuaNormOfABuiltInIdThatIsOff_SaysTheBuiltInRunsOnlyWhenEnabled() {
+    let project = Project::temporary("off");
+    project.write("norms.lua", FINAL_CLASS_COPY);
+    project.write("Store.swift", "class Store {}\n");
+    project.write("regula.toml", LUA);
+    let off = both_jobs(&project, &["check"]);
+    project.write("regula.toml", &format!("{LUA}[norms.final-class]\nenabled = true\n"));
+    let on = both_jobs(&project, &["check"]);
+    let disabled = Project::temporary("off-disabled");
+    fixture(&disabled, &format!("{LUA}[norms.duplicate-imports]\nenabled = false\n"), COPY);
+    let check = both_jobs(&disabled, &["check"]);
+
+    assert_eq!(stdout(&off), "1 files, 0 errors, 0 warnings, 0 fixable\n");
+    assert_eq!(stderr(&off), warning(&project, "norms.lua", "final-class"));
+    assert_eq!(off.status.code(), Some(0));
+    assert_eq!(
+        stdout(&on),
+        "Store.swift:1:7: warning[final-class] Mark `Store` `final`; if a test double subclasses it, give it a protocol instead.\n\
+         1 files, 0 errors, 1 warnings, 0 fixable\n"
+    );
+    assert_eq!(stderr(&on), warning(&project, "norms.lua", "final-class"));
+    assert_eq!(on.status.code(), Some(0));
+    assert_eq!(stdout(&check), "3 files, 0 errors, 0 warnings, 0 fixable\n");
+    assert_eq!(stderr(&check), warning(&disabled, "norms.lua", "duplicate-imports"));
     assert_eq!(check.status.code(), Some(0));
 }
 
