@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use super::control_flow::statements;
+use super::control_flow::{has_comment_between, statements};
 use super::nodes::{code_slice, node_code, node_range, node_text};
 use super::references::{annotation, constructed_collection, declared_elsewhere, plus_overloaded_here, reference};
 use super::strings;
 use super::types::written_nominal;
 use crate::module::Query;
-use crate::norm::{Examples, Norm, Options, Reporter};
+use crate::norm::{Edit, Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
 
 const MUTATING: &[&str] = &[
@@ -46,6 +46,7 @@ impl Norm for DictionaryDefaultSubscript {
     norm_meta! {
         id: "dictionary-default-subscript",
         group: Safety,
+        autocorrect: Unsafe,
         description: "Change a dictionary value in place with `d[k, default: …]` instead of copying `d[k]` into a variable, mutating it and writing it back, which copies the whole value on every update",
         references: &[
             "https://developer.apple.com/documentation/swift/dictionary/subscript(_:default:)",
@@ -113,6 +114,25 @@ impl Norm for DictionaryDefaultSubscript {
                 "final class Index {\n  var groups: [String: [Int]] = [:]\n  func add(_ k: String, _ x: Int) {\n    var v = self.groups[k] ?? []\n    v.append(x)\n    self.groups[k] = v\n  }\n}",
                 "func f() {\n  var d = [String: [Int]]()\n  var v = d[\"a\"] ?? []\n  v.append(1)\n  d[\"a\"] = v\n}",
             ]),
+            fixed: vec![
+                (
+                    "func f(_ d: inout [String: [Int]], _ k: String) {\n  var v = d[k] ?? []\n  v.append(1)\n  d[k] = v\n}\n"
+                        .to_string(),
+                    "func f(_ d: inout [String: [Int]], _ k: String) {\n  d[k, default: []].append(1)\n}\n".to_string(),
+                ),
+                (
+                    "func f(_ d: inout [String: [Int]], _ k: String) {\n  var v = d[k] ?? Array()\n  v.append(1)\n  v += [2]\n  d[k] = v\n}\n"
+                        .to_string(),
+                    "func f(_ d: inout [String: [Int]], _ k: String) {\n  d[k, default: Array()].append(1)\n  d[k, default: Array()] += [2]\n}\n"
+                        .to_string(),
+                ),
+                (
+                    "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {\n  d[k] = (d[k] ?? [Int]()) + [x]\n}\n"
+                        .to_string(),
+                    "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {\n  d[k, default: [Int]()] += [x]\n}\n"
+                        .to_string(),
+                ),
+            ],
             ..Examples::default()
         }
     }
@@ -141,10 +161,11 @@ struct Found {
     end: usize,
     message: String,
     unless: Option<Query>,
+    fix: Vec<Edit>,
 }
 
 fn report(reporter: &mut Reporter, found: Found) {
-    reporter.report(found.start, found.end, found.message);
+    reporter.report_with_fix(found.start, found.end, found.message, found.fix);
     reporter.unless(declared_elsewhere("Dictionary"));
     if let Some(query) = found.unless {
         reporter.unless(query);
@@ -179,6 +200,25 @@ fn same_code(file: &SourceFile, left: usize, right: usize) -> bool {
 
 fn literal_default(file: &SourceFile, node: usize) -> bool {
     matches!(file.syntax.kind(node), NodeKind::CollectionExpr | NodeKind::StringLiteralExpr)
+        || empty_construction(file, node)
+}
+
+fn empty_construction(file: &SourceFile, node: usize) -> bool {
+    let syntax = &file.syntax;
+    if syntax.kind(node) != NodeKind::FunctionCallExpr {
+        return false;
+    }
+    let children = syntax.children(node);
+    let Some((callee, rest)) = children.split_first() else { return false };
+    let empty_arguments =
+        rest.iter().all(|part| syntax.kind(part) == NodeKind::ArgumentList && syntax.children(part).iter().len() == 0);
+    let named = match syntax.kind(callee) {
+        NodeKind::CollectionExpr => return empty_arguments,
+        NodeKind::DeclReferenceExpr => node_text(file, callee).trim(),
+        _ => return false,
+    };
+    let name = named.split('<').next().unwrap_or(named).trim();
+    empty_arguments && ["Array", "Set", "Dictionary", "ContiguousArray", "String"].contains(&name)
 }
 
 #[expect(
@@ -378,6 +418,12 @@ fn binding<'a>(
         (Source::Bang, _) => format!("{dictionary}[{key}]!"),
         _ => format!("{dictionary}[{key}]?"),
     };
+    let fix = match (source, fallback) {
+        (Source::Default, Some(_)) => {
+            default_binding_fix(file, statement, mutations, rest[written], name, &suggestion).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
     Some(Found {
         start: replaced_from,
         end: node_range(file, rest[written]).1,
@@ -385,13 +431,46 @@ fn binding<'a>(
             "Mutate `{name}` in place through `{suggestion}`; reading the value into a variable and writing it back copies the whole value on every update."
         ),
         unless: None,
+        fix,
     })
+}
+
+fn code_bounds(file: &SourceFile, node: usize) -> Option<(usize, usize)> {
+    let tokens = code_slice(file, node);
+    let (first, last) = (tokens.first()?, tokens.last()?);
+    Some((file.code_token(*first).start(), file.code_token(*last).end()))
+}
+
+fn default_binding_fix(
+    file: &SourceFile,
+    declaration: usize,
+    mutations: &[usize],
+    write_back: usize,
+    name: &str,
+    replacement: &str,
+) -> Option<Vec<Edit>> {
+    let (declaration_start, _) = code_bounds(file, declaration)?;
+    let (first_start, _) = code_bounds(file, *mutations.first()?)?;
+    let (_, last_end) = code_bounds(file, *mutations.last()?)?;
+    let (_, write_end) = code_bounds(file, write_back)?;
+    (!has_comment_between(file, declaration_start, first_start) && !has_comment_between(file, last_end, write_end))
+        .then_some(())?;
+    let mut edits = vec![
+        Edit { start: declaration_start, end: first_start, text: String::new() },
+        Edit { start: last_end, end: write_end, text: String::new() },
+    ];
+    for &mutation in mutations {
+        let token = *code_slice(file, mutation).iter().find(|&&token| file.token_text(token as usize) == name)?;
+        let token = file.code_token(token);
+        edits.push(Edit { start: token.start(), end: token.end(), text: replacement.to_string() });
+    }
+    Some(edits)
 }
 
 fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
     let syntax = &file.syntax;
     (syntax.kind(statement) == NodeKind::SequenceExpr).then_some(())?;
-    let [target, assignment, group, plus, _] = syntax.children(statement).exact()?;
+    let [target, assignment, group, plus, operand] = syntax.children(statement).exact()?;
     (syntax.kind(assignment) == NodeKind::AssignmentExpr && node_text(file, plus).trim() == "+").then_some(())?;
     let (base, key) = subscript(file, target)?;
     (syntax.kind(group) == NodeKind::TupleExpr).then_some(())?;
@@ -405,15 +484,22 @@ fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
     (!plus_overloaded_here(file, value)).then_some(())?;
     let (start, end) = node_range(file, statement);
     let dictionary = node_text(file, base).trim();
+    let subscripted =
+        format!("{dictionary}[{}, default: {}]", node_text(file, key).trim(), node_text(file, default).trim());
+    let fix = code_bounds(file, statement)
+        .filter(|&(from, to)| !has_comment_between(file, from, to))
+        .map(|(from, to)| {
+            vec![Edit { start: from, end: to, text: format!("{subscripted} += {}", node_text(file, operand).trim()) }]
+        })
+        .unwrap_or_default();
     Some(Found {
         start,
         end,
         message: format!(
-            "Append in place with `{dictionary}[{}, default: {}] += …`; building a new value from `{dictionary}[…] ?? …` copies the whole value on every update.",
-            node_text(file, key).trim(),
-            node_text(file, default).trim()
+            "Append in place with `{subscripted} += …`; building a new value from `{dictionary}[…] ?? …` copies the whole value on every update."
         ),
         unless: Some(Query::PlusOverloaded(value.map(str::to_string))),
+        fix,
     })
 }
 
@@ -433,6 +519,108 @@ mod tests {
 
     fn body(statements: &str) -> String {
         format!("func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {{\n{statements}\n}}\n")
+    }
+
+    fn fixed(source: &str) -> String {
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(DictionaryDefaultSubscript.id(), Severity::Warning);
+        DictionaryDefaultSubscript.check(&file, &Options::default(), &mut reporter).unwrap();
+        let edits: Vec<_> = reporter.findings.iter().flat_map(|finding| finding.fix.iter()).collect();
+        crate::engine::apply(source, &edits)
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAnEmptyConstructedDefault_Reports() {
+        for (value, default, mutation) in [
+            ("[Int]", "Array()", "v.append(x)"),
+            ("[Int]", "[Int]()", "v.append(x)"),
+            ("[Int]", "Array<Int>()", "v.append(x)"),
+            ("Set<Int>", "Set<Int>()", "v.insert(x)"),
+            ("Set<Int>", "Set()", "v.insert(x)"),
+            ("[String: Int]", "[String: Int]()", "v[\"n\"] = x"),
+            ("[String: Int]", "Dictionary()", "v[\"n\"] = x"),
+            ("String", "String()", "v += \"x\""),
+        ] {
+            let source = format!(
+                "func f(_ d: inout [String: {value}], _ k: String, _ x: Int) {{\n  var v = d[k] ?? {default}\n  {mutation}\n  d[k] = v\n}}\n"
+            );
+            let found = findings(&source);
+            assert_eq!(found.len(), 1, "{default}");
+            assert!(found[0].contains(&format!("d[k, default: {default}]")), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithANonEmptyOrUnknownDefault_ReportsNothing() {
+        for default in [
+            "makeEmpty()",
+            ".empty",
+            "Array.empty",
+            "[Int](repeating: 0, count: 2)",
+            "Array(other)",
+            "Array(repeating: 0, count: 1)",
+            "Array(minimumCapacity: 4)",
+            "seed",
+            "self.seed",
+        ] {
+            let source = format!(
+                "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {{\n  var v = d[k] ?? {default}\n  v.append(x)\n  d[k] = v\n}}\n"
+            );
+            assert_eq!(findings(&source).len(), 0, "{default}");
+            let concatenated = format!(
+                "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {{\n  d[k] = (d[k] ?? {default}) + [x]\n}}\n"
+            );
+            assert_eq!(findings(&concatenated).len(), 0, "{default}");
+        }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAConstructedDefaultInAConcatenation_Reports() {
+        let source =
+            "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {\n  d[k] = (d[k] ?? Array()) + [x]\n}\n";
+
+        assert_eq!(findings(source).len(), 1);
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithEachDefaultForm_FixesToTheDefaultSubscript() {
+        let head = "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {\n";
+        for default in ["[]", "Array()", "[Int]()"] {
+            let source = format!("{head}  var v = d[k] ?? {default}\n  v.append(x)\n  v += [2]\n  d[k] = v\n}}\n");
+            assert_eq!(
+                fixed(&source),
+                format!("{head}  d[k, default: {default}].append(x)\n  d[k, default: {default}] += [2]\n}}\n"),
+                "{default}"
+            );
+            let concatenated = format!("{head}  d[k] = (d[k] ?? {default}) + [x]\n}}\n");
+            assert_eq!(fixed(&concatenated), format!("{head}  d[k, default: {default}] += [x]\n}}\n"), "{default}");
+        }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithACommentInTheRewrittenRange_KeepsTheSource() {
+        let head = "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {\n";
+        for source in [
+            format!("{head}  var v = d[k] ?? [] // seed\n  v.append(x)\n  d[k] = v\n}}\n"),
+            format!("{head}  var v = d[k] ?? []\n  v.append(x) // grow\n  d[k] = v\n}}\n"),
+            format!("{head}  var v = d[k] ?? []\n  v.append(x)\n  // store\n  d[k] = v\n}}\n"),
+            format!("{head}  d[k] = (d[k] ?? []) /* more */ + [x]\n}}\n"),
+        ] {
+            assert_eq!(findings(&source).len(), 1, "{source}");
+            assert_eq!(fixed(&source), source);
+        }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAForceUnwrapOrOptionalBinding_OffersNoFix() {
+        let head = "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {\n";
+        for source in [
+            format!("{head}  var v = d[k]!\n  v.append(x)\n  d[k] = v\n}}\n"),
+            format!("{head}  if var v = d[k] {{\n    v.append(x)\n    d[k] = v\n  }}\n}}\n"),
+        ] {
+            assert_eq!(findings(&source).len(), 1);
+            assert_eq!(fixed(&source), source);
+        }
     }
 
     #[test]
@@ -597,7 +785,7 @@ mod tests {
             reporter.findings[1].message,
             "Append in place with `d[k, default: []] += …`; building a new value from `d[…] ?? …` copies the whole value on every update."
         );
-        assert!(reporter.findings.iter().all(|finding| finding.fix.is_empty()));
+        assert!(reporter.findings.iter().all(|finding| !finding.fix.is_empty()));
     }
 
     #[test]
@@ -639,7 +827,6 @@ mod tests {
             "  var v = d[k] ?? []\n  v.append(x)\n  d.updateValue(v, forKey: k)",
             "  var v = d[k] ?? other\n  v.append(x)\n  d[k] = v",
             "  var v = d[k] ?? make()\n  v.append(x)\n  d[k] = v",
-            "  var v = d[k] ?? [Int]()\n  v.append(x)\n  d[k] = v",
             "  var v = (d[k] ?? [])\n  v.append(x)\n  d[k] = v",
             "  var v: [Int] = d[k] ?? []\n  v.append(x)\n  d[k] = v",
             "  var (v, w) = (d[k] ?? [], 1)\n  v.append(x)\n  d[k] = v",
