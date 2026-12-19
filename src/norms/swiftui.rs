@@ -1089,22 +1089,16 @@ impl Norm for SyncReadOnMain {
     }
 }
 
-const LAYOUT_CALLBACKS: [&str; 2] = ["onGeometryChange", "onPreferenceChange"];
+const LAYOUT_CALLBACK: &str = "onGeometryChange";
 const COMPARISONS: [&str; 6] = ["==", "!=", "<", ">", "<=", ">="];
 const LAYOUT_WRAPPERS: [&str; 3] = ["DispatchQueue.main.async", "withAnimation", "SwiftUI.withAnimation"];
 
-fn layout_callback(file: &SourceFile, call: usize) -> Option<(&'static str, usize)> {
-    let syntax = &file.syntax;
-    let callee = syntax.children(call).first()?;
-    let member = super::nodes::accessed_member(file, callee)?;
-    let callback = LAYOUT_CALLBACKS.into_iter().find(|&callback| callback == member)?;
-    let action = if callback == "onGeometryChange" {
-        labeled_closure(file, call, "action", &["of"])
-    } else {
-        labeled_closure(file, call, "perform", &[])
-            .or_else(|| syntax.children(call).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureExpr))
-    }?;
-    Some((callback, action))
+fn layout_callback(file: &SourceFile, call: usize) -> Option<usize> {
+    let callee = file.syntax.children(call).first()?;
+    if super::nodes::accessed_member(file, callee)? != LAYOUT_CALLBACK {
+        return None;
+    }
+    labeled_closure(file, call, "action", &["of"])
 }
 
 #[expect(
@@ -1315,9 +1309,8 @@ impl Norm for GuardedLayoutWrite {
     norm_meta! {
         id: "guarded-layout-write",
         group: Lint,
-        description: "Compare the new value with the current one, or with a threshold, before writing a `@State`, `@Binding` or observable property in the action of `onGeometryChange(for:of:action:)` or `onPreferenceChange(_:perform:)`; an unconditional write in a layout callback can start another layout pass that writes again, and the view never settles",
+        description: "In the action of `onGeometryChange(for:of:action:)`, test whether the change is bigger than a threshold before writing a `@State`, `@Binding` or observable property; a view's geometry can change often, and Apple advises this test to reduce how often the write updates the views that depend on it",
         known_problems: &[
-            "Apple documents the threshold advice for `onGeometryChange(for:of:action:)` only; no Apple source names `onPreferenceChange`, which is covered because it is the same loop and the Stack Overflow answer on layout loops names it.",
             "Only a write to a `@State` or `@Binding` property of the enclosing type, or to a property of an observable object held in such a property, is reported, and only where the type declares the property; a write through a function call, a key path or a type the run cannot see goes unreported.",
             "A guard counts when an `if` or `guard` around the write, or an earlier `if` that leaves the closure, compares with `==`, `!=`, `<`, `>`, `<=` or `>=`; a flag that is not a comparison does not.",
             "A property declared in the type and written from an `extension` of it goes unreported, and an `@Observable` class declared in another file is not recognised as observable.",
@@ -1325,7 +1318,7 @@ impl Norm for GuardedLayoutWrite {
         ],
         references: &[
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
-            "https://stackoverflow.com/questions/64310736",
+            "https://developer.apple.com/documentation/swiftui/view/ongeometrychange(for:of:action:)",
         ],
         source: Community,
     }
@@ -1334,12 +1327,12 @@ impl Norm for GuardedLayoutWrite {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !LAYOUT_CALLBACKS.iter().any(|callback| file.text.contains(callback)) {
+        if !file.text.contains(LAYOUT_CALLBACK) {
             return Ok(());
         }
         let syntax = &file.syntax;
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
-            let Some((callback, action)) = layout_callback(file, call) else { continue };
+            let Some(action) = layout_callback(file, call) else { continue };
             for sequence in syntax.of_kind_within(NodeKind::SequenceExpr, action) {
                 let parts = syntax.children(sequence);
                 let Some([target, operator]) = parts.first_chunk() else { continue };
@@ -1356,10 +1349,10 @@ impl Norm for GuardedLayoutWrite {
                     start,
                     end,
                     format!(
-                        "Compare the new value with `{written}`, or with a threshold, before writing it from `{callback}`; an unconditional write in a layout callback can start another layout pass that writes again."
+                        "Test whether the change is bigger than a threshold before writing `{written}` from `onGeometryChange`; a view's geometry can change often, and each write updates the views that depend on it."
                     ),
                 );
-                reporter.unless(Query::DeclaresMember(callback));
+                reporter.unless(Query::DeclaresMember(LAYOUT_CALLBACK));
                 for query in queries {
                     reporter.unless(query);
                 }
@@ -1375,10 +1368,11 @@ impl Norm for GuardedLayoutWrite {
                 "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      update(newWidth)\n    }\n  }\n  func update(_ value: CGFloat) {}\n}",
                 "import SwiftUI\n\nstruct Panel: View {\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      var latest: CGFloat = 0\n      latest = newWidth\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onTapGesture { width = 1 }\n  }\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  @Binding var size: CGSize\n  var body: some View {\n    Color.clear.onPreferenceChange(SizeKey.self) { value in\n      size = value\n    }\n  }\n}",
             ]),
             invalid: strings(&[
                 "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      width = newWidth\n      ^^^^^^^^^^^^^^^^\n    }\n  }\n}",
-                "import SwiftUI\n\nstruct Panel: View {\n  @Binding var size: CGSize\n  var body: some View {\n    Color.clear.onPreferenceChange(SizeKey.self) { value in\n      self.size = value\n      ^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  @Binding var size: CGSize\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGSize.self) { $0.size } action: { value in\n      self.size = value\n      ^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      DispatchQueue.main.async { width = newWidth }\n                                 ^^^^^^^^^^^^^^^^\n    }\n  }\n}",
             ]),
             ..Examples::default()
@@ -4652,18 +4646,42 @@ extension Row {
             (geometry("        width += newWidth"), "width += newWidth"),
             (geometry("        width = max(width, newWidth)"), "width = max(width, newWidth)"),
             (geometry("        width = newWidth * 2"), "width = newWidth * 2"),
-            (preference("        width = value"), "width = value"),
-            (preference("        self.width = value"), "self.width = value"),
             (
                 ".onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { width = $0 })".to_string(),
                 "width = $0",
             ),
-            (".onPreferenceChange(SizeKey.self, perform: { width = $0 })".to_string(), "width = $0"),
-            (".onPreferenceChange(SizeKey.self, perform: { value in width = value })".to_string(), "width = value"),
             (geometry("        width\n          =\n          newWidth"), "width\n          =\n          newWidth"),
         ] {
             assert_eq!(layout_ranges(&panel(state, &modifier)), [written], "{modifier}");
         }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAWriteInAPreferenceChange_ReportsNothing() {
+        let state = "@State private var width: CGFloat = 0";
+        for modifier in [
+            preference("        width = value"),
+            preference("        self.width = value"),
+            ".onPreferenceChange(SizeKey.self, perform: { width = $0 })".to_string(),
+            ".onPreferenceChange(SizeKey.self, perform: { value in width = value })".to_string(),
+        ] {
+            assert!(layout_ranges(&panel(state, &modifier)).is_empty(), "{modifier}");
+        }
+        let binding = panel("@Binding var size: CGSize", ".onPreferenceChange(SizeKey.self) { size = $0 }");
+        assert!(layout_ranges(&binding).is_empty());
+    }
+
+    #[test]
+    fn guardedLayoutWrite_CitesOnlyApplesPages() {
+        assert_eq!(
+            GuardedLayoutWrite.references(),
+            [
+                "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
+                "https://developer.apple.com/documentation/swiftui/view/ongeometrychange(for:of:action:)",
+            ]
+        );
+        assert!(!GuardedLayoutWrite.description().contains("onPreferenceChange"));
+        assert!(GuardedLayoutWrite.description().contains("threshold"));
     }
 
     #[test]
@@ -4682,18 +4700,12 @@ extension Row {
     #[test]
     fn guardedLayoutWrite_WithTheMessage_NamesTheWriteAndTheCallback() {
         let source = panel("@State private var width: CGFloat = 0", &geometry("        self.width = newWidth"));
-        let preference_source = panel("@State private var width: CGFloat = 0", &preference("        width = value"));
 
         let found = settled(GuardedLayoutWrite, &[&source]);
-        let other = settled(GuardedLayoutWrite, &[&preference_source]);
 
         assert_eq!(
             found[0][0].message,
-            "Compare the new value with `self.width`, or with a threshold, before writing it from `onGeometryChange`; an unconditional write in a layout callback can start another layout pass that writes again."
-        );
-        assert_eq!(
-            other[0][0].message,
-            "Compare the new value with `width`, or with a threshold, before writing it from `onPreferenceChange`; an unconditional write in a layout callback can start another layout pass that writes again."
+            "Test whether the change is bigger than a threshold before writing `self.width` from `onGeometryChange`; a view's geometry can change often, and each write updates the views that depend on it."
         );
     }
 
@@ -4886,7 +4898,7 @@ extension Row {
             &format!(
                 "{}\n      {}",
                 geometry("        width = newWidth\n        height = newWidth"),
-                preference("        width = value")
+                ".onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { value in width = value }"
             ),
         );
 

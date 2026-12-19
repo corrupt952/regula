@@ -1109,7 +1109,7 @@ const HEADER_TYPE_START: u32 = u32::MAX;
 
 const RECORDED_MODIFIERS: [&str; 2] = ["final", "nonisolated"];
 
-const WATCHED_MEMBERS: [&str; 11] = [
+const WATCHED_MEMBERS: [&str; 10] = [
     "addObserver",
     "removeObserver",
     "nan",
@@ -1120,10 +1120,9 @@ const WATCHED_MEMBERS: [&str; 11] = [
     "onChange",
     "onChanged",
     "onGeometryChange",
-    "onPreferenceChange",
 ];
 
-const WATCHED_FUNCTIONS: [&str; 10] = [
+const WATCHED_FUNCTIONS: [&str; 9] = [
     "addObserver",
     "removeObserver",
     "aspectRatio",
@@ -1133,7 +1132,6 @@ const WATCHED_FUNCTIONS: [&str; 10] = [
     "onChange",
     "onChanged",
     "onGeometryChange",
-    "onPreferenceChange",
 ];
 
 const ANY_OWNER: u64 = 0;
