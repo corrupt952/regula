@@ -1152,6 +1152,52 @@ fn main_thread_lifecycle(file: &SourceFile, member: usize) -> bool {
     }
 }
 
+const REACTIVE_MEMBERS: [&str; 8] =
+    ["receive", "values", "publisher", "eraseToAnyPublisher", "debounce", "throttle", "subscribe", "observe"];
+const REACTIVE_SOURCES: [&str; 8] = [
+    "Just",
+    "Future",
+    "Deferred",
+    "PassthroughSubject",
+    "CurrentValueSubject",
+    "AsyncStream",
+    "AsyncThrowingStream",
+    "Observable",
+];
+const REACTIVE_TYPES: [&str; 7] =
+    ["Publisher", "Subject", "Observable", "AsyncSequence", "AsyncStream", "AsyncThrowingStream", "Future"];
+
+fn reactive_type(written: &str) -> bool {
+    REACTIVE_TYPES.into_iter().any(|word| written.match_indices(word).next().is_some())
+}
+
+fn reactive_name(file: &SourceFile, name: &str, at: usize) -> bool {
+    REACTIVE_MEMBERS.contains(&name)
+        || REACTIVE_SOURCES.contains(&name)
+        || file.bindings().parameter_of(name, at).is_some_and(|parameter| reactive_type(node_text(file, parameter)))
+        || file.decls.iter().any(|decl| {
+            decl.name.as_deref() == Some(name) && decl.type_annotation.as_deref().is_some_and(reactive_type)
+        })
+}
+
+fn reactive_receiver(file: &SourceFile, callee: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut node = callee;
+    while let Some(base) = syntax.children(node).first() {
+        let named = match syntax.kind(base) {
+            NodeKind::MemberAccessExpr => file.code_of(base).last().map(|&token| unquoted(file.code_text(token))),
+            NodeKind::DeclReferenceExpr => Some(unquoted(node_text(file, base).trim())),
+            NodeKind::FunctionCallExpr => None,
+            _ => return false,
+        };
+        if named.is_some_and(|name| reactive_name(file, name, syntax.nodes[base].start as usize)) {
+            return true;
+        }
+        node = base;
+    }
+    false
+}
+
 fn lazy_receiver(file: &SourceFile, callee: usize) -> bool {
     let syntax = &file.syntax;
     let mut node = callee;
@@ -1416,7 +1462,10 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     }
                     continue;
                 }
-                if !SYNCHRONOUS_ITERATORS.contains(&name) || lazy_receiver(file, callee) {
+                if !SYNCHRONOUS_ITERATORS.contains(&name)
+                    || lazy_receiver(file, callee)
+                    || reactive_receiver(file, callee)
+                {
                     return Isolation::Off;
                 }
             }
@@ -6246,6 +6295,32 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAnAsynchronousReceiver_ReportsNothingInTheIteratorClosure() {
+        let loader = |body: &str| {
+            format!(
+                "import Combine\n@MainActor\nfinal class Loader {{\n  var events: AnyPublisher<URL, Never>\n  func subscribe(_ feed: AnyPublisher<URL, Never>, _ stream: AsyncStream<URL>) {{\n    {body}\n  }}\n}}\n"
+            )
+        };
+        for body in [
+            "_ = urls.receive(on: DispatchQueue.global()).map { url in try? Data(contentsOf: url) }",
+            "_ = feed.map { url in try? Data(contentsOf: url) }",
+            "_ = events.map { url in try? Data(contentsOf: url) }",
+            "_ = self.events.flatMap { url in try? Data(contentsOf: url) }",
+            "_ = stream.map { url in try? Data(contentsOf: url) }",
+            "_ = Just(url).map { url in try? Data(contentsOf: url) }",
+            "_ = urls.values.map { url in try? Data(contentsOf: url) }",
+        ] {
+            assert!(read_ranges(&loader(body)).is_empty(), "{body}");
+        }
+        for body in [
+            "_ = urls.map { url in try? Data(contentsOf: url) }",
+            "_ = urls.filter { $0.isFileURL }.map { url in try? Data(contentsOf: url) }",
+        ] {
+            assert_eq!(read_ranges(&loader(body)).len(), 1, "{body}");
+        }
     }
 
     #[test]
