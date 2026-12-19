@@ -66,6 +66,9 @@ impl Norm for StringCountInLoop {
             if node_range(file, inner).0 < declared_at || compared_with_zero(file, access) {
                 continue;
             }
+            if syntax.kind(inner) == NodeKind::ClosureExpr && node_range(file, inner).0 == declared_at {
+                continue;
+            }
             let name = node_text(file, receiver).trim();
             let loop_range = node_range(file, inner);
             let shared = shared_state(file, receiver);
@@ -120,6 +123,8 @@ impl Norm for StringCountInLoop {
                 "func f(_ lines: [String]) {\n  for _ in lines {\n    let line = next()\n    use(line.count)\n  }\n}",
                 "func f(_ text: String) {\n  let measure = { text.count }\n  while ready {\n    register(measure)\n  }\n}",
                 "struct Text {\n  var count = 0\n}\nfunc f(_ text: Text) {\n  while text.count < 3 {\n    step()\n  }\n}",
+                "func f(_ names: [String]) -> [Int] {\n  names.map { $0.count }\n}",
+                "func f(_ names: [String]) -> Int {\n  names.reduce(into: 0) { $0 += $1.count }\n}",
                 "func f(_ text: String) {\n  while ready {\n    use(text.count())\n  }\n}",
                 "func f() {\n  while ready {\n    use(\"text.count\")\n  }\n}",
                 "final class Buffer {\n  var text = \"\"\n  func fill() { text.append(\"x\") }\n  func run() {\n    while text.count < 10 { fill() }\n  }\n}",
@@ -363,6 +368,25 @@ mod tests {
         let found = crate::module::settled(StringCountInLoop, &[source]);
 
         assert_eq!(found[0].len(), 3);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithTheElementOfTheIteratingClosure_ReportsNothing() {
+        for source in [
+            "func total(_ names: [String]) -> Int {\n  var sum = 0\n  names.forEach { sum += $0.count }\n  return sum\n}\n",
+            "func lengths(_ names: [String]) -> [Int] {\n  names.map { $0.count }\n}\n",
+            "func total(_ names: [String]) -> Int {\n  names.reduce(into: 0) { $0 += $1.count }\n}\n",
+            "func widths(_ names: [String]) -> [Int] {\n  names.compactMap { $0.count > 3 ? $0.count : nil }\n}\n",
+            "func lengths(_ names: [String]) -> [Int] {\n  names.map { (name: String) in name.count }\n}\n",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+        let other_string =
+            "func f(_ names: [String], _ text: String) {\n  names.forEach { use($0.count + text.count) }\n}\n";
+        assert_eq!(count(other_string), 1);
+        let inner_loop =
+            "func f(_ names: [String]) {\n  var i = 0\n  names.forEach { while i < $0.count { i += 1 } }\n}\n";
+        assert_eq!(count(inner_loop), 1);
     }
 
     #[test]
