@@ -224,9 +224,10 @@ fn closure_owner_call(file: &SourceFile, closure: usize) -> Option<usize> {
 const LAZY_CONTAINERS: [&str; 4] = ["List", "LazyVStack", "LazyHStack", "Table"];
 const TRANSPARENT_CONTAINERS: [&str; 3] = ["Section", "Group", "ForEach"];
 
-fn lazy_container(file: &SourceFile, call: usize) -> Option<(&'static str, &'static str)> {
+fn lazy_container(file: &SourceFile, call: usize) -> Option<(&'static str, &'static str, Vec<&'static str>)> {
     let syntax = &file.syntax;
     let mut node = call;
+    let mut passed = Vec::new();
     loop {
         let parent = syntax.parent(node)?;
         match syntax.kind(parent) {
@@ -238,14 +239,59 @@ fn lazy_container(file: &SourceFile, call: usize) -> Option<(&'static str, &'sta
             NodeKind::FunctionCallExpr | NodeKind::Decl(_) | NodeKind::SourceFile => return None,
             NodeKind::ClosureExpr => {
                 let owner = closure_owner_call(file, parent)?;
-                if let Some(found) = view_call_among(file, owner, &LAZY_CONTAINERS) {
-                    return Some(found);
+                if let Some((name, root)) = view_call_among(file, owner, &LAZY_CONTAINERS) {
+                    return Some((name, root, passed));
                 }
-                view_call_among(file, owner, &TRANSPARENT_CONTAINERS)?;
+                let (name, root) = view_call_among(file, owner, &TRANSPARENT_CONTAINERS)?;
+                if name == "Section" && matches!(closure_label(file, parent), Some("header" | "footer")) {
+                    return None;
+                }
+                passed.push(root);
                 node = owner;
             }
             _ => node = parent,
         }
+    }
+}
+
+fn closure_label(file: &SourceFile, closure: usize) -> Option<&str> {
+    let parent = file.syntax.parent(closure)?;
+    matches!(file.syntax.kind(parent), NodeKind::TrailingClosure | NodeKind::LabeledExpr)
+        .then(|| argument_label(file, parent))
+        .flatten()
+}
+
+fn returned_views(file: &SourceFile, statement: usize, found: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    let block = |node: usize, found: &mut Vec<usize>| {
+        let parts: Vec<usize> = syntax
+            .children(node)
+            .into_iter()
+            .filter(|&part| !matches!(syntax.kind(part), NodeKind::ConditionElement | NodeKind::SwitchCaseLabel))
+            .collect();
+        if let [only] = parts[..] {
+            returned_views(file, only, found);
+        }
+    };
+    match syntax.kind(statement) {
+        NodeKind::FunctionCallExpr => found.push(statement),
+        NodeKind::IfExpr | NodeKind::ElseClause => {
+            for part in syntax.children(statement) {
+                match syntax.kind(part) {
+                    NodeKind::CodeBlock => block(part, found),
+                    NodeKind::IfExpr | NodeKind::ElseClause => returned_views(file, part, found),
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::SwitchExpr => {
+            for part in syntax.children(statement) {
+                if syntax.kind(part) == NodeKind::SwitchCase {
+                    block(part, found);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -313,7 +359,7 @@ impl Norm for ForEachConstantViews {
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let Some((_, foreach_root)) = view_call(file, call, "ForEach") else { continue };
             let Some(content) = foreach_content(file, call) else { continue };
-            let Some((container, container_root)) = lazy_container(file, call) else { continue };
+            let Some((container, container_root, passed)) = lazy_container(file, call) else { continue };
             let statements: Vec<usize> = syntax
                 .children(content)
                 .into_iter()
@@ -335,12 +381,13 @@ impl Norm for ForEachConstantViews {
                 );
                 reporter.unless(Query::Global(foreach_root.to_string()));
                 reporter.unless(Query::Global(container_root.to_string()));
+                for root in &passed {
+                    reporter.unless(Query::Global((*root).to_string()));
+                }
             }
             let mut returned: Vec<usize> = Vec::new();
-            if let [statement] = statements[..]
-                && syntax.kind(statement) == NodeKind::FunctionCallExpr
-            {
-                returned.push(statement);
+            if let [statement] = statements[..] {
+                returned_views(file, statement, &mut returned);
             }
             returned.extend(
                 syntax
@@ -361,6 +408,9 @@ impl Norm for ForEachConstantViews {
                 reporter.unless(Query::Global(foreach_root.to_string()));
                 reporter.unless(Query::Global(container_root.to_string()));
                 reporter.unless(Query::Global(any_root.to_string()));
+                for root in &passed {
+                    reporter.unless(Query::Global((*root).to_string()));
+                }
             }
         }
         Ok(())
@@ -605,6 +655,9 @@ impl Norm for ExpensiveInitInBody {
                 }) else {
                     continue;
                 };
+                if root == name && generic_shadows(file, call, name) {
+                    continue;
+                }
                 let span = &file.tokens[token];
                 reporter.report(
                     span.start(),
@@ -814,6 +867,9 @@ fn main_actor_isolated(file: &SourceFile, member: usize) -> bool {
         {
             return true;
         }
+        if matches!(decl.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum) {
+            return false;
+        }
         current = decl.parent;
     }
     false
@@ -822,10 +878,14 @@ fn main_actor_isolated(file: &SourceFile, member: usize) -> bool {
 fn parameter_labels(file: &SourceFile, member: usize) -> Vec<&str> {
     let syntax = &file.syntax;
     let keyword = file.tokens[file.decls[member].keyword].start();
-    let Some(function) = syntax.of_kind(NodeKind::Decl(DeclKind::Func)).find(|&node| {
-        let span = syntax.nodes[node];
-        span.start as usize <= keyword && keyword < span.end as usize
-    }) else {
+    let Some(function) = syntax
+        .of_kind(NodeKind::Decl(DeclKind::Func))
+        .filter(|&node| {
+            let span = syntax.nodes[node];
+            span.start as usize <= keyword && keyword < span.end as usize
+        })
+        .min_by_key(|&node| syntax.nodes[node].end - syntax.nodes[node].start)
+    else {
         return Vec::new();
     };
     syntax
@@ -851,13 +911,36 @@ fn main_thread_lifecycle(file: &SourceFile, member: usize) -> bool {
     }
 }
 
+fn lazy_receiver(file: &SourceFile, callee: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut node = callee;
+    while let Some(base) = syntax.children(node).first() {
+        if syntax.kind(base) == NodeKind::MemberAccessExpr
+            && file.code_of(base).last().is_some_and(|&token| file.code_text(token) == "lazy")
+        {
+            return true;
+        }
+        if !matches!(syntax.kind(base), NodeKind::MemberAccessExpr | NodeKind::FunctionCallExpr) {
+            return false;
+        }
+        node = base;
+    }
+    false
+}
+
 fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
     let syntax = &file.syntax;
+    let mut shadows: Vec<Query> = Vec::new();
     for ancestor in syntax.ancestors(call) {
         match syntax.kind(ancestor) {
             NodeKind::ClosureExpr => {
                 let owner = closure_owner_call(file, ancestor)?;
                 let callee = syntax.children(owner).first()?;
+                if syntax.kind(callee) == NodeKind::DeclReferenceExpr {
+                    let (_, root) = view_call_among(file, owner, &BUILDER_CONTAINERS)?;
+                    shadows.push(Query::Global(root.to_string()));
+                    continue;
+                }
                 if syntax.kind(callee) != NodeKind::MemberAccessExpr {
                     return None;
                 }
@@ -866,6 +949,9 @@ fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
                     return Some(vec![Query::DeclaresMember(callback)]);
                 }
                 if !SYNCHRONOUS_ITERATORS.contains(&name) {
+                    return None;
+                }
+                if lazy_receiver(file, callee) {
                     return None;
                 }
             }
@@ -879,11 +965,8 @@ fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
     if decl.kind == SourceDeclKind::Deinit {
         return None;
     }
-    if main_actor_isolated(file, member) {
-        return Some(Vec::new());
-    }
-    if main_thread_lifecycle(file, member) {
-        return Some(Vec::new());
+    if main_actor_isolated(file, member) || main_thread_lifecycle(file, member) {
+        return Some(shadows);
     }
     let owner = decl.parent?;
     let in_view_body =
@@ -891,8 +974,26 @@ fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
     if decl.context != Context::TypeBody || !(in_view_body || decl.kind == SourceDeclKind::Init) {
         return None;
     }
-    owner_view_root(file, owner).map(|root| vec![Query::Global(root.to_string())])
+    owner_view_root(file, owner).map(|root| {
+        shadows.push(Query::Global(root.to_string()));
+        shadows
+    })
 }
+
+const BUILDER_CONTAINERS: [&str; 12] = [
+    "VStack",
+    "HStack",
+    "ZStack",
+    "LazyVStack",
+    "LazyHStack",
+    "List",
+    "Form",
+    "ScrollView",
+    "NavigationStack",
+    "Group",
+    "Section",
+    "ForEach",
+];
 
 pub(super) struct SyncReadOnMain;
 
@@ -902,7 +1003,7 @@ impl Norm for SyncReadOnMain {
         group: Concurrency,
         description: "Do not read with `Data(contentsOf:)`, `String(contentsOf:)` or `NSData(contentsOf:)` where the main thread runs it: a `View`'s `init` or `body`, an `.onAppear`, `.onChange` or `.onChanged` closure, a `@MainActor` type or function, `viewDidLoad`, `viewWillAppear`, `tableView(_:cellForRowAt:)` or `collectionView(_:cellForItemAt:)`; the call blocks until the read finishes, and the interface hangs. A read of a URL written as an `http` or `https` literal is reported everywhere. Test files are left out by default",
         known_problems: &[
-            "A read in a closure that is not `.onAppear`, `.onChange`, `.onChanged` or a collection method such as `map`, a read in a helper method that a `View` or a `@MainActor` type's caller runs on the main thread, and a read through a type alias go unreported.",
+            "A read in a closure that is not `.onAppear`, `.onChange`, `.onChanged`, the content of a stack, `List`, `Form`, `Group`, `Section`, `ScrollView` or `ForEach`, or a collection method such as `map` (a `lazy` one is skipped), a read in a helper method that a `View` or a `@MainActor` type's caller runs on the main thread, and a read through a type alias go unreported.",
             "A URL that reaches the call through a property, a function result or an interpolated scheme is not followed to its `http` literal.",
             "A read written inside a string interpolation goes unreported, and an extension of a `@MainActor` type is isolated only when the type is declared in the same file.",
         ],
@@ -946,6 +1047,7 @@ impl Norm for SyncReadOnMain {
                         "Do not read an `http` or `https` URL with `{name}(contentsOf:)`; the call blocks its thread on the network. Fetch it with `URLSession` and await the data."
                     ),
                 );
+                reporter.unless(Query::Global("URL".to_string()));
             } else if let Some(queries) = main_thread_context(file, call) {
                 reporter.report(
                     start,
@@ -1026,8 +1128,11 @@ fn compares(file: &SourceFile, node: usize) -> bool {
 
 fn exits_early(file: &SourceFile, statement: usize) -> bool {
     let syntax = &file.syntax;
-    syntax.of_kind_within(NodeKind::ReturnStmt, statement).next().is_some()
-        || syntax.of_kind_within(NodeKind::ThrowStmt, statement).next().is_some()
+    let scope = owner(file, statement);
+    syntax
+        .of_kind_within(NodeKind::ReturnStmt, statement)
+        .chain(syntax.of_kind_within(NodeKind::ThrowStmt, statement))
+        .any(|exit| owner(file, exit) == scope)
 }
 
 fn guards_by_comparison(file: &SourceFile, statement: usize) -> bool {
@@ -1176,7 +1281,15 @@ fn layout_state_write(file: &SourceFile, target: usize) -> Option<Vec<Query>> {
     let at = file.syntax.nodes[root].start as usize;
     let property = &file.decls[member_property(file, at, head, through_self)?];
     if property.has_attribute("@State") || property.has_attribute("@Binding") {
-        return Some(Vec::new());
+        let plain_class = !rest.is_empty()
+            && property_type(file, property).is_some_and(|ty| {
+                file.decls.iter().any(|decl| {
+                    decl.kind == SourceDeclKind::Class
+                        && decl.name.as_deref() == Some(ty.as_str())
+                        && !decl.has_attribute("@Observable")
+                })
+            });
+        return (!plain_class).then(Vec::new);
     }
     if rest.is_empty() {
         return None;
@@ -1208,6 +1321,7 @@ impl Norm for GuardedLayoutWrite {
             "Only a write to a `@State` or `@Binding` property of the enclosing type, or to a property of an observable object held in such a property, is reported, and only where the type declares the property; a write through a function call, a key path or a type the run cannot see goes unreported.",
             "A guard counts when an `if` or `guard` around the write, or an earlier `if` that leaves the closure, compares with `==`, `!=`, `<`, `>`, `<=` or `>=`; a flag that is not a comparison does not.",
             "A property declared in the type and written from an `extension` of it goes unreported, and an `@Observable` class declared in another file is not recognised as observable.",
+            "A write to a property of a plain class held in `@State` or `@Binding` is skipped only when the class is declared in the same file; one declared in another file is reported.",
         ],
         references: &[
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
@@ -4785,5 +4899,169 @@ extension Row {
         assert!(layout_ranges(other_view).is_empty());
         let shadowed = "import SwiftUI\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in\n      width = 1\n    }\n  }\n}\n";
         assert!(layout_ranges(shadowed).is_empty());
+    }
+
+    fn panel_with(state: &str, action: &str) -> String {
+        format!(
+            "import SwiftUI\nfinal class Tracker {{ var width: CGFloat = 0 }}\n@Observable final class Model {{ var width: CGFloat = 0 }}\nstruct Panel: View {{\n  {state}\n  @State private var width: CGFloat = 0\n  var body: some View {{\n    Color.clear.onGeometryChange(for: CGFloat.self) {{ $0.size.width }} action: {{ {action} }}\n  }}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAPropertyOfAPlainClassHeldInState_ReportsNothing() {
+        let state = "@State private var tracker = Tracker()";
+        assert!(layout_ranges(&panel_with(state, "tracker.width = $0")).is_empty());
+        assert!(
+            layout_ranges(&panel_with("@State private var tracker: Tracker = Tracker()", "tracker.width = $0"))
+                .is_empty()
+        );
+        assert_eq!(layout_ranges(&panel_with(state, "width = $0")), ["width = $0"]);
+        assert_eq!(
+            layout_ranges(&panel_with("@State private var model = Model()", "model.width = $0")),
+            ["model.width = $0"]
+        );
+        assert_eq!(
+            layout_ranges(&panel_with("@State private var box = CGSize.zero", "box.width = $0")),
+            ["box.width = $0"]
+        );
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithTheMultipleTrailingClosureForm_ReportsTheWrite() {
+        let source = panel_with("", "width = $0");
+        assert_eq!(layout_ranges(&source), ["width = $0"]);
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAReturnInANestedClosure_StillReportsTheWrite() {
+        let nested = "import SwiftUI\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      if newWidth > 0 {\n        items.forEach { if $0 == 0 { return } }\n      }\n      width = newWidth\n    }\n  }\n}\n";
+        assert_eq!(layout_ranges(nested), ["width = newWidth"]);
+        let direct = "import SwiftUI\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      if newWidth == width { return }\n      width = newWidth\n    }\n  }\n}\n";
+        assert!(layout_ranges(direct).is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAReadInAContainerClosureOfABody_ReportsTheCall() {
+        for container in
+            ["VStack", "HStack", "ZStack", "LazyVStack", "List", "Form", "ScrollView", "Group", "ForEach(items)"]
+        {
+            let source = view_with(&format!(
+                "{container} {{\n      let data = try? Data(contentsOf: fileURL)\n      Text(\"x\")\n    }}"
+            ));
+            assert_eq!(read_ranges(&source), ["Data(contentsOf: fileURL)"], "{container}");
+        }
+        let nested =
+            view_with("VStack {\n      HStack {\n        let data = try? Data(contentsOf: fileURL)\n      }\n    }");
+        assert_eq!(read_ranges(&nested).len(), 1);
+        let task = view_with("VStack {\n      Task { let data = try? Data(contentsOf: fileURL) }\n    }");
+        assert!(read_ranges(&task).is_empty());
+        let outside =
+            "import SwiftUI\nfunc load() {\n  VStack {\n    let data = try? Data(contentsOf: fileURL)\n  }\n}\n";
+        assert!(read_ranges(outside).is_empty());
+        let shadowed = format!(
+            "struct VStack {{ init(_ body: () -> Void) {{}} }}\n{}",
+            view_with("VStack {\n      let data = try? Data(contentsOf: fileURL)\n    }")
+        );
+        assert_eq!(settled(SyncReadOnMain, &[&shadowed, "struct Unrelated {}"])[0].len(), 0);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAContainerNamedByAnotherFile_ReportsNothing() {
+        let view = view_with("VStack {\n      let data = try? Data(contentsOf: fileURL)\n    }");
+        assert_eq!(settled(SyncReadOnMain, &[&view])[0].len(), 1);
+        assert_eq!(settled(SyncReadOnMain, &[&view, "struct VStack {}"])[0].len(), 0);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithANestedTypeOfAMainActorType_ReportsOnlyTheTypesOwnMembers() {
+        let source = "@MainActor\nfinal class Outer {\n  struct Worker {\n    func load(_ url: URL) -> Data? { try? Data(contentsOf: url) }\n  }\n  final class Helper {\n    func load(_ url: URL) -> Data? { try? Data(contentsOf: url) }\n  }\n  func load(_ url: URL) -> Data? { try? Data(contentsOf: url) }\n}\n";
+        assert_eq!(read_ranges(source), ["Data(contentsOf: url)"]);
+        let own = "final class Outer {\n  @MainActor struct Worker {\n    func load(_ url: URL) -> Data? { try? Data(contentsOf: url) }\n  }\n}\n";
+        assert_eq!(read_ranges(own).len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAUrlTypeInAnotherFile_ReportsNothingForAnHttpLiteral() {
+        let source = "func load() {\n  _ = try? Data(contentsOf: URL(string: \"https://example.com\")!)\n}\n";
+        assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
+        assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
+        assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithALazySequence_ReportsNothingUntilItIsEager() {
+        let lazy = view_with("let rows = urls.lazy.map { try? Data(contentsOf: $0) }\n    return Text(\"x\")");
+        assert!(read_ranges(&lazy).is_empty());
+        let eager = view_with("let rows = urls.map { try? Data(contentsOf: $0) }\n    return Text(\"x\")");
+        assert_eq!(read_ranges(&eager).len(), 1);
+        let filtered = view_with(
+            "let rows = urls.lazy.filter { _ in true }.map { try? Data(contentsOf: $0) }\n    return Text(\"x\")",
+        );
+        assert!(read_ranges(&filtered).is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithATableViewDelegateInsideAFunction_ReportsTheRead() {
+        let source = "func make() {\n  class Source: NSObject, UITableViewDataSource {\n    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {\n      _ = try? Data(contentsOf: fileURL)\n      return UITableViewCell()\n    }\n  }\n}\n";
+        assert_eq!(read_ranges(source), ["Data(contentsOf: fileURL)"]);
+        let other = "func make() {\n  class Source: NSObject {\n    func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell) {\n      _ = try? Data(contentsOf: fileURL)\n    }\n  }\n}\n";
+        assert!(read_ranges(other).is_empty());
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAHeaderOrFooterClosure_ReportsNothing() {
+        let header = "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List {\n      Section {\n        Text(\"Body\")\n      } header: {\n        ForEach(badges) { badge in\n          if badge.isVisible { Text(badge.name) }\n        }\n      } footer: {\n        ForEach(badges) { badge in\n          if badge.isVisible { Text(badge.name) }\n        }\n      }\n    }\n  }\n}\n";
+        assert!(ranges(ForEachConstantViews, &[header]).is_empty());
+        let content = "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List {\n      Section {\n        ForEach(badges) { badge in\n          if badge.isVisible { Text(badge.name) }\n        }\n      } header: {\n        Text(\"Header\")\n      }\n    }\n  }\n}\n";
+        assert_eq!(ranges(ForEachConstantViews, &[content]), ["if"]);
+    }
+
+    #[test]
+    fn foreachConstantViews_WithATransparentContainerNamedByAnotherFile_ReportsNothing() {
+        let source = "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List {\n      Section {\n        ForEach(items) { item in\n          if item.isVisible { Text(item.name) }\n        }\n      }\n    }\n  }\n}\n";
+        assert_eq!(settled(ForEachConstantViews, &[source])[0].len(), 1);
+        assert_eq!(settled(ForEachConstantViews, &[source, "struct Section<Content: View>: View {}"])[0].len(), 0);
+        let group = source.replace("Section", "Group");
+        assert_eq!(settled(ForEachConstantViews, &[&group])[0].len(), 1);
+        assert_eq!(settled(ForEachConstantViews, &[&group, "struct Group {}"])[0].len(), 0);
+        let any = "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List {\n      Section {\n        ForEach(items) { item in\n          AnyView(Row(item))\n        }\n      }\n    }\n  }\n}\n";
+        assert_eq!(settled(ForEachConstantViews, &[any])[0].len(), 1);
+        assert_eq!(settled(ForEachConstantViews, &[any, "struct Section {}"])[0].len(), 0);
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAnyViewInEachBranch_ReportsEachBranch() {
+        let branches = rows_in(
+            "List",
+            "if item.isSpecial {\n          AnyView(SpecialRow(item))\n        } else {\n          AnyView(RegularRow(item))\n        }",
+        );
+        assert_eq!(ranges(ForEachConstantViews, &[&branches]), ["AnyView", "AnyView"]);
+        let chain = rows_in(
+            "List",
+            "if item.a {\n          AnyView(A())\n        } else if item.b {\n          AnyView(B())\n        } else {\n          Text(\"x\")\n        }",
+        );
+        assert_eq!(ranges(ForEachConstantViews, &[&chain]), ["AnyView", "AnyView"]);
+        let switch = rows_in(
+            "List",
+            "switch item.kind {\n        case .a: AnyView(A())\n        default: Text(\"x\")\n        }",
+        );
+        assert_eq!(ranges(ForEachConstantViews, &[&switch]), ["AnyView"]);
+        let several = rows_in(
+            "List",
+            "if item.a {\n          Text(\"x\")\n          AnyView(A())\n        } else {\n          Text(\"y\")\n        }",
+        );
+        assert!(ranges(ForEachConstantViews, &[&several]).is_empty());
+        let plain = rows_in("List", "if item.a { Text(\"a\") } else { Text(\"b\") }");
+        assert!(ranges(ForEachConstantViews, &[&plain]).is_empty());
+    }
+
+    #[test]
+    fn expensiveInitInBody_WithAGenericParameterNamedLikeTheFormatter_ReportsNothing() {
+        let generic = "import SwiftUI\nprotocol Maker { init() }\nstruct Row<NumberFormatter: Maker>: View {\n  var body: some View {\n    let _ = NumberFormatter()\n    return Text(\"a\")\n  }\n}\n";
+        assert!(ranges(ExpensiveInitInBody, &[generic]).is_empty());
+        let plain = "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    let _ = NumberFormatter()\n    return Text(\"a\")\n  }\n}\n";
+        assert_eq!(ranges(ExpensiveInitInBody, &[plain]), ["NumberFormatter"]);
+        let other = "import SwiftUI\nstruct Row<Item>: View {\n  var body: some View {\n    let _ = NumberFormatter()\n    return Text(\"a\")\n  }\n}\n";
+        assert_eq!(ranges(ExpensiveInitInBody, &[other]), ["NumberFormatter"]);
     }
 }

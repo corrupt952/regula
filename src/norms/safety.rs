@@ -2099,11 +2099,17 @@ fn argument_labels(file: &SourceFile, call: usize) -> Option<Vec<&str>> {
         .collect()
 }
 
+#[expect(clippy::disallowed_methods, reason = "`.init` after a type is Swift's explicit initializer call")]
+fn without_init(written: &str) -> &str {
+    written.strip_suffix("init").and_then(|head| head.trim_end().strip_suffix('.')).unwrap_or(written)
+}
+
 fn added_formatter_use(file: &SourceFile, call: usize, callee: usize) -> Option<(&'static str, String)> {
-    let written: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
+    let spelled: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
+    let written = without_init(&spelled);
     let (module, path) = match written.split_once('.') {
         Some(("Foundation", rest)) => (Some("Foundation"), rest),
-        _ => (None, written.as_str()),
+        _ => (None, written),
     };
     if let Some(name) = ADDED_LOOP_FORMATTERS.into_iter().find(|&name| name == path) {
         return Some((
@@ -2153,7 +2159,8 @@ impl Norm for FormatterInLoop {
                 reporter.unless(Query::Global(root.to_string()));
                 continue;
             }
-            let name = node_text(file, callee).rsplit('.').next().unwrap_or_default().trim();
+            let spelled = node_text(file, callee).trim();
+            let name = without_init(spelled).trim().rsplit('.').next().unwrap_or_default().trim();
             if !matches!(
                 name,
                 "DateFormatter"
@@ -3263,5 +3270,30 @@ mod tests {
                 "NumberFormatter.localizedString(from:number:)",
             ]
         );
+    }
+
+    #[test]
+    fn formatter_in_loop_with_an_explicit_init_call_reports_the_construction() {
+        for name in [
+            "DateIntervalFormatter",
+            "PersonNameComponentsFormatter",
+            "DateFormatter",
+            "NumberFormatter",
+            "ISO8601DateFormatter",
+            "Foundation.DateIntervalFormatter",
+            "Foundation.DateFormatter",
+        ] {
+            let source = in_loop(&format!("use({name}.init().string(from: date))"));
+            let spelled = format!("{name}.init()");
+            assert_eq!(loop_ranges(&[&source]), [spelled], "{name}");
+            let short = in_loop(&format!("use({name}().string(from: date))"));
+            assert_eq!(loop_ranges(&[&short]), [format!("{name}()")], "{name}");
+        }
+        let outside = "func render(_ date: Date) -> String {\n  DateIntervalFormatter.init().string(from: date)\n}\n";
+        assert!(loop_ranges(&[outside]).is_empty());
+        let shadowed = in_loop("use(DateIntervalFormatter.init().string(from: date))");
+        assert!(crate::module::settled(FormatterInLoop, &[&shadowed, "struct DateIntervalFormatter {}"])[0].is_empty());
+        let other = in_loop("use(Cache.init().string(from: date))");
+        assert!(loop_ranges(&[&other]).is_empty());
     }
 }
