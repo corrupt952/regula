@@ -45,6 +45,7 @@ impl Norm for StringCountInLoop {
         let syntax = &file.syntax;
         let mut changed: HashMap<(usize, &str), bool> = HashMap::new();
         let mut reached: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut called: HashMap<(usize, &str), Vec<&str>> = HashMap::new();
         for access in syntax.of_kind(NodeKind::MemberAccessExpr) {
             let parts = syntax.children(access);
             let Some(receiver) = parts.first().filter(|_| parts.len() == 1) else { continue };
@@ -85,6 +86,14 @@ impl Norm for StringCountInLoop {
                 end,
                 "`String.count` walks every character; reading it on each pass is O(n) each time. Read it once before the loop.",
             );
+            let methods = called.entry((inner, name)).or_insert_with(|| methods_called_on(file, loop_range, name));
+            for method in methods.iter() {
+                for owner in
+                    nominal.map_or(STRINGS, |nominal| if nominal == "String" { &STRINGS[..1] } else { &STRINGS[1..] })
+                {
+                    reporter.unless(Query::HasMember((*owner).to_string(), (*method).to_string()));
+                }
+            }
             match (nominal, lookup) {
                 (Some(nominal), _) => reporter.unless(declared_elsewhere(nominal)),
                 (None, Some(lookup)) => {
@@ -123,6 +132,7 @@ impl Norm for StringCountInLoop {
                 "func f(_ lines: [String]) {\n  for _ in lines {\n    let line = next()\n    use(line.count)\n  }\n}",
                 "func f(_ text: String) {\n  let measure = { text.count }\n  while ready {\n    register(measure)\n  }\n}",
                 "struct Text {\n  var count = 0\n}\nfunc f(_ text: Text) {\n  while text.count < 3 {\n    step()\n  }\n}",
+                "extension String {\n  mutating func dropLastWord() {\n    removeLast()\n  }\n}\nfunc shorten(_ text: inout String) {\n  while text.count > 20 {\n    text.dropLastWord()\n  }\n}",
                 "func f(_ names: [String]) -> [Int] {\n  names.map { $0.count }\n}",
                 "func f(_ names: [String]) -> Int {\n  names.reduce(into: 0) { $0 += $1.count }\n}",
                 "func f(_ text: String) {\n  while ready {\n    use(text.count())\n  }\n}",
@@ -210,6 +220,23 @@ fn changes(file: &SourceFile, region: (usize, usize), name: &str, any_receiver: 
                     })
         })
     })
+}
+
+fn methods_called_on<'a>(file: &'a SourceFile, (start, end): (usize, usize), name: &str) -> Vec<&'a str> {
+    let code = code_in(file, start, end);
+    let texts: Vec<&str> = code.iter().map(|&token| file.token_text(token)).collect();
+    let receiver: Vec<&str> = name.split('.').map(str::trim).collect();
+    let mut methods: Vec<&str> = (0..texts.len())
+        .filter(|&at| texts[at..].starts_with(&receiver))
+        .filter_map(|at| {
+            let after = at + receiver.len();
+            (texts.get(after) == Some(&".") && texts.get(after + 2) == Some(&"(")).then(|| texts[after + 1])
+        })
+        .filter(|method| !MUTATING.contains(method))
+        .collect();
+    methods.sort_unstable();
+    methods.dedup();
+    methods
 }
 
 fn bodies_named<'a>(file: &'a SourceFile, name: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
@@ -388,6 +415,21 @@ mod tests {
         let inner_loop =
             "func f(_ names: [String]) {\n  var i = 0\n  names.forEach { while i < $0.count { i += 1 } }\n}\n";
         assert_eq!(count(inner_loop), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAMutatingMethodOfTheProject_ReportsNothing() {
+        let extension = "extension String {\n  mutating func dropLastWord() {\n    while let last = last, last != \" \" {\n      removeLast()\n    }\n  }\n}\n";
+        let caller =
+            "func shorten(_ text: inout String) {\n  while text.count > 20 {\n    text.dropLastWord()\n  }\n}\n";
+
+        assert_eq!(crate::module::settled(StringCountInLoop, &[&format!("{extension}{caller}")])[0].len(), 0);
+        assert_eq!(crate::module::settled(StringCountInLoop, &[caller, extension])[0].len(), 0);
+        assert_eq!(crate::module::settled(StringCountInLoop, &[caller])[0].len(), 1);
+        let unrelated = "func shorten(_ text: inout String) {\n  while text.count > 20 {\n    text.dropLastWord()\n  }\n}\nextension Array {\n  mutating func dropLastWord() {}\n}\n";
+        assert_eq!(crate::module::settled(StringCountInLoop, &[unrelated])[0].len(), 1);
+        let reads = "func f(_ text: String) {\n  var i = 0\n  while i < text.count {\n    use(text.hasPrefix(\"a\"))\n    i += 1\n  }\n}\n";
+        assert_eq!(count(reads), 1);
     }
 
     #[test]
