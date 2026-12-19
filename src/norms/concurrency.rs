@@ -2,7 +2,7 @@ use super::lint::enclosing_decl;
 use super::nodes::{accessed_member, bare, code_slice, node_range, node_text, report_use, uses_of};
 use super::safety::{enclosing_type, member_of_type, self_member};
 use super::strings;
-use crate::module::Query;
+use crate::module::{ClosureEffect, Query};
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
 use crate::project::{Family, Introduced, Version};
 use crate::swiftparse::parser::DeclKind as PortKind;
@@ -225,6 +225,7 @@ pub(super) struct NoSemaphoreAsyncBridge;
 impl Norm for NoSemaphoreAsyncBridge {
     norm_meta! {
         id: "no-semaphore-async-bridge",
+        scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
         group: Concurrency,
         description: "Await a `Task`'s result instead of blocking on a `DispatchSemaphore` that the `Task` signals; the semaphore hides the dependency from Swift concurrency's runtime, and the blocked thread can starve the pool the `Task` runs on (a semaphore held in a local, a parameter, a global or a stored property, signalled by a `Task` or task group child that the waiting synchronous function, closure or top-level code starts; test files are left out by default)",
         references: &["https://developer.apple.com/videos/play/wwdc2021/10254/"],
@@ -274,24 +275,42 @@ impl Norm for NoSemaphoreAsyncBridge {
             waits_of.entry(held).or_default().push(*wait);
         }
         let scan = Scan::new(file);
-        let mut signalled: HashMap<(Held, Option<usize>), Vec<Query>> = HashMap::new();
+        let mut signalled: HashMap<Held, Vec<(Option<usize>, Cond)>> = HashMap::new();
         for (_, base, task, closure, unless) in signals {
             let Some(held) = held_of(file, base, DEPTH) else { continue };
             let Some(held_waits) = waits_of.get(&held) else { continue };
             if held_waits.iter().any(|&wait| inside(wait, closure)) {
                 continue;
             }
-            if let Some(context) = scan.context(task) {
-                signalled.entry((held, context.scope)).or_insert(unless);
-            }
+            let started = unless.into_iter().fold(Cond::Always, |cond, query| cond.and(Cond::not(query)));
+            let scopes = signalled.entry(held).or_default();
+            scan.contexts(task, |branch| {
+                let cond = started.clone().and(branch.cond);
+                match scopes.iter_mut().find(|(scope, _)| *scope == branch.scope) {
+                    Some((_, known)) => *known = known.clone().or(cond),
+                    None => scopes.push((branch.scope, cond)),
+                }
+            });
         }
         if signalled.is_empty() {
             return Ok(());
         }
         let stability = Stability::new(file, waits.iter().map(|(_, base, _)| *base));
         for (wait, base, held) in &waits {
-            let Some(context) = scan.context(*wait).filter(|context| !context.asynchronous) else { continue };
-            let Some(task) = signalled.get(&(held.clone(), context.scope)) else { continue };
+            let Some(scopes) = signalled.get(held) else { continue };
+            let mut paired = None::<Cond>;
+            scan.contexts(*wait, |branch| {
+                if !branch.asynchronous
+                    && let Some((_, task)) = scopes.iter().find(|(scope, _)| *scope == branch.scope)
+                {
+                    let cond = branch.cond.and(task.clone());
+                    paired = Some(match paired.take() {
+                        Some(other) => other.or(cond),
+                        None => cond,
+                    });
+                }
+            });
+            let Some(task) = paired else { continue };
             let (Some(kind), Some(stable)) = (semaphore_type(file, held), stability.of(held)) else { continue };
             let name = match syntax.kind(*base) {
                 NodeKind::DeclReferenceExpr => bare(node_text(file, *base).trim()).to_string(),
@@ -305,7 +324,7 @@ impl Norm for NoSemaphoreAsyncBridge {
                     "Do not block on `{name}` for work a `Task` signals; make the caller `async` and await the work, or bridge with `withCheckedContinuation`."
                 ),
             );
-            for query in kind.into_iter().chain(stable).chain(task.iter().cloned()) {
+            for query in kind.into_iter().chain(stable).chain(task.unless()) {
                 reporter.unless(query);
             }
         }
@@ -549,6 +568,7 @@ pub(super) struct NoDispatchSyncInAsync;
 impl Norm for NoDispatchSyncInAsync {
     norm_meta! {
         id: "no-dispatch-sync-in-async",
+        scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
         group: Concurrency,
         description: "Do not call `DispatchQueue.sync` in async code: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, or a closure such code runs before the call returns; it blocks a thread of the cooperative pool, which does not grow to cover it (option: report_main_sync_outside_async, also report `DispatchQueue.main.sync` where code is not async; default false)",
         references: &["https://developer.apple.com/videos/play/wwdc2021/10254/"],
@@ -572,21 +592,31 @@ impl Norm for NoDispatchSyncInAsync {
                 continue;
             }
             let Some(base) = syntax.children(callee).first() else { continue };
-            let Some(context) = scan.context(call).filter(|context| context.asynchronous || report_main) else {
+            let (mut asynchronous, mut synchronous) = (None::<Cond>, None::<Cond>);
+            scan.contexts(call, |branch| {
+                let side = if branch.asynchronous { &mut asynchronous } else { &mut synchronous };
+                *side = Some(match side.take() {
+                    Some(cond) => cond.or(branch.cond),
+                    None => branch.cond,
+                });
+            });
+            let synchronous = synchronous.filter(|_| report_main);
+            if asynchronous.is_none() && synchronous.is_none() {
                 continue;
-            };
+            }
             let Some(queue) = queue_of(file, base) else { continue };
             let (start, end) = node_range(file, call);
-            if context.asynchronous {
+            if let Some(cond) = asynchronous {
                 reporter.report(
                     start,
                     end,
                     "Do not call `sync` on a `DispatchQueue` in async code; it blocks a thread of the cooperative pool until the queue runs the closure. Isolate the state with an actor, or `await` an async API.",
                 );
-                for query in queue.into_iter().chain(context.unless) {
+                for query in queue.iter().cloned().chain(cond.unless()) {
                     reporter.unless(query);
                 }
-            } else if report_main
+            }
+            if let Some(cond) = synchronous
                 && let Some(main) = main_uses
                     .get_or_init(|| main_queue_uses(file))
                     .iter()
@@ -597,7 +627,7 @@ impl Norm for NoDispatchSyncInAsync {
                     end,
                     "`DispatchQueue.main.sync` deadlocks when it runs on the main thread; hop with `await MainActor.run { ... }` or `DispatchQueue.main.async` instead.",
                 );
-                for query in queue.into_iter().chain(main.unless.iter().cloned()) {
+                for query in queue.into_iter().chain(main.unless.iter().cloned()).chain(cond.unless()) {
                     reporter.unless(query);
                 }
             }
@@ -759,10 +789,46 @@ struct Scan<'a> {
     top_level_awaits: OnceCell<bool>,
 }
 
-struct CodeContext {
+#[derive(Clone)]
+enum Cond {
+    Always,
+    When(Query),
+}
+
+impl Cond {
+    fn not(query: Query) -> Self {
+        Self::When(Query::Not(Box::new(query)))
+    }
+
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Always, other) | (other, Self::Always) => other,
+            (Self::When(left), Self::When(right)) => Self::When(Query::Not(Box::new(Query::Either(
+                Box::new(Query::Not(Box::new(left))),
+                Box::new(Query::Not(Box::new(right))),
+            )))),
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Always, _) | (_, Self::Always) => Self::Always,
+            (Self::When(left), Self::When(right)) => Self::When(Query::Either(Box::new(left), Box::new(right))),
+        }
+    }
+
+    fn unless(self) -> Option<Query> {
+        match self {
+            Self::Always => None,
+            Self::When(query) => Some(Query::Not(Box::new(query))),
+        }
+    }
+}
+
+struct Branch {
     scope: Option<usize>,
     asynchronous: bool,
-    unless: Vec<Query>,
+    cond: Cond,
 }
 
 impl<'a> Scan<'a> {
@@ -770,21 +836,37 @@ impl<'a> Scan<'a> {
         Self { file, top_level_awaits: OnceCell::new() }
     }
 
-    fn context(&self, node: usize) -> Option<CodeContext> {
+    fn contexts(&self, node: usize, mut each: impl FnMut(Branch)) {
         let file = self.file;
         let syntax = &file.syntax;
+        let mut cond = Cond::Always;
         let mut scope = scope_of(file, node);
         loop {
             let Some(current) = scope else {
                 let asynchronous = *self.top_level_awaits.get_or_init(|| top_level_awaits(file));
-                return Some(CodeContext { scope, asynchronous, unless: Vec::new() });
+                each(Branch { scope, asynchronous, cond });
+                return;
             };
             let asynchronous = match syntax.kind(current) {
                 NodeKind::ClosureExpr => {
                     if let Some(unless) = async_closure(file, current) {
-                        return Some(CodeContext { scope, asynchronous: true, unless });
+                        let cond = unless.into_iter().fold(cond, |cond, query| cond.and(Cond::not(query)));
+                        each(Branch { scope, asynchronous: true, cond });
+                        return;
                     }
                     if runs_inline(file, current) {
+                        scope = scope_of(file, current);
+                        continue;
+                    }
+                    if let Some([asynchronous, inline]) = parameter_elsewhere(file, current) {
+                        let not_async = Cond::not(asynchronous.clone());
+                        each(Branch { scope, asynchronous: true, cond: cond.clone().and(Cond::When(asynchronous)) });
+                        each(Branch {
+                            scope,
+                            asynchronous: false,
+                            cond: cond.clone().and(not_async.clone()).and(Cond::not(inline.clone())),
+                        });
+                        cond = cond.and(not_async).and(Cond::When(inline));
                         scope = scope_of(file, current);
                         continue;
                     }
@@ -793,11 +875,53 @@ impl<'a> Scan<'a> {
                 NodeKind::Accessor => direct_texts(file, current).any(|text| text == "async"),
                 NodeKind::AccessorBlock | NodeKind::Decl(PortKind::Deinit | PortKind::Subscript) => false,
                 NodeKind::Decl(PortKind::Func | PortKind::Init) => function_is_async(file, current),
-                _ => return None,
+                _ => return,
             };
-            return Some(CodeContext { scope, asynchronous, unless: Vec::new() });
+            each(Branch { scope, asynchronous, cond });
+            return;
         }
     }
+}
+
+fn parameter_elsewhere(file: &SourceFile, closure: usize) -> Option<[Query; 2]> {
+    let syntax = &file.syntax;
+    let (call, _) = call_of_closure(file, closure)?;
+    let callee = callee_of(file, call)?;
+    let owner = match syntax.kind(callee) {
+        NodeKind::DeclReferenceExpr => None,
+        NodeKind::MemberAccessExpr => Some(receiver_owner(file, syntax.children(callee).first()?)?),
+        _ => return None,
+    };
+    let (function, call) = super::safety::called_with(file, &super::types::Types::of(file), closure)?;
+    let query = |effect| Query::ClosureParameter {
+        function: function.clone(),
+        owner: owner.clone(),
+        call: call.clone(),
+        effect,
+    };
+    Some([query(ClosureEffect::Async), query(ClosureEffect::Inline)])
+}
+
+#[expect(clippy::disallowed_methods, reason = "a type's initializer is its `init` member")]
+fn receiver_owner(file: &SourceFile, receiver: usize) -> Option<String> {
+    let syntax = &file.syntax;
+    if syntax.kind(receiver) == NodeKind::DeclReferenceExpr
+        && matches!(node_text(file, receiver).trim(), "self" | "Self")
+    {
+        return Some(super::qualified_name(file, enclosing_type(file, syntax.nodes[receiver].start as usize)?));
+    }
+    let spelling = match source_of(file, receiver, DEPTH)? {
+        Source::Written(written) => spelled(file, unwrapped(file, written)),
+        Source::Value(value) if syntax.kind(value) == NodeKind::FunctionCallExpr => {
+            let name = spelled(file, callee_of(file, value)?);
+            name.strip_suffix(".init").map(str::to_string).unwrap_or(name)
+        }
+        Source::Value(_) => return None,
+    };
+    let plain = spelling
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|character| character.is_alphanumeric() || character == '_'));
+    plain.then_some(spelling)
 }
 
 fn scope_of(file: &SourceFile, node: usize) -> Option<usize> {
@@ -2787,5 +2911,68 @@ mod tests {
         let found = crate::module::settled_with(NoDispatchSyncInAsync, &[source], Vec::new(), &main_option(true));
 
         assert_eq!(found_in(found.into_iter().next().unwrap()), [sync_at(source, "queue.sync { a() }")]);
+    }
+
+    const RUN_IN_ASYNC: &str = "func f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n";
+
+    const RUN_IN_SYNC: &str = "func f(_ q: DispatchQueue) {\n  run {\n    q.sync { work() }\n  }\n}\n";
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAClosureParameterDeclaredInAnotherFile_FollowsItsEffects() {
+        let plain = "func run(_ body: () -> Void) {}\n";
+        let escaping = "func run(_ body: @escaping () -> Void) {}\n";
+        let sendable = "func run(_ body: @Sendable () -> Void) {}\n";
+        let optional = "func run(_ body: (() -> Void)?) {}\n";
+        let asynchronous = "func run(_ body: @escaping () async -> Void) {}\n";
+
+        assert_eq!(sync_in(&[RUN_IN_ASYNC, plain]), [sync_at(RUN_IN_ASYNC, "q.sync { work() }")]);
+        assert_eq!(sync_in(&[RUN_IN_SYNC, plain]), Found::new());
+        assert_eq!(sync_in(&[RUN_IN_ASYNC, escaping]), Found::new());
+        assert_eq!(sync_in(&[RUN_IN_ASYNC, sendable]), Found::new());
+        assert_eq!(sync_in(&[RUN_IN_ASYNC, optional]), Found::new());
+        assert_eq!(sync_in(&[RUN_IN_SYNC, asynchronous]), [sync_at(RUN_IN_SYNC, "q.sync { work() }")]);
+        assert_eq!(sync_in(&[RUN_IN_ASYNC, asynchronous]), [sync_at(RUN_IN_ASYNC, "q.sync { work() }")]);
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAnUndeclaredFunction_KeepsTheClosureAsItsOwnSynchronousScope() {
+        assert_eq!(sync_in(&[RUN_IN_ASYNC]), Found::new());
+        assert_eq!(sync_in(&[RUN_IN_SYNC]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithOverloadsInAnotherFile_FollowsTheOverloadTheLabelsSelect() {
+        let overloads = "func run(inline body: () -> Void) {}\nfunc run(later body: @escaping () -> Void) {}\n";
+        let source = "func f(_ q: DispatchQueue) async {\n  run(inline: {\n    q.sync { a() }\n  })\n  run(later: {\n    q.sync { b() }\n  })\n}\n";
+        let disagreeing =
+            "func run(_ body: () -> Void) {}\nfunc run(_ body: @escaping () -> Void, times: Int = 1) {}\n";
+
+        assert_eq!(sync_in(&[source, overloads]), [sync_at(source, "q.sync { a() }")]);
+        assert_eq!(sync_in(&[RUN_IN_ASYNC, disagreeing]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAMethodDeclaredInAnotherFile_FollowsTheReceiversType() {
+        let types = "final class Runner {\n  func each(_ body: () -> Void) {}\n}\nfinal class Scheduler {\n  func each(_ body: @escaping () -> Void) {}\n}\n";
+        let source = "func f(_ q: DispatchQueue, _ runner: Runner, _ scheduler: Scheduler) async {\n  runner.each {\n    q.sync { a() }\n  }\n  scheduler.each {\n    q.sync { b() }\n  }\n  unknown.each {\n    q.sync { c() }\n  }\n}\n";
+
+        assert_eq!(sync_in(&[source, types]), [sync_at(source, "q.sync { a() }")]);
+        assert_eq!(sync_in(&[source]), Found::new());
+    }
+
+    #[test]
+    fn noSemaphoreAsyncBridge_WithAClosureParameterDeclaredInAnotherFile_FollowsItsEffects() {
+        let inside = "func f() {\n  run {\n    let done = DispatchSemaphore(value: 0)\n    Task {\n      done.signal()\n    }\n    done.wait()\n  }\n}\n";
+        let across = "func f() {\n  let done = DispatchSemaphore(value: 0)\n  Task {\n    done.signal()\n  }\n  run {\n    done.wait()\n  }\n}\n";
+        let plain = "func run(_ body: () -> Void) {}\n";
+        let escaping = "func run(_ body: @escaping () -> Void) {}\n";
+        let asynchronous = "func run(_ body: @escaping () async -> Void) {}\n";
+
+        assert_eq!(bridge_in(&[inside]), [bridge_at(inside, "done", "done.wait()")]);
+        assert_eq!(bridge_in(&[inside, escaping]), [bridge_at(inside, "done", "done.wait()")]);
+        assert_eq!(bridge_in(&[inside, asynchronous]), Found::new());
+        assert_eq!(bridge_in(&[across, plain]), [bridge_at(across, "done", "done.wait()")]);
+        assert_eq!(bridge_in(&[across, escaping]), Found::new());
+        assert_eq!(bridge_in(&[across]), Found::new());
     }
 }

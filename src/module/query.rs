@@ -21,6 +21,12 @@ pub(crate) struct ClosureOf {
     pub(crate) target: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClosureEffect {
+    Inline,
+    Async,
+}
+
 pub(crate) enum Check {
     WeakDelegate(u64, u64, u64),
     WeakDelegateAlias(u64, u64, u64),
@@ -38,6 +44,12 @@ pub(crate) enum Query {
     NotTestCase(String),
     WitnessesOutsideTheRun(String, String, Option<String>),
     ClosureReturnsVoid(String, ClosureOf),
+    ClosureParameter {
+        function: String,
+        owner: Option<String>,
+        call: ClosureOf,
+        effect: ClosureEffect,
+    },
     Conforms(String, String),
     ConformedMember(String, String),
     WitnessesRequirement(String, String),

@@ -838,7 +838,7 @@ fn argument_label(file: &SourceFile, node: usize) -> Option<&str> {
         .then(|| bare(file.code_text(*label)))
 }
 
-fn called_with(file: &SourceFile, types: &Types<'_>, closure: usize) -> Option<(String, ClosureOf)> {
+pub(super) fn called_with(file: &SourceFile, types: &Types<'_>, closure: usize) -> Option<(String, ClosureOf)> {
     let syntax = &file.syntax;
     let parent = syntax.parent(closure)?;
     let call = match syntax.kind(parent) {
