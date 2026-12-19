@@ -1464,9 +1464,20 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     shadows.push(Query::Global(root.to_string()));
                     return Isolation::Main(shadows);
                 }
+                if inherits_actor_task(file, callee) {
+                    shadows.push(Query::Global("Task".to_string()));
+                    continue;
+                }
                 if syntax.kind(callee) == NodeKind::DeclReferenceExpr {
                     let Some(&last) = file.code_of(callee).last() else { return Isolation::Off };
                     let name = unquoted(file.code_text(last));
+                    if let Some(view) = MAIN_ACTION_VIEWS.into_iter().find(|&view| view == name)
+                        && deferred_label(closure_label(file, ancestor))
+                        && !stored_in_local_binding(file, owner)
+                    {
+                        shadows.push(Query::Global(view.to_string()));
+                        return Isolation::Main(shadows);
+                    }
                     if !builder_call(file, owner, ancestor, name) {
                         return Isolation::Off;
                     }
@@ -1487,11 +1498,15 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     shadows.push(Query::DeclaresMember(callback));
                     return Isolation::Main(shadows);
                 }
-                if let Some(modifier) = BUILDER_MODIFIERS.into_iter().find(|&modifier| modifier == name) {
-                    if deferred_label(closure_label(file, ancestor)) {
-                        return Isolation::Off;
-                    }
+                if let Some(modifier) = INHERITING_MODIFIERS.into_iter().find(|&modifier| modifier == name) {
                     shadows.push(Query::DeclaresMember(modifier));
+                    continue;
+                }
+                if let Some(modifier) = BUILDER_MODIFIERS.into_iter().find(|&modifier| modifier == name) {
+                    shadows.push(Query::DeclaresMember(modifier));
+                    if deferred_label(closure_label(file, ancestor)) {
+                        return Isolation::Main(shadows);
+                    }
                     continue;
                 }
                 if !SYNCHRONOUS_ITERATORS.contains(&name)
@@ -1585,6 +1600,15 @@ pub(crate) const BUILDER_MODIFIERS: [&str; 17] = [
     "swipeActions",
     "searchSuggestions",
 ];
+pub(crate) const INHERITING_MODIFIERS: [&str; 2] = ["task", "refreshable"];
+const MAIN_ACTION_VIEWS: [&str; 6] = ["Button", "Menu", "Slider", "Stepper", "TextField", "SecureField"];
+
+fn inherits_actor_task(file: &SourceFile, callee: usize) -> bool {
+    let named: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(named.as_str(), "Task" | "Task.init")
+        && !file.bindings().hides("Task", file.syntax.nodes[callee].start as usize)
+}
+
 const ACTION_LABELS: [&str; 7] =
     ["action", "primaryAction", "perform", "onDismiss", "onEditingChanged", "onPresentationChanged", "onCommit"];
 
@@ -1690,7 +1714,7 @@ impl Norm for SyncReadOnMain {
                     start,
                     end,
                     format!(
-                        "Do not call `{name}({label}:)` where the main thread runs it; the call blocks until the read finishes and the interface hangs. Read in a `Task` or on a background queue and hand the result back."
+                        "Do not call `{name}({label}:)` where the main thread runs it; the call blocks until the read finishes and the interface hangs. Read in `Task.detached`, a `nonisolated` async function or on a background queue and hand the result back."
                     ),
                 );
                 for query in queries.into_iter().chain(helper) {
@@ -1710,8 +1734,7 @@ impl Norm for SyncReadOnMain {
     fn examples(&self) -> Examples {
         Examples {
             valid: strings(&[
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").task {\n      let data = try? Data(contentsOf: fileURL)\n    }\n  }\n}",
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      Task { let data = try? Data(contentsOf: fileURL) }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      Task.detached { let data = try? Data(contentsOf: fileURL) }\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      DispatchQueue.global().async { let data = try? Data(contentsOf: fileURL) }\n    }\n  }\n}",
                 "func load(_ fileURL: URL) -> Data? {\n  try? Data(contentsOf: fileURL)\n}",
                 "@MainActor\nfinal class Loader {\n  nonisolated func load(_ fileURL: URL) -> Data? {\n    try? Data(contentsOf: fileURL)\n  }\n}",
@@ -1722,6 +1745,8 @@ impl Norm for SyncReadOnMain {
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    let data = try? Data(contentsOf: fileURL)\n                    ^^^^^^^^^^^^^^^^^^^^^^^^^\n    return Text(\"Row\")\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      let text = try? String(contentsOf: fileURL, encoding: .utf8)\n                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
                 "@MainActor\nfinal class Loader {\n  func load(_ fileURL: URL) -> Data? {\n    NSData(contentsOf: fileURL)\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").task {\n      let data = try? Data(contentsOf: fileURL)\n                      ^^^^^^^^^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      Task { let data = try? Data(contentsOf: fileURL) }\n                             ^^^^^^^^^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
                 "final class Controller: UIViewController {\n  override func viewDidLoad() {\n    super.viewDidLoad()\n    let data = try? Data(contentsOf: fileURL)\n                    ^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Button(\"Load\") { _ = try? Data(contentsOf: fileURL) }\n                              ^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
                 "func load() -> Data? {\n  try? Data(contentsOf: URL(string: \"https://example.com/a.json\")!)\n       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n}",
@@ -4976,7 +5001,7 @@ extension Row {
         ranges(SyncReadOnMain, &[source])
     }
 
-    const MAIN_READ_MESSAGE: &str = "Do not call `Data(contentsOf:)` where the main thread runs it; the call blocks until the read finishes and the interface hangs. Read in a `Task` or on a background queue and hand the result back.";
+    const MAIN_READ_MESSAGE: &str = "Do not call `Data(contentsOf:)` where the main thread runs it; the call blocks until the read finishes and the interface hangs. Read in `Task.detached`, a `nonisolated` async function or on a background queue and hand the result back.";
 
     #[test]
     fn syncReadOnMain_WithEachReadFormInAViewBody_ReportsTheWholeCall() {
@@ -5144,17 +5169,13 @@ extension Row {
     #[test]
     fn syncReadOnMain_WithWorkThatLeavesTheMainThread_ReportsNothing() {
         for modifier in [
-            ".task { _ = try? Data(contentsOf: fileURL) }",
-            ".task(id: value) { _ = try? Data(contentsOf: fileURL) }",
-            ".onAppear { Task { _ = try? Data(contentsOf: fileURL) } }",
             ".onAppear { Task.detached { _ = try? Data(contentsOf: fileURL) } }",
-            ".onAppear { Task(priority: .background) { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { Task.detached(priority: .background) { _ = try? Data(contentsOf: fileURL) } }",
             ".onAppear { DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) } }",
             ".onAppear { DispatchQueue.global(qos: .utility).async { _ = try? Data(contentsOf: fileURL) } }",
             ".onAppear { DispatchQueue(label: \"io\").async { _ = try? Data(contentsOf: fileURL) } }",
             ".onAppear { queue.async { _ = try? Data(contentsOf: fileURL) } }",
             ".onReceive(publisher) { _ in _ = try? Data(contentsOf: fileURL) }",
-            ".refreshable { _ = try? Data(contentsOf: fileURL) }",
             ".onAppear { let load = { try? Data(contentsOf: fileURL) } }",
             ".onAppear { Task { await load() }; _ = try? other() }",
         ] {
@@ -5207,7 +5228,7 @@ extension Row {
         }
         for source in [
             "func make() { Button(action: load) { Text(\"Load\") } }\n",
-            "func make() { Button(\"Load\") { Task { _ = try? Data(contentsOf: fileURL) } } }\n",
+            "func make() { Button(\"Load\") { Task.detached { _ = try? Data(contentsOf: fileURL) } } }\n",
             "func make() { Button(\"Load\") { DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) } } }\n",
         ] {
             assert!(read_ranges(source).is_empty(), "{source}");
@@ -5313,7 +5334,7 @@ extension Row {
             "let load = { @Sendable in try? Data(contentsOf: fileURL) }",
             "nonisolated let load = { try? Data(contentsOf: fileURL) }",
             "nonisolated let data = try? Data(contentsOf: fileURL)",
-            "let load = { Task { try? Data(contentsOf: fileURL) } }",
+            "let load = { Task.detached { try? Data(contentsOf: fileURL) } }",
             "lazy var data = Task.detached { try? Data(contentsOf: fileURL) }",
         ] {
             let source = format!(
@@ -5340,13 +5361,15 @@ extension Row {
         );
         assert_eq!(read_ranges(&source).len(), 1);
         let task = view_with("Text(\"Row\").task { print(\"\\(try? Data(contentsOf: fileURL))\") }");
-        assert!(read_ranges(&task).is_empty());
+        assert_eq!(read_ranges(&task).len(), 1);
     }
 
     #[test]
     fn syncReadOnMain_WithAHelperMethodTheMainThreadCalls_ReportsTheReadInTheHelper() {
         for source in [
             "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View {\n    let data = load()\n    return Text(\"Row\")\n  }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").task { _ = load() } }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").onAppear { Task { _ = load() } } }\n}\n",
             "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").onAppear { _ = self.load() } }\n}\n",
             "import SwiftUI\nstruct Row: View {\n  func load(_ url: URL) -> Data? { try? Data(contentsOf: url) }\n  var body: some View { Text(\"Row\").onAppear { _ = load(fileURL) } }\n}\n",
             "import SwiftUI\nstruct Row: View {\n  func load(from url: URL) -> Data? { try? Data(contentsOf: url) }\n  var body: some View { Button(\"Go\") { _ = load(from: fileURL) } }\n}\n",
@@ -5359,8 +5382,7 @@ extension Row {
             assert_eq!(read_ranges(source).len(), 1, "{source}");
         }
         for source in [
-            "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").task { _ = load() } }\n}\n",
-            "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").onAppear { Task { _ = load() } } }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").onAppear { Task.detached { _ = load() } } }\n}\n",
             "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\") }\n}\nstruct Other {\n  func go() { _ = load() }\n}\n",
             "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").onAppear { _ = other.load() } }\n}\n",
             "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { load() }\n  var body: some View { Text(\"Row\") }\n}\n",
@@ -5388,7 +5410,9 @@ extension Row {
         assert!(settled(SyncReadOnMain, &[helper, other_type])[0].is_empty());
         let background =
             "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"Row\").task { _ = load() } }\n}\n";
-        assert!(settled(SyncReadOnMain, &[helper, background])[0].is_empty());
+        assert_eq!(settled(SyncReadOnMain, &[helper, background])[0].len(), 1);
+        let detached = "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"Row\").onAppear { Task.detached { _ = load() } } }\n}\n";
+        assert!(settled(SyncReadOnMain, &[helper, detached])[0].is_empty());
         let main_class = "@MainActor\nfinal class Model {\n  func go() { _ = load() }\n}\nextension Model {\n  func load() -> Data? { nil }\n}\n";
         assert!(settled(SyncReadOnMain, &[helper, main_class])[0].is_empty());
         let model_helper = "extension Model {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n}\n";
@@ -5437,6 +5461,7 @@ extension Row {
     fn syncReadOnMain_WithMainActorIsolation_ReportsTheReadInTheIsolatedCode() {
         for source in [
             "@MainActor\nfinal class Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  func load() { Task { _ = try? Data(contentsOf: fileURL) } }\n}\n",
             "@MainActor\nfinal class Loader {\n  func load() async { _ = try? Data(contentsOf: fileURL) }\n}\n",
             "@MainActor\nfinal class Loader {\n  static func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
             "@MainActor\nfinal class Loader {\n  var data: Data? { try? Data(contentsOf: fileURL) }\n}\n",
@@ -5466,7 +5491,7 @@ extension Row {
             "@MainActor\nfinal class Loader {\n  nonisolated func load() { func inner() { _ = try? Data(contentsOf: fileURL) } }\n}\n",
             "@MainActor\nfinal class Loader {\n  @concurrent func load() async { _ = try? Data(contentsOf: fileURL) }\n}\n",
             "@MainActor\nfinal class Loader {\n  deinit { _ = try? Data(contentsOf: fileURL) }\n}\n",
-            "@MainActor\nfinal class Loader {\n  func load() {\n    Task { _ = try? Data(contentsOf: fileURL) }\n    Task.detached { _ = try? Data(contentsOf: fileURL) }\n    DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) }\n  }\n}\n",
+            "@MainActor\nfinal class Loader {\n  func load() {\n    Task.detached { _ = try? Data(contentsOf: fileURL) }\n    DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) }\n  }\n}\n",
             "@MainActor\nfinal class Loader {\n  func load() {\n    let read = { try? Data(contentsOf: fileURL) }\n    _ = read\n  }\n}\n",
             "actor Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
             "@MainActor\nactor Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
@@ -5486,6 +5511,7 @@ extension Row {
             "func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {\n    _ = try? Data(contentsOf: fileURL)\n    return UITableViewCell()\n  }",
             "func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {\n    _ = try? Data(contentsOf: fileURL)\n    return UICollectionViewCell()\n  }",
             "override func viewDidLoad() {\n    items.forEach { _ = try? Data(contentsOf: $0) }\n  }",
+            "override func viewDidLoad() {\n    Task { _ = try? Data(contentsOf: fileURL) }\n  }",
         ] {
             let source = format!("final class Controller: UIViewController {{\n  {method}\n}}\n");
             assert_eq!(read_ranges(&source).len(), 1, "{method}");
@@ -5504,7 +5530,7 @@ extension Row {
             "func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) { _ = try? Data(contentsOf: fileURL) }",
             "func tableView(cellForRowAt indexPath: IndexPath) { _ = try? Data(contentsOf: fileURL) }",
             "func load() { _ = try? Data(contentsOf: fileURL) }",
-            "override func viewDidLoad() {\n    super.viewDidLoad()\n    Task { _ = try? Data(contentsOf: fileURL) }\n    DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) }\n  }",
+            "override func viewDidLoad() {\n    super.viewDidLoad()\n    Task.detached { _ = try? Data(contentsOf: fileURL) }\n    DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) }\n  }",
         ] {
             let source = format!("final class Controller: UIViewController {{\n  {method}\n}}\n");
             assert!(read_ranges(&source).is_empty(), "{method}");
@@ -6181,7 +6207,7 @@ extension Row {
             view_with("VStack {\n      HStack {\n        let data = try? Data(contentsOf: fileURL)\n      }\n    }");
         assert_eq!(read_ranges(&nested).len(), 1);
         let task = view_with("VStack {\n      Task { let data = try? Data(contentsOf: fileURL) }\n    }");
-        assert!(read_ranges(&task).is_empty());
+        assert_eq!(read_ranges(&task).len(), 1);
         let outside =
             "import SwiftUI\nfunc load() {\n  VStack {\n    let data = try? Data(contentsOf: fileURL)\n  }\n}\n";
         assert!(read_ranges(outside).is_empty());
@@ -6218,6 +6244,13 @@ extension Row {
             format!("Text(\"a\").toolbar {{\n      {read}\n    }}"),
             format!("Text(\"a\").contextMenu {{\n      {read}\n    }}"),
             format!("Text(\"a\").safeAreaInset(edge: .top, content: {{\n      {read}\n    }})"),
+            format!("Text(\"a\").task {{\n      {read}\n    }}"),
+            format!("Text(\"a\").refreshable {{\n      {read}\n    }}"),
+            format!(
+                "Text(\"a\").sheet(isPresented: $shown, onDismiss: {{\n      {read}\n    }}) {{\n      Text(\"s\")\n    }}"
+            ),
+            format!("Slider(value: $value, onEditingChanged: {{ _ in\n      {read}\n    }})"),
+            format!("VStack {{\n      Task {{\n        {read}\n      }}\n    }}"),
             format!(
                 "VStack {{\n      Text(\"a\").overlay {{\n        HStack {{\n          {read}\n        }}\n      }}\n    }}"
             ),
@@ -6226,16 +6259,9 @@ extension Row {
             assert_eq!(read_ranges(&source), ["Data(contentsOf: fileURL)"], "{construction}");
         }
         for construction in [
-            format!("Text(\"a\").task {{\n      {read}\n    }}"),
-            format!("Text(\"a\").refreshable {{\n      {read}\n    }}"),
-            format!(
-                "Text(\"a\").sheet(isPresented: $shown, onDismiss: {{\n      {read}\n    }}) {{\n      Text(\"s\")\n    }}"
-            ),
             format!("Text(\"a\").onReceive(publisher) {{ _ in\n      {read}\n    }}"),
             format!("Canvas(rendersAsynchronously: true) {{ context, size in\n      {read}\n    }}"),
-            format!("Slider(value: $value, onEditingChanged: {{ _ in\n      {read}\n    }})"),
             format!("VStack {{\n      let make = Row {{\n        {read}\n      }}\n    }}"),
-            format!("VStack {{\n      Task {{\n        {read}\n      }}\n    }}"),
             format!("Text(\"a\").onDrag {{\n      {read}\n      return NSItemProvider()\n    }}"),
         ] {
             let source = view_with(&construction);
@@ -6330,6 +6356,47 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAMainActorClosure_ReportsTheReadInIt() {
+        let read = "_ = try? Data(contentsOf: fileURL)";
+        let reported = [
+            format!("Text(\"Row\").task {{ {read} }}"),
+            format!("Text(\"Row\").task(id: id) {{ {read} }}"),
+            format!("Text(\"Row\").onAppear {{ Task {{ {read} }} }}"),
+            format!("Text(\"Row\").onAppear {{ Task(priority: .high) {{ {read} }} }}"),
+            format!("Text(\"Row\").onAppear {{ Task.init {{ {read} }} }}"),
+            format!("Text(\"Row\").refreshable {{ {read} }}"),
+            format!("Text(\"Row\").sheet(isPresented: $shown, onDismiss: {{ {read} }}) {{ Text(\"a\") }}"),
+            format!("Text(\"Row\").onLongPressGesture(perform: {{ {read} }})"),
+            format!("Slider(value: $value, onEditingChanged: {{ _ in {read} }})"),
+            format!("Menu(\"More\", primaryAction: {{ {read} }}) {{ Text(\"a\") }}"),
+        ];
+        for body in reported {
+            let source = view_with(&format!("{body}\n    return Text(\"Row\")"));
+            assert_eq!(read_ranges(&source).len(), 1, "{body}");
+        }
+        let silent = [
+            format!("Text(\"Row\").onAppear {{ Task.detached {{ {read} }} }}"),
+            format!("Text(\"Row\").onAppear {{ DispatchQueue.global().async {{ {read} }} }}"),
+            "Text(\"Row\").onAppear { Task { await loader.load() } }".to_string(),
+        ];
+        for body in silent {
+            let source = view_with(&format!("{body}\n    return Text(\"Row\")"));
+            assert!(read_ranges(&source).is_empty(), "{body}");
+        }
+        let nonisolated =
+            "final class Loader {\n  func load() {\n    Task { _ = try? Data(contentsOf: fileURL) }\n  }\n}\n";
+        assert!(read_ranges(nonisolated).is_empty());
+        let main = format!("@MainActor\n{nonisolated}");
+        assert_eq!(read_ranges(&main).len(), 1);
+        let own = "struct Task {\n  init(_ work: () -> Void) {}\n}";
+        assert!(settled(SyncReadOnMain, &[&main, own])[0].is_empty());
+        let task_message = settled(SyncReadOnMain, &[&main])[0][0].message.clone();
+        assert!(task_message.ends_with(
+            "Read in `Task.detached`, a `nonisolated` async function or on a background queue and hand the result back."
+        ));
     }
 
     #[test]

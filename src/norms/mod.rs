@@ -34,8 +34,8 @@ pub(crate) use delegates::{delegate_assignment, delegate_call, held_at, paramete
 pub(crate) use metrics::ordered_operands;
 pub(crate) use nodes::bare;
 pub(crate) use swiftui::{
-    BUILDER_MODIFIERS, held_type, helper_reference_names, holds_view_state, lazy_row_names, main_helper_calls,
-    observable_macro,
+    BUILDER_MODIFIERS, INHERITING_MODIFIERS, held_type, helper_reference_names, holds_view_state, lazy_row_names,
+    main_helper_calls, observable_macro,
 };
 pub(crate) use testing::{TestReferences, TestScopes};
 

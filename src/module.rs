@@ -1208,11 +1208,15 @@ const WATCHED_FUNCTIONS: [&str; 14] = [
 ];
 
 fn watched_function(name: &str) -> bool {
-    WATCHED_FUNCTIONS.contains(&name) || crate::norms::BUILDER_MODIFIERS.contains(&name)
+    WATCHED_FUNCTIONS.contains(&name)
+        || crate::norms::BUILDER_MODIFIERS.contains(&name)
+        || crate::norms::INHERITING_MODIFIERS.contains(&name)
 }
 
 fn watched_member(name: &str) -> bool {
-    WATCHED_MEMBERS.contains(&name) || crate::norms::BUILDER_MODIFIERS.contains(&name)
+    WATCHED_MEMBERS.contains(&name)
+        || crate::norms::BUILDER_MODIFIERS.contains(&name)
+        || crate::norms::INHERITING_MODIFIERS.contains(&name)
 }
 
 const ANY_OWNER: u64 = 0;
