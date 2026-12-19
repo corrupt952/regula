@@ -18,7 +18,7 @@ defaults:
 jobs:
   plan:
     name: Plan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -52,7 +52,7 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             platform: macos-arm64
-            runner: macos-latest
+            runner: macos-26
             build: build
             tools: rust
           - target: x86_64-unknown-linux-gnu
@@ -78,8 +78,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
+          version: 2026.12.9
           cache: false
           install_args: ${{ matrix.tools }}
 
@@ -120,7 +121,7 @@ jobs:
   publish:
     name: Publish
     needs: [plan, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -168,8 +169,8 @@ jobs:
   docs:
     name: Build the documentation page
     needs: [plan, build]
-    if: needs.plan.outputs.prerelease == 'false'
-    runs-on: ubuntu-latest
+    if: ${{ needs.plan.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions: {}
     steps:
@@ -194,7 +195,7 @@ jobs:
   pages:
     name: Publish the documentation page
     needs: [docs, publish]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       pages: write

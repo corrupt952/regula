@@ -6,6 +6,7 @@ lockfile_version = 5
 version = "0.22.3"
 backend = "github:EmbarkStudios/cargo-deny"
 specifiers = ["0.22.3"]
+unsupported_platforms = ["macos-x64"]
 
 [tools."github:EmbarkStudios/cargo-deny"."platforms.linux-arm64"]
 checksum = "sha256:7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d"
@@ -48,10 +49,17 @@ checksum_source = "mise-versions"
 url = "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-aarch64-apple-darwin.tar.xz"
 url_api = "https://api.github.com/repos/rust-cross/cargo-zigbuild/releases/assets/709674719"
 
+[tools."github:rust-cross/cargo-zigbuild"."platforms.macos-x64"]
+checksum = "sha256:9f047b1a0f97efbfef64919d7c25e33304a4448b832cde12f6588c4f11489877"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-apple-darwin.tar.xz"
+url_api = "https://api.github.com/repos/rust-cross/cargo-zigbuild/releases/assets/709674794"
+
 [[tools."github:tang3cko/Caim"]]
 version = "2.0.0"
 backend = "github:tang3cko/Caim"
 specifiers = ["2.0.0"]
+unsupported_platforms = ["macos-x64"]
 
 [tools."github:tang3cko/Caim"."platforms.linux-arm64"]
 checksum = "sha256:17990ebc6c53ebe1675eed7299b4a7182271d11f8ad3cc01dba61a3b30bad472"
@@ -98,4 +106,9 @@ provenance = "minisign"
 [tools.zig."platforms.macos-arm64"]
 checksum = "sha256:75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
 url = "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz"
+provenance = "minisign"
+
+[tools.zig."platforms.macos-x64"]
+checksum = "sha256:9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7"
+url = "https://ziglang.org/download/0.17.1/zig-x86_64-macos-0.17.1.tar.xz"
 provenance = "minisign"
