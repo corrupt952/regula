@@ -1,6 +1,6 @@
 use super::control_flow::has_comment_between;
 use super::nodes::{node_code, node_range, node_text};
-use super::references::{declared_elsewhere, reference};
+use super::references::{declared_elsewhere, plus_overloaded_here, reference};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
@@ -23,7 +23,6 @@ impl Norm for ConcatenationReassignment {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
-        let types = file.types();
         for assignment in syntax.of_kind(NodeKind::AssignmentExpr) {
             let Some(sequence) =
                 syntax.parent(assignment).filter(|&parent| syntax.kind(parent) == NodeKind::SequenceExpr)
@@ -32,7 +31,7 @@ impl Norm for ConcatenationReassignment {
             };
             let elements = syntax.children(sequence);
             let Some([target, _, left, operator, right]) = elements.exact() else { continue };
-            if node_text(file, operator).trim() != "+" || !types.standard_operator("+") {
+            if node_text(file, operator).trim() != "+" {
                 continue;
             }
             let (written, repeated) = (node_code(file, target), node_code(file, left));
@@ -48,6 +47,9 @@ impl Norm for ConcatenationReassignment {
             }) else {
                 continue;
             };
+            if plus_overloaded_here(file, Some(nominal)) {
+                continue;
+            }
             let (start, target_end) = node_range(file, target);
             let (right_start, end) = node_range(file, right);
             let message = format!(
@@ -61,7 +63,7 @@ impl Norm for ConcatenationReassignment {
                 reporter.report_with_fix(start, end, message, fix);
             }
             reporter.unless(Query::Either(
-                Box::new(Query::Either(Box::new(Query::Global("+".to_string())), Box::new(Query::DeclaresMember("+")))),
+                Box::new(Query::PlusOverloaded(Some(nominal.to_string()))),
                 Box::new(declared_elsewhere(nominal)),
             ));
         }
@@ -437,9 +439,75 @@ mod tests {
             "typealias String = Int\nvar text: String = 0\nfunc f(_ x: String) { text = text + x }",
             "enum Wrapper {\n  struct String {}\n}\nvar text = \"\"\nfunc f(_ x: Int) { text = text + \"x\" }",
             "extension String {\n  static func + (lhs: String, rhs: Int) -> String { lhs }\n}\nvar text = \"\"\nfunc f() { text = text + 1 }",
-            "struct Path {\n  static func + (a: Path, b: Path) -> Path { a }\n}\nvar text = \"\"\nfunc f(_ x: String) { text = text + x }",
         ] {
             assert_eq!(findings(source).0, 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPlusOverloadForTheReceiverType_ReportsNothing() {
+        for operator in [
+            "func + (lhs: String, rhs: Int) -> String { lhs }",
+            "func + (lhs: Swift.String, rhs: Int) -> String { lhs }",
+            "func + (lhs: String?, rhs: Int) -> String { \"\" }",
+            "func += (lhs: inout String, rhs: Int) {}",
+            "extension String {\n  static func + (lhs: Self, rhs: Int) -> Self { lhs }\n}",
+            "extension String {\n  static func += (lhs: inout String, rhs: Int) {}\n}",
+            "func + <T: RangeReplaceableCollection>(lhs: T, rhs: Int) -> T { lhs }",
+            "func + (lhs: some StringProtocol, rhs: Int) -> String { \"\" }",
+            "func + (lhs: any StringProtocol, rhs: Int) -> String { \"\" }",
+            "extension RangeReplaceableCollection {\n  static func + (lhs: Self, rhs: Int) -> Self { lhs }\n}",
+            "protocol Joined {}\nextension Joined {\n  static func + (lhs: Self, rhs: Int) -> Self { lhs }\n}",
+        ] {
+            let source = format!("{operator}\nvar text = \"\"\nfunc f(_ x: String) {{ text = text + x }}\n");
+
+            assert_eq!(findings(&source).0, 0, "{operator}");
+        }
+        for operator in [
+            "func + (lhs: [Int], rhs: Int) -> [Int] { lhs }",
+            "func + (lhs: Array<Int>, rhs: Int) -> [Int] { lhs }",
+            "extension Array {\n  static func + (lhs: Self, rhs: Element) -> Self { lhs }\n}",
+        ] {
+            let source = format!("{operator}\nvar rows: [Int] = []\nfunc f(_ x: [Int]) {{ rows = rows + x }}\n");
+
+            assert_eq!(findings(&source).0, 0, "{operator}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPlusOverloadForAnotherType_StillReports() {
+        for operator in [
+            "struct Path {\n  static func + (a: Path, b: Path) -> Path { a }\n}",
+            "struct Vec {}\nfunc + (a: Vec, b: Vec) -> Vec { a }",
+            "func + (lhs: [Int], rhs: Int) -> [Int] { lhs }",
+            "func + (lhs: Int, rhs: String) -> String { rhs }",
+            "func + (lhs: CGPoint, rhs: CGPoint) -> CGPoint { lhs }",
+            "extension Array {\n  static func + (lhs: Self, rhs: Element) -> Self { lhs }\n}",
+            "extension Data {\n  static func += (lhs: inout Data, rhs: Int) {}\n}",
+            "func - (lhs: String, rhs: Int) -> String { lhs }",
+        ] {
+            let source = format!("{operator}\nvar text = \"\"\nfunc f(_ x: String) {{ text = text + x }}\n");
+
+            assert_eq!(findings(&source).0, 1, "{operator}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPlusOverloadInAnotherFile_FollowsItsOperandType() {
+        let caller = "var text = \"\"\nfunc f(_ x: String) {\n  text = text + x\n}\n";
+        for (other, expected) in [
+            ("func + (lhs: String, rhs: Int) -> String { lhs }\n", 0),
+            ("extension String {\n  static func + (lhs: Self, rhs: Int) -> Self { lhs }\n}\n", 0),
+            ("func += (lhs: inout String, rhs: Int) {}\n", 0),
+            ("func + <T>(lhs: T, rhs: Int) -> T { lhs }\n", 0),
+            ("protocol Joined {}\nextension Joined {\n  static func + (lhs: Self, rhs: Int) -> Self { lhs }\n}\n", 0),
+            ("struct Path {\n  static func + (a: Path, b: Path) -> Path { a }\n}\n", 1),
+            ("func + (lhs: CGPoint, rhs: CGPoint) -> CGPoint { lhs }\n", 1),
+            ("extension Array {\n  static func + (lhs: Self, rhs: Element) -> Self { lhs }\n}\n", 1),
+        ] {
+            let found = crate::module::settled(ConcatenationReassignment, &[caller, other]);
+
+            assert_eq!(found[0].len(), expected, "{other}");
         }
     }
 

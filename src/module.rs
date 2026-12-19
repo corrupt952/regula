@@ -661,6 +661,7 @@ struct Scratch {
     ordered_calls: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
+    plus_operands: Vec<u64>,
     refs: Vec<ShapeRef>,
     shape_words: Vec<u64>,
     aliases: Vec<(u64, u64, u64)>,
@@ -963,7 +964,7 @@ enum TypeKind {
 
 struct Shapes {
     words: Box<[u64]>,
-    cuts: [u32; 10],
+    cuts: [u32; 11],
     texts: Option<Box<Texts>>,
     flow: Option<FlowSource>,
 }
@@ -989,13 +990,14 @@ impl Shapes {
             scratch.ordered_calls.len(),
             scratch.returns.len() * 2,
             scratch.stored_types.len() * 2,
+            scratch.plus_operands.len(),
         ];
         let total = sections.iter().sum::<usize>();
         if total == 0 && texts.is_none() && flow.is_none() {
             return None;
         }
         let mut words = Vec::with_capacity(total);
-        let mut cuts = [0u32; 10];
+        let mut cuts = [0u32; 11];
         let mut cut = |words: &Vec<u64>, at: usize| cuts[at] = u32::try_from(words.len()).unwrap_or(u32::MAX);
         for shape in &scratch.refs {
             words.extend([
@@ -1024,6 +1026,8 @@ impl Shapes {
         words.extend(scratch.returns.iter().flat_map(|&(function, written)| [function, written]));
         cut(&words, 9);
         words.extend(scratch.stored_types.iter().flat_map(|&(member, written)| [member, written]));
+        cut(&words, 10);
+        words.extend_from_slice(&scratch.plus_operands);
         Some(Box::new(Self { words: words.into_boxed_slice(), cuts, texts, flow }))
     }
 
@@ -1109,11 +1113,13 @@ const HEADER_TYPE_START: u32 = u32::MAX;
 
 const RECORDED_MODIFIERS: [&str; 2] = ["final", "nonisolated"];
 
-const WATCHED_MEMBERS: [&str; 7] = ["addObserver", "removeObserver", "nan", "aspectRatio", "enumerated", "!", "+"];
+const WATCHED_MEMBERS: [&str; 6] = ["addObserver", "removeObserver", "nan", "aspectRatio", "enumerated", "!"];
 
 const WATCHED_FUNCTIONS: [&str; 5] = ["addObserver", "removeObserver", "aspectRatio", "enumerated", "!"];
 
 const ANY_OWNER: u64 = 0;
+
+const ANY_OPERAND: u64 = 0;
 
 #[cfg(debug_assertions)]
 static SEEN_KEYS: std::sync::LazyLock<std::sync::Mutex<KeyMap<String>>> = std::sync::LazyLock::new(Default::default);
@@ -1669,6 +1675,7 @@ impl Declared {
         scratch.ordered_calls.clear();
         scratch.returns.clear();
         scratch.stored_types.clear();
+        scratch.plus_operands.clear();
         scratch.refs.clear();
         scratch.shape_words.clear();
         scratch.aliases.clear();
@@ -1865,6 +1872,12 @@ impl Declared {
                 && let Some(written) = return_type(file, decl, &mut return_buffer)
             {
                 scratch.stored_types.push((member_key(owner, name), name_key(written)));
+            }
+            if let Some(operand) = crate::norms::plus_operand(file, index) {
+                scratch.plus_operands.push(match operand {
+                    crate::norms::Operand::Any => ANY_OPERAND,
+                    crate::norms::Operand::Named(name) => name_key(name),
+                });
             }
             if decl.kind.is_property()
                 && decl.context == Context::TypeBody
@@ -2463,6 +2476,7 @@ pub(crate) struct Index {
     ordered_calls: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
+    plus_operands: Vec<u64>,
     tested_references: Vec<u64>,
     untested_references: Vec<u64>,
     outside_tests: Vec<usize>,
@@ -3143,6 +3157,7 @@ impl Index {
                 index.ordered_calls.extend_from_slice(shapes.section(8));
                 index.returns.extend(pairs(9));
                 index.stored_types.extend(pairs(10));
+                index.plus_operands.extend_from_slice(shapes.section(11));
                 flow.extend(shapes.flow);
                 if let Some(texts) = shapes.texts {
                     index.signatures.extend(texts.signatures);
@@ -3268,6 +3283,8 @@ impl Index {
         index.obtained.dedup();
         index.stored_types.sort_unstable();
         index.stored_types.dedup();
+        index.plus_operands.sort_unstable();
+        index.plus_operands.dedup();
         index.accepts.sort_unstable();
         index.accepts.dedup();
         if index.accepts.is_empty() {
@@ -3476,6 +3493,7 @@ impl Index {
                 self.subclasses.contains_key(&name_key(simple_name(name)))
             }
             Query::NotReturningBool(key) => self.kinds.contains_key(key),
+            Query::PlusOverloaded(_) => !self.plus_operands.is_empty(),
             Query::Either(first, second) => self.asks_for_modules(first) || self.asks_for_modules(second),
             Query::Not(inner) | Query::WithMemberTypes(_, inner) => self.asks_for_modules(inner),
             Query::StoredOfType { if_unknown, .. } => {
@@ -4332,6 +4350,16 @@ impl Index {
             Query::Global(name) => self.global_in(name_key(name), target),
             Query::HasMember(owner, member) => self.has_visible_member(qualified_key(owner), member, target),
             Query::DeclaresMember(member) => self.watched_members.binary_search(&member_key(ANY_OWNER, member)).is_ok(),
+            Query::PlusOverloaded(ty) => {
+                let wanted = ty.as_deref().map(name_key);
+                self.plus_operands.iter().any(|&operand| {
+                    operand == ANY_OPERAND
+                        || wanted.is_none_or(|wanted| wanted == operand)
+                        || crate::norms::RECEIVER_PROTOCOLS.iter().any(|&protocol| name_key(protocol) == operand)
+                        || self.kinds_in(TypeRef::simple(operand), target) & PROTOCOL != 0
+                        || self.external().is_some_and(|ext| ext.kinds_of(operand) & PROTOCOL != 0)
+                })
+            }
             Query::OverriddenBelow(class, member) => self.overridden_below(TypeRef::written(class), member, target),
             Query::NotTestCase(class) => !self.is_test_case(class, module),
             Query::WitnessesOutsideTheRun(name, member, first) => {

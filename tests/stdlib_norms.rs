@@ -237,6 +237,19 @@ fn stdlibNorms_WithAPlusOperatorInATypeExtensionInAnotherFile_ConcatenationRepor
 }
 
 #[test]
+fn stdlibNorms_WithAPlusOperatorForAnotherTypeInAnotherFile_ConcatenationStillReports() {
+    let project = Project::new("operator-other", "", "var text = \"\"\nfunc f(_ x: String) {\n  text = text + x\n}\n");
+    project.write(
+        "Geometry.swift",
+        "struct Point { var x = 0 }\nfunc + (a: Point, b: Point) -> Point { a }\nextension Array {\n  static func += (lhs: inout Self, rhs: Element) {}\n}\n",
+    );
+
+    let text = stdout(&project.run(&["check", "--enable-pending", "--only", "concatenation-reassignment"]));
+
+    assert_eq!(count(&text, "concatenation-reassignment"), 1, "{text}");
+}
+
+#[test]
 fn stdlibNorms_WithoutAPlusOperatorInAnotherFile_ConcatenationStillReports() {
     let project = Project::new("operator-none", "", "var text = \"\"\nfunc f(_ x: String) {\n  text = text + x\n}\n");
     project.write("Other.swift", "extension String {\n  static func - (lhs: String, rhs: Int) -> String { lhs }\n}\n");

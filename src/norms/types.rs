@@ -923,7 +923,7 @@ fn parameter_annotation(file: &SourceFile, parameter: usize) -> Option<&str> {
     clippy::disallowed_methods,
     reason = "`[T]` and `[K: V]` are Swift's type syntax for Array and Dictionary, `?` and `!` close an optional type, `<` opens generic arguments, and `Swift.` qualifies a name with the standard library's module"
 )]
-fn written_nominal(written: &str) -> Option<&str> {
+pub(super) fn written_nominal(written: &str) -> Option<&str> {
     let written = written.trim();
     if written.ends_with('?') || written.ends_with('!') {
         return None;

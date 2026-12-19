@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use super::control_flow::statements;
 use super::nodes::{code_slice, node_code, node_range, node_text};
-use super::references::{annotation, constructed_collection, declared_elsewhere, reference};
+use super::references::{annotation, constructed_collection, declared_elsewhere, plus_overloaded_here, reference};
 use super::strings;
+use super::types::written_nominal;
 use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
@@ -67,9 +68,9 @@ impl Norm for DictionaryDefaultSubscript {
             let mut last_use = LastUse::default();
             for (at, &statement) in list.iter().enumerate() {
                 if let Some(found) = binding(file, statement, &list, at, &mut last_use) {
-                    report(file, reporter, &found);
+                    report(reporter, found);
                 } else if let Some(found) = concatenation(file, statement) {
-                    report(file, reporter, &found);
+                    report(reporter, found);
                 }
             }
         }
@@ -139,15 +140,14 @@ struct Found {
     start: usize,
     end: usize,
     message: String,
-    concatenates: bool,
+    unless: Option<Query>,
 }
 
-fn report(file: &SourceFile, reporter: &mut Reporter, found: &Found) {
-    let _ = file;
-    reporter.report(found.start, found.end, found.message.clone());
+fn report(reporter: &mut Reporter, found: Found) {
+    reporter.report(found.start, found.end, found.message);
     reporter.unless(declared_elsewhere("Dictionary"));
-    if found.concatenates {
-        reporter.unless(Query::Either(Box::new(Query::Global("+".to_string())), Box::new(Query::DeclaresMember("+"))));
+    if let Some(query) = found.unless {
+        reporter.unless(query);
     }
 }
 
@@ -186,7 +186,27 @@ fn literal_default(file: &SourceFile, node: usize) -> bool {
     reason = "`[K: V]`, `Name<…>` and `String` are Swift's spellings of the standard library's value collections"
 )]
 fn value_semantic_value(dictionary: &str) -> bool {
-    let value = if let Some(inner) = dictionary.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+    written_value(dictionary).is_some_and(|value| {
+        !value.ends_with(['?', '!'])
+            && (value.starts_with('[')
+                || value == "String"
+                || ["Array<", "Set<", "Dictionary<", "ContiguousArray<"].iter().any(|prefix| value.starts_with(prefix)))
+    })
+}
+
+fn value_nominal(file: &SourceFile, base: usize) -> Option<&str> {
+    annotation(file, base)
+        .or_else(|| constructed_collection(file, base))
+        .and_then(written_value)
+        .and_then(written_nominal)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`[K: V]` and `Dictionary<K, V>` are Swift's spellings of a dictionary type"
+)]
+fn written_value(dictionary: &str) -> Option<&str> {
+    if let Some(inner) = dictionary.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
         let mut depth = 0usize;
         let colon = inner.char_indices().find(|&(_, c)| {
             match c {
@@ -210,13 +230,7 @@ fn value_semantic_value(dictionary: &str) -> bool {
         comma.map(|(at, _)| inner[at + 1..].trim())
     } else {
         None
-    };
-    value.is_some_and(|value| {
-        !value.ends_with(['?', '!'])
-            && (value.starts_with('[')
-                || value == "String"
-                || ["Array<", "Set<", "Dictionary<", "ContiguousArray<"].iter().any(|prefix| value.starts_with(prefix)))
-    })
+    }
 }
 
 fn known_dictionary(file: &SourceFile, base: usize, need_value_type: bool) -> bool {
@@ -370,7 +384,7 @@ fn binding<'a>(
         message: format!(
             "Mutate `{name}` in place through `{suggestion}`; reading the value into a variable and writing it back copies the whole value on every update."
         ),
-        concatenates: false,
+        unless: None,
     })
 }
 
@@ -387,6 +401,8 @@ fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
     (node_text(file, operator).trim() == "??" && literal_default(file, default) && same_code(file, read, target))
         .then_some(())?;
     known_dictionary(file, base, false).then_some(())?;
+    let value = value_nominal(file, base);
+    (!plus_overloaded_here(file, value)).then_some(())?;
     let (start, end) = node_range(file, statement);
     let dictionary = node_text(file, base).trim();
     Some(Found {
@@ -397,7 +413,7 @@ fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
             node_text(file, key).trim(),
             node_text(file, default).trim()
         ),
-        concatenates: true,
+        unless: Some(Query::PlusOverloaded(value.map(str::to_string))),
     })
 }
 
@@ -688,6 +704,22 @@ mod tests {
             ("let s = \"d[k] = (d[k] ?? []) + [x]\"", 0),
         ] {
             assert_eq!(findings(&body(&format!("  {statement}"))).len(), expected, "{statement}");
+        }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAPlusOverload_FollowsTheValueType() {
+        let shape = "func f(_ d: inout [String: [Int]], _ k: String, _ x: Int) {\n  d[k] = (d[k] ?? []) + [x]\n}\n";
+        for (operator, expected) in [
+            ("func + (lhs: [Int], rhs: [Int]) -> [Int] { lhs }\n", 0),
+            ("extension Array {\n  static func + (lhs: Self, rhs: Self) -> Self { lhs }\n}\n", 0),
+            ("func + <T>(lhs: T, rhs: T) -> T { lhs }\n", 0),
+            ("struct Path {\n  static func + (a: Path, b: Path) -> Path { a }\n}\n", 1),
+            ("func + (lhs: String, rhs: Int) -> String { lhs }\n", 1),
+        ] {
+            assert_eq!(findings(&format!("{operator}{shape}")).len(), expected, "{operator}");
+            let found = crate::module::settled(DictionaryDefaultSubscript, &[shape, operator]);
+            assert_eq!(found[0].len(), expected, "another file: {operator}");
         }
     }
 

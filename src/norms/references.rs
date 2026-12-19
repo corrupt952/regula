@@ -21,6 +21,147 @@ pub(super) fn declared_elsewhere(name: &str) -> crate::module::Query {
     Query::Either(Box::new(Query::DeclaresType(name.to_string())), Box::new(Query::Global(name.to_string())))
 }
 
+pub(crate) const RECEIVER_PROTOCOLS: &[&str] = &[
+    "Sequence",
+    "Collection",
+    "BidirectionalCollection",
+    "RandomAccessCollection",
+    "MutableCollection",
+    "RangeReplaceableCollection",
+    "StringProtocol",
+    "Equatable",
+    "Hashable",
+    "Comparable",
+    "Codable",
+    "Encodable",
+    "Decodable",
+    "Sendable",
+    "Copyable",
+    "Escapable",
+    "CustomStringConvertible",
+    "CustomDebugStringConvertible",
+    "CustomReflectable",
+    "LosslessStringConvertible",
+    "TextOutputStream",
+    "TextOutputStreamable",
+    "ExpressibleByStringLiteral",
+    "ExpressibleByStringInterpolation",
+    "ExpressibleByExtendedGraphemeClusterLiteral",
+    "ExpressibleByUnicodeScalarLiteral",
+    "ExpressibleByArrayLiteral",
+    "ExpressibleByDictionaryLiteral",
+    "DataProtocol",
+    "MutableDataProtocol",
+    "ContiguousBytes",
+];
+
+pub(crate) enum Operand<'a> {
+    Any,
+    Named(&'a str),
+}
+
+#[expect(clippy::disallowed_methods, reason = "`@` opens a Swift attribute")]
+pub(crate) fn plus_operand(file: &SourceFile, index: usize) -> Option<Operand<'_>> {
+    let decl = &file.decls[index];
+    (decl.kind == DeclKind::Func && matches!(decl.name.as_deref(), Some("+" | "+="))).then_some(())?;
+    let name = decl.name_token?;
+    let end = decl.body.map_or(decl.last, |(open, _)| open);
+    let tokens: Vec<&str> = file.code_between(name + 1, end).map(|token| file.token_text(token)).collect();
+    let mut generics = Vec::new();
+    let mut at = 0;
+    if tokens.first() == Some(&"<") {
+        let mut depth = 0usize;
+        for (position, &text) in tokens.iter().enumerate() {
+            match text {
+                "<" | "(" | "[" => depth += 1,
+                ">" | ")" | "]" => depth = depth.saturating_sub(1),
+                _ if depth == 1 && matches!(tokens[position - 1], "<" | ",") => generics.push(text),
+                _ => {}
+            }
+            if depth == 0 {
+                at = position + 1;
+                break;
+            }
+        }
+    }
+    (tokens.get(at) == Some(&"(")).then_some(())?;
+    let mut depth = 0usize;
+    let first: Vec<&str> = tokens[at + 1..]
+        .iter()
+        .copied()
+        .take_while(|&text| match text {
+            "(" | "[" | "<" => {
+                depth += 1;
+                true
+            }
+            ")" | "]" | ">" if depth > 0 => {
+                depth -= 1;
+                true
+            }
+            ")" | "]" | ">" | "," => depth > 0,
+            _ => true,
+        })
+        .collect();
+    let colon = first.iter().position(|&text| text == ":")?;
+    let mut written = &first[colon + 1..];
+    loop {
+        written = match written {
+            ["@", _, rest @ ..] => rest,
+            [attribute, rest @ ..] if attribute.starts_with('@') => rest,
+            ["inout" | "borrowing" | "consuming" | "sending" | "__owned" | "__shared", rest @ ..] => rest,
+            _ => break,
+        };
+    }
+    match written {
+        ["some" | "any", ..] => Some(Operand::Any),
+        ["[", inner @ ..] => {
+            let mut depth = 0usize;
+            let keyed = inner.iter().any(|&text| {
+                match text {
+                    "[" | "(" | "<" => depth += 1,
+                    "]" | ")" | ">" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                depth == 0 && text == ":"
+            });
+            Some(Operand::Named(if keyed { "Dictionary" } else { "Array" }))
+        }
+        [first, rest @ ..] if *first != "(" => {
+            let (mut name, mut rest) = (*first, rest);
+            while let [".", next, tail @ ..] = rest {
+                (name, rest) = (*next, tail);
+            }
+            if generics.contains(&name) {
+                return Some(Operand::Any);
+            }
+            if name != "Self" {
+                return Some(Operand::Named(bare(name)));
+            }
+            let owner = &file.decls[decl.parent?];
+            match owner.kind {
+                DeclKind::Protocol => Some(Operand::Any),
+                kind if kind.is_type() || kind == DeclKind::Extension => {
+                    let owner = owner.name.as_deref()?;
+                    Some(Operand::Named(bare(owner.rsplit('.').next().unwrap_or(owner).trim())))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn plus_overloaded_here(file: &SourceFile, ty: Option<&str>) -> bool {
+    (0..file.decls.len()).filter_map(|index| plus_operand(file, index)).any(|operand| match (operand, ty) {
+        (Operand::Any, _) | (_, None) => true,
+        (Operand::Named(name), Some(ty)) => {
+            name == ty
+                || RECEIVER_PROTOCOLS.contains(&name)
+                || file.decls.iter().any(|decl| decl.kind == DeclKind::Protocol && decl.name.as_deref() == Some(name))
+        }
+    })
+}
+
 pub(super) fn annotation(file: &SourceFile, node: usize) -> Option<&str> {
     match origin(file, node)?.0 {
         Origin::Parameter(parameter) => Some(parameter_annotation(file, parameter)?.1),

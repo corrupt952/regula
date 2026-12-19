@@ -57,6 +57,7 @@ pub(crate) enum Query {
     Protocol(String),
     OverriddenBelow(String, String),
     DeclaresMember(&'static str),
+    PlusOverloaded(Option<String>),
     NotReturningBool(u64),
     NotIntegerConstants(Vec<u64>),
     Written(String),
