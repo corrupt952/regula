@@ -1,4 +1,4 @@
-use super::nodes::{bare, node_range, node_text};
+use super::nodes::{bare, closure_parameters, node_code, node_range, node_text};
 use super::types::Types;
 use crate::syntax::{Context, DeclKind, NodeKind, SourceFile};
 
@@ -14,6 +14,213 @@ pub(super) fn reference(file: &SourceFile, node: usize) -> Option<(&str, usize)>
         Origin::Declared(declared, name) => declared_type(file, declared, name)?,
     };
     (!declares_type(file, nominal)).then_some((nominal, declared_at))
+}
+
+pub(super) enum Resolved<'a> {
+    Here(&'a str, usize),
+    Elsewhere(usize, Lookup),
+}
+
+pub(super) enum Lookup {
+    Member(String, Vec<String>),
+    Call { name: String, function: bool, owner: Option<String> },
+}
+
+impl Lookup {
+    pub(super) fn unless_other_than(&self, wanted: &[&str]) -> crate::module::Query {
+        use crate::module::Query;
+        let wanted: Vec<String> = wanted.iter().map(|name| (*name).to_string()).collect();
+        let resolved = match self {
+            Self::Member(owner, steps) => Query::MemberNominal(owner.clone(), steps.clone(), wanted),
+            Self::Call { name, function, owner } => {
+                let function = function.then(|| Query::ReturnNominal(name.clone(), wanted.clone()));
+                let method = owner
+                    .as_ref()
+                    .map(|owner| Query::MemberNominal(owner.clone(), vec![format!("{name}()")], wanted.clone()));
+                match (function, method) {
+                    (Some(function), Some(method)) => Query::Either(Box::new(function), Box::new(method)),
+                    (Some(query), None) | (None, Some(query)) => query,
+                    (None, None) => Query::MemberNominal(String::new(), Vec::new(), wanted),
+                }
+            }
+        };
+        Query::Not(Box::new(resolved))
+    }
+}
+
+pub(super) fn declared_elsewhere_any(names: &[&str]) -> crate::module::Query {
+    names
+        .iter()
+        .map(|name| declared_elsewhere(name))
+        .reduce(|first, second| crate::module::Query::Either(Box::new(first), Box::new(second)))
+        .unwrap_or_else(|| declared_elsewhere(""))
+}
+
+pub(crate) fn property_nominal<'a>(file: &'a SourceFile, index: usize, name: &str) -> Option<&'a str> {
+    file.types().declared_nominal(index, bare(name))
+}
+
+pub(super) fn resolve<'a>(file: &'a SourceFile, node: usize, wanted: &[&str]) -> Option<Resolved<'a>> {
+    match reference(file, node) {
+        Some((nominal, declared_at)) if wanted.contains(&nominal) => Some(Resolved::Here(nominal, declared_at)),
+        Some((_, declared_at)) => call_lookup(file, node).map(|lookup| Resolved::Elsewhere(declared_at, lookup)),
+        None => elsewhere(file, node).filter(|found| match found {
+            Resolved::Here(nominal, _) => wanted.contains(nominal),
+            Resolved::Elsewhere(..) => true,
+        }),
+    }
+}
+
+fn call_lookup(file: &SourceFile, node: usize) -> Option<Lookup> {
+    let syntax = &file.syntax;
+    let Origin::Declared(declared, name) = origin(file, node)?.0 else { return None };
+    let bound = Types::bound_named(file, declared, name)?;
+    let call = bound.value.filter(|_| bound.annotation.is_none())?;
+    (syntax.kind(call) == NodeKind::FunctionCallExpr).then_some(())?;
+    let callee = syntax.children(call).first()?;
+    let owner = owner_path(file, node_range(file, node).0);
+    match syntax.kind(callee) {
+        NodeKind::DeclReferenceExpr if generic_name(file, callee).is_none() => {
+            Some(Lookup::Call { name: bare(node_text(file, callee).trim()).to_string(), function: true, owner })
+        }
+        NodeKind::MemberAccessExpr => {
+            let base = syntax.children(callee).first()?;
+            let on_self = syntax.kind(base) == NodeKind::DeclReferenceExpr && node_text(file, base).trim() == "self";
+            let name = node_text(file, callee).rsplit('.').next()?.trim();
+            (on_self && owner.is_some()).then(|| Lookup::Call { name: bare(name).to_string(), function: false, owner })
+        }
+        _ => None,
+    }
+}
+
+fn elsewhere(file: &SourceFile, node: usize) -> Option<Resolved<'_>> {
+    let syntax = &file.syntax;
+    let at = node_range(file, node).0;
+    let bindings = file.bindings();
+    match syntax.kind(node) {
+        NodeKind::DeclReferenceExpr => {
+            let name = bare(node_text(file, node).trim());
+            if bindings.parameter_of(name, at).is_some() || bindings.declared_by(name, at).is_some() {
+                return None;
+            }
+            if bindings.hides(name, at) {
+                return closure_parameter(file, node, name);
+            }
+            let owner = owner_path(file, at)?;
+            Some(Resolved::Elsewhere(0, Lookup::Member(owner, vec![name.to_string()])))
+        }
+        NodeKind::MemberAccessExpr => {
+            let mut base = node;
+            while syntax.kind(base) == NodeKind::MemberAccessExpr {
+                base = syntax.children(base).first()?;
+            }
+            (syntax.kind(base) == NodeKind::DeclReferenceExpr).then_some(())?;
+            let base_text = node_text(file, base).trim();
+            let steps: Vec<String> = file.text[node_range(file, base).1..node_range(file, node).1]
+                .split('.')
+                .skip(1)
+                .map(|step| bare(step.trim()).to_string())
+                .collect();
+            let plain = |step: &String| !step.is_empty() && step.chars().all(|c| c.is_alphanumeric() || c == '_');
+            if steps.is_empty() || !steps.iter().all(plain) {
+                return None;
+            }
+            let owner =
+                if base_text == "self" { owner_path(file, at)? } else { file.types().nominal(base)?.to_string() };
+            Some(Resolved::Elsewhere(0, Lookup::Member(owner, steps)))
+        }
+        _ => None,
+    }
+}
+
+fn closure_parameter<'a>(file: &'a SourceFile, node: usize, name: &str) -> Option<Resolved<'a>> {
+    let syntax = &file.syntax;
+    let (closure, position) = syntax.ancestors(node).find_map(|ancestor| {
+        (syntax.kind(ancestor) == NodeKind::ClosureExpr).then_some(())?;
+        let clause = syntax.of_kind_within(NodeKind::ClosureParameterClause, ancestor).find(|&clause| {
+            syntax.ancestors(clause).find(|&outer| syntax.kind(outer) == NodeKind::ClosureExpr) == Some(ancestor)
+        })?;
+        let names = closure_parameters(file, clause);
+        let position = names.iter().position(|&token| bare(file.token_text(token)) == name)?;
+        Some((ancestor, (clause, names, position)))
+    })?;
+    let (clause, names, position) = position;
+    let declared_at = node_range(file, closure).0;
+    if let Some(nominal) = annotated_closure_parameter(file, clause, &names, position) {
+        return Some(Resolved::Here(nominal, declared_at));
+    }
+    (position == 0).then_some(())?;
+    let seed = reduce_seed(file, closure)?;
+    Some(Resolved::Here(seed_nominal(file, seed)?, declared_at))
+}
+
+fn annotated_closure_parameter<'a>(
+    file: &'a SourceFile,
+    clause: usize,
+    names: &[usize],
+    position: usize,
+) -> Option<&'a str> {
+    let tokens = node_code(file, clause);
+    let at = tokens.iter().position(|&token| token == names[position])?;
+    (tokens.get(at + 1).map(|&token| file.token_text(token)) == Some(":")).then_some(())?;
+    let mut depth = 0usize;
+    let mut written: Vec<usize> = Vec::new();
+    for &token in &tokens[at + 2..] {
+        match file.token_text(token) {
+            "(" | "[" | "<" => depth += 1,
+            ")" | "]" | ">" if depth > 0 => depth -= 1,
+            ")" | "," => break,
+            _ => {}
+        }
+        written.push(token);
+    }
+    if written.first().is_some_and(|&token| file.token_text(token) == "inout") {
+        written.remove(0);
+    }
+    let (first, last) = (*written.first()?, *written.last()?);
+    super::types::written_nominal(&file.text[file.tokens[first].start()..file.tokens[last].end()])
+}
+
+fn reduce_seed(file: &SourceFile, closure: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let mut parent = syntax.parent(closure)?;
+    if syntax.kind(parent) == NodeKind::LabeledExpr {
+        parent = syntax.parent(parent)?;
+    }
+    if syntax.kind(parent) == NodeKind::ArgumentList {
+        parent = syntax.parent(parent)?;
+    }
+    (syntax.kind(parent) == NodeKind::FunctionCallExpr).then_some(())?;
+    let callee = syntax.children(parent).first()?;
+    (syntax.kind(callee) == NodeKind::MemberAccessExpr
+        && node_text(file, callee).rsplit('.').next().map(str::trim) == Some("reduce"))
+    .then_some(())?;
+    syntax
+        .children(parent)
+        .into_iter()
+        .filter(|&part| syntax.kind(part) == NodeKind::ArgumentList)
+        .flat_map(|list| syntax.children(list))
+        .filter(|&argument| syntax.kind(argument) == NodeKind::LabeledExpr)
+        .find_map(|argument| {
+            let value = syntax.children(argument).last()?;
+            let (from, to) = (syntax.nodes[argument].start as usize, syntax.nodes[value].start as usize);
+            (file.text[from..to].split(':').next()?.trim() == "into").then_some(value)
+        })
+}
+
+fn seed_nominal(file: &SourceFile, seed: usize) -> Option<&str> {
+    let syntax = &file.syntax;
+    if syntax.kind(seed) != NodeKind::FunctionCallExpr {
+        return file.types().nominal(seed);
+    }
+    let callee = syntax.children(seed).first()?;
+    match syntax.kind(callee) {
+        NodeKind::CollectionExpr => file.types().nominal(callee),
+        NodeKind::DeclReferenceExpr => {
+            Some(generic_name(file, callee).unwrap_or_else(|| bare(node_text(file, callee).trim())))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn declared_elsewhere(name: &str) -> crate::module::Query {

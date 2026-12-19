@@ -75,6 +75,8 @@ pub(crate) enum Query {
         if_unknown: Option<Box<Query>>,
     },
     ReturnsType(String, Vec<String>),
+    MemberNominal(String, Vec<String>, Vec<String>),
+    ReturnNominal(String, Vec<String>),
     WithMemberTypes(std::sync::Arc<MemberTypeBatch>, Box<Query>),
     AliasMember(String, String),
     GlobalActor(String),

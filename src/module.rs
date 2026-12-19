@@ -81,7 +81,8 @@ impl ScanNeeds {
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
     pub(crate) const CHANGES: Self = Self(1 << 6);
-    pub(crate) const ALL: Self = Self((1 << 7) - 1);
+    pub(crate) const NOMINALS: Self = Self(1 << 7);
+    pub(crate) const ALL: Self = Self(u8::MAX);
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -872,6 +873,10 @@ fn written_as(pairs: &[(u64, u64)], key: u64, written: &[String]) -> Option<bool
 }
 
 fn return_type<'a>(file: &'a SourceFile, decl: &crate::syntax::Decl, buffer: &'a mut String) -> Option<&'a str> {
+    type_name(return_written(file, decl, buffer))
+}
+
+fn return_written<'a>(file: &'a SourceFile, decl: &crate::syntax::Decl, buffer: &'a mut String) -> &'a str {
     let end = decl.body.map_or(decl.last + 1, |(open, _)| open);
     let mut depth = 0usize;
     let mut returning = false;
@@ -900,10 +905,10 @@ fn return_type<'a>(file: &'a SourceFile, decl: &crate::syntax::Decl, buffer: &'a
     }
     let last = &file.text[span];
     if buffer.is_empty() {
-        type_name(last)
+        last
     } else {
         buffer.push_str(last);
-        type_name(buffer)
+        buffer
     }
 }
 
@@ -1352,6 +1357,14 @@ fn member_key(owner: u64, member: &str) -> u64 {
     record(fold(fold(owner, "\0"), member), || format!("{}\0{member}", text_of(owner)))
 }
 
+fn nominal_member_key(owner: u64, member: &str) -> u64 {
+    member_key(owner, &format!("{member}:nominal"))
+}
+
+fn nominal_returns_key(function: &str) -> u64 {
+    name_key(&format!("{function}():nominal"))
+}
+
 pub(crate) fn static_member_key(owner: &str, member: &str) -> u64 {
     member_key(qualified_key(owner), member)
 }
@@ -1669,6 +1682,7 @@ impl Declared {
         let delegates = needs.has(ScanNeeds::DELEGATES);
         let closures = needs.has(ScanNeeds::CLOSURES);
         let type_shapes = needs.has(ScanNeeds::TYPE_SHAPES);
+        let nominals = needs.has(ScanNeeds::NOMINALS);
         let references = needs.has(ScanNeeds::TEST_REFERENCES);
         if needs.has(ScanNeeds::ENVIRONMENT) {
             collect_environment_providers(file, &mut declared);
@@ -1928,6 +1942,31 @@ impl Declared {
                 let ty = name_key(written);
                 for name in decl.names.iter().chain(decl.name.as_ref()) {
                     scratch.stored_types.push((member_key(owner, name), ty));
+                }
+            }
+            if nominals
+                && decl.kind.is_property()
+                && decl.context == Context::TypeBody
+                && let Some(owner) = outer
+            {
+                for name in decl.names.iter().chain(decl.name.as_ref()) {
+                    if let Some(nominal) = crate::norms::property_nominal(file, index, name) {
+                        scratch.stored_types.push((nominal_member_key(owner, name), name_key(nominal)));
+                    }
+                }
+            }
+            if nominals
+                && decl.kind == DeclKind::Func
+                && let Some((name, _)) = function
+                && let Some(nominal) = crate::norms::written_nominal(return_written(file, decl, &mut return_buffer))
+            {
+                let nominal = name_key(nominal);
+                match (decl.context, outer) {
+                    (Context::TypeBody, Some(owner)) => {
+                        scratch.stored_types.push((nominal_member_key(owner, &format!("{name}()")), nominal));
+                    }
+                    (Context::File, _) => scratch.returns.push((nominal_returns_key(name), nominal)),
+                    _ => {}
                 }
             }
             if let Some((_, key)) = function {
@@ -2914,6 +2953,23 @@ impl Index {
         }
     }
 
+    fn member_nominal(&self, owner: &str, steps: &[String], written: &[String]) -> bool {
+        let Some((last, through)) = steps.split_last() else { return false };
+        let mut owner = qualified_key(owner);
+        for step in through {
+            let key = nominal_member_key(owner, step);
+            let first = self.stored_types.partition_point(|&(other, _)| other < key);
+            let mut types =
+                self.stored_types[first..].iter().take_while(|&&(other, _)| other == key).map(|&(_, ty)| ty);
+            let Some(next) = types.next() else { return false };
+            if types.any(|other| other != next) {
+                return false;
+            }
+            owner = next;
+        }
+        written_as(&self.stored_types, nominal_member_key(owner, last), written) == Some(true)
+    }
+
     fn closure_returns_void(&self, name: &str, call: &ClosureOf) -> bool {
         let key = name_key(name) & !SHAPE_FLAGS;
         let mut shapes = 0;
@@ -3577,6 +3633,8 @@ impl Index {
             | Query::ComparesStored(..)
             | Query::CasesWithoutPayload(..)
             | Query::ReturnsType(..)
+            | Query::MemberNominal(..)
+            | Query::ReturnNominal(..)
             | Query::AliasMember(..)
             | Query::GlobalActor(_)
             | Query::KnownAttribute(_)
@@ -4559,6 +4617,10 @@ impl Index {
             }
             Query::ReturnsType(function, written) => {
                 written_as(&self.returns, name_key(function), written) == Some(true)
+            }
+            Query::MemberNominal(owner, steps, written) => self.member_nominal(owner, steps, written),
+            Query::ReturnNominal(function, written) => {
+                written_as(&self.returns, nominal_returns_key(function), written) == Some(true)
             }
             Query::CasesWithoutPayload(name, cases) => {
                 let mut shapes = self.shapes_of(qualified_key(name)).peekable();

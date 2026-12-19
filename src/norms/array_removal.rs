@@ -1,6 +1,6 @@
 use super::control_flow::{Diverging, statements};
 use super::nodes::{bare, node_range, node_text};
-use super::references::{declared_elsewhere, owner_path, reference};
+use super::references::{Resolved, declared_elsewhere, declared_elsewhere_any, owner_path, resolve};
 use super::safety::inside_loop_in_same_scope;
 use super::strings;
 use crate::module::Query;
@@ -8,6 +8,7 @@ use crate::norm::{Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
 
 const FRONT_REMOVALS: &[&str] = &["removeFirst", "remove", "insert"];
+const ARRAYS: &[&str] = &["Array", "ContiguousArray"];
 
 pub(super) struct ArrayRemoveFirstInLoop;
 
@@ -20,6 +21,7 @@ impl Norm for ArrayRemoveFirstInLoop {
             "https://developer.apple.com/documentation/swift/array/removefirst()",
             "https://developer.apple.com/documentation/swift/array/insert(_:at:)",
         ],
+        scan_needs: crate::module::ScanNeeds::NOMINALS,
     }
     fn pending(&self) -> bool {
         true
@@ -38,10 +40,11 @@ impl Norm for ArrayRemoveFirstInLoop {
             if !FRONT_REMOVALS.contains(&method) || !at_front(file, call, method) {
                 continue;
             }
-            let Some((nominal, declared_at)) = reference(file, receiver) else { continue };
-            if !matches!(nominal, "Array" | "ContiguousArray") {
-                continue;
-            }
+            let (declared_at, nominal, lookup) = match resolve(file, receiver, ARRAYS) {
+                Some(Resolved::Here(nominal, declared_at)) => (declared_at, Some(nominal), None),
+                Some(Resolved::Elsewhere(declared_at, lookup)) => (declared_at, None, Some(lookup)),
+                None => continue,
+            };
             if !inside_loop_in_same_scope(file, call) || !loop_outlives(file, call, declared_at) {
                 continue;
             }
@@ -57,7 +60,14 @@ impl Norm for ArrayRemoveFirstInLoop {
                     "`{method}` at the front of an `Array` moves every element; inside a loop it makes the loop O(n^2). Walk an index, reverse the array once and take from the end, or use a `Deque`."
                 ),
             );
-            reporter.unless(declared_elsewhere(nominal));
+            match (nominal, lookup) {
+                (Some(nominal), _) => reporter.unless(declared_elsewhere(nominal)),
+                (None, Some(lookup)) => {
+                    reporter.unless(lookup.unless_other_than(ARRAYS));
+                    reporter.unless(declared_elsewhere_any(ARRAYS));
+                }
+                (None, None) => {}
+            }
             if let Exit::Unless(query) = exit {
                 reporter.unless(query);
             }
@@ -235,13 +245,48 @@ fn own_callee(file: &SourceFile, call: usize) -> Option<(&str, bool)> {
 #[expect(clippy::disallowed_methods, reason = "tests derive the expected count from the text of the source they feed")]
 mod tests {
     use super::*;
-    use crate::norm::Severity;
 
     fn count(source: &str) -> usize {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(ArrayRemoveFirstInLoop.id(), Severity::Warning);
-        ArrayRemoveFirstInLoop.check(&file, &Options::default(), &mut reporter).unwrap();
-        reporter.findings.len()
+        crate::module::settled(ArrayRemoveFirstInLoop, &[source]).remove(0).len()
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithAPropertyDeclaredInAnotherFile_Reports() {
+        let declaration = "final class Worker {\n  var queue: [Int] = []\n  var name: String = \"\"\n}\n";
+        let extension = "extension Worker {\n  func run() {\n    while ready {\n      queue.removeFirst()\n      name.removeFirst()\n    }\n  }\n}\n";
+
+        let found = crate::module::settled(ArrayRemoveFirstInLoop, &[declaration, extension]);
+
+        assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithACallResultDeclaredInAnotherFile_Reports() {
+        let declaration = "func makeQueue() -> [Int] { [] }\nfunc makeName() -> String { \"\" }\n";
+        let caller = "func f() {\n  var queue = makeQueue()\n  var name = makeName()\n  while ready {\n    queue.removeFirst()\n    name.removeFirst()\n  }\n}\n";
+
+        let found = crate::module::settled(ArrayRemoveFirstInLoop, &[declaration, caller]);
+
+        assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithAChainOfPropertiesAcrossFiles_Reports() {
+        let inner = "final class Inbox {\n  var queue: [Int] = []\n  var tag: String = \"\"\n}\n";
+        let outer = "final class Worker {\n  var inbox: Inbox = Inbox()\n  func run(_ other: Worker) {\n    while ready {\n      self.inbox.queue.removeFirst()\n      other.inbox.queue.removeFirst()\n      self.inbox.tag.removeFirst()\n    }\n  }\n}\n";
+
+        let found = crate::module::settled(ArrayRemoveFirstInLoop, &[inner, outer]);
+
+        assert_eq!(found[1].len(), 2);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithAClosureParameter_ReportsTheArray() {
+        let caller = "func f(_ items: [Int]) {\n  _ = items.reduce(into: [Int]()) { queue, item in\n    while ready { queue.removeFirst() }\n  }\n  _ = items.reduce(into: \"\") { text, item in\n    while ready { text.removeFirst() }\n  }\n  let drain = { (queue: inout [Int]) in\n    while ready { queue.removeFirst() }\n  }\n}\n";
+
+        let found = crate::module::settled(ArrayRemoveFirstInLoop, &[caller]);
+
+        assert_eq!(found[0].len(), 2);
     }
 
     fn in_loop(body: &str) -> String {
@@ -249,11 +294,8 @@ mod tests {
     }
 
     fn reported(source: &str) -> Vec<(String, String)> {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(ArrayRemoveFirstInLoop.id(), Severity::Warning);
-        ArrayRemoveFirstInLoop.check(&file, &Options::default(), &mut reporter).unwrap();
-        reporter
-            .findings
+        crate::module::settled(ArrayRemoveFirstInLoop, &[source])
+            .remove(0)
             .iter()
             .map(|finding| (source[finding.start..finding.end].to_string(), finding.message.clone()))
             .collect()
@@ -623,7 +665,7 @@ mod tests {
             count(
                 "final class A {\n  var queue: [Int] = []\n  func run(_ b: A) {\n    while ready {\n      b.queue.removeFirst()\n    }\n  }\n}\n"
             ),
-            0
+            1
         );
     }
 

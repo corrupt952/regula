@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::nodes::{bare, code_in, node_range, node_text};
-use super::references::{declaration, declared_elsewhere, reference};
+use super::references::{Resolved, declaration, declared_elsewhere, declared_elsewhere_any, resolve};
 use super::safety::{inside_loop_in_same_scope, is_iterated_sequence};
 use super::strings;
 use crate::module::Query;
@@ -26,6 +26,8 @@ const MUTATING: &[&str] = &[
     "makeContiguousUTF8",
 ];
 
+const STRINGS: &[&str] = &["String", "Substring"];
+
 pub(super) struct StringCountInLoop;
 
 impl Norm for StringCountInLoop {
@@ -34,7 +36,7 @@ impl Norm for StringCountInLoop {
         group: Safety,
         description: "Read `String.count` once before the loop instead of in its condition or body when the loop does not change the string; `count` walks every character, so each read is O(n)",
         references: &["https://developer.apple.com/documentation/swift/string/count"],
-        scan_needs: crate::module::ScanNeeds::CHANGES,
+        scan_needs: crate::module::ScanNeeds::CHANGES.with(crate::module::ScanNeeds::NOMINALS),
     }
     fn pending(&self) -> bool {
         true
@@ -52,8 +54,12 @@ impl Norm for StringCountInLoop {
             if syntax.parent(access).is_some_and(|parent| syntax.kind(parent) == NodeKind::FunctionCallExpr) {
                 continue;
             }
-            let Some((nominal, declared_at)) = reference(file, receiver) else { continue };
-            if !matches!(nominal, "String" | "Substring") || !inside_loop_in_same_scope(file, access) {
+            let (declared_at, nominal, lookup) = match resolve(file, receiver, STRINGS) {
+                Some(Resolved::Here(nominal, declared_at)) => (declared_at, Some(nominal), None),
+                Some(Resolved::Elsewhere(declared_at, lookup)) => (declared_at, None, Some(lookup)),
+                None => continue,
+            };
+            if !inside_loop_in_same_scope(file, access) {
                 continue;
             }
             let Some(inner) = innermost_loop(file, access) else { continue };
@@ -76,7 +82,14 @@ impl Norm for StringCountInLoop {
                 end,
                 "`String.count` walks every character; reading it on each pass is O(n) each time. Read it once before the loop.",
             );
-            reporter.unless(declared_elsewhere(nominal));
+            match (nominal, lookup) {
+                (Some(nominal), _) => reporter.unless(declared_elsewhere(nominal)),
+                (None, Some(lookup)) => {
+                    reporter.unless(lookup.unless_other_than(STRINGS));
+                    reporter.unless(declared_elsewhere_any(STRINGS));
+                }
+                (None, None) => {}
+            }
             if shared {
                 let callees = reached.entry(inner).or_insert_with(|| reachable_calls(file, loop_range));
                 if !callees.is_empty() {
@@ -298,13 +311,48 @@ pub(crate) fn callee_name(file: &SourceFile, callee: usize, members: bool) -> Op
 #[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
 mod tests {
     use super::*;
-    use crate::norm::Severity;
 
     fn count(source: &str) -> usize {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(StringCountInLoop.id(), Severity::Warning);
-        StringCountInLoop.check(&file, &Options::default(), &mut reporter).unwrap();
-        reporter.findings.len()
+        crate::module::settled(StringCountInLoop, &[source]).remove(0).len()
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAPropertyDeclaredInAnotherFile_Reports() {
+        let declaration = "final class Page {\n  var text: String = \"\"\n  var rows: [Int] = []\n}\n";
+        let extension = "extension Page {\n  func run() {\n    var i = 0\n    while i < text.count { i += 1 }\n    while i < rows.count { i += 1 }\n  }\n}\n";
+
+        let found = crate::module::settled(StringCountInLoop, &[declaration, extension]);
+
+        assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithACallResultDeclaredInAnotherFile_Reports() {
+        let declaration = "func makeText() -> String { \"\" }\nfunc makeRows() -> [Int] { [] }\n";
+        let caller = "func f() {\n  let text = makeText()\n  let rows = makeRows()\n  var i = 0\n  while i < text.count { i += 1 }\n  while i < rows.count { i += 1 }\n}\n";
+
+        let found = crate::module::settled(StringCountInLoop, &[declaration, caller]);
+
+        assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAChainOfPropertiesAcrossFiles_Reports() {
+        let inner = "final class Page {\n  var text: String = \"\"\n  var rows: [Int] = []\n}\n";
+        let outer = "final class Book {\n  var page: Page = Page()\n  func run() {\n    var i = 0\n    while i < self.page.text.count { i += 1 }\n    while i < self.page.rows.count { i += 1 }\n  }\n}\n";
+
+        let found = crate::module::settled(StringCountInLoop, &[inner, outer]);
+
+        assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAClosureParameter_ReportsTheString() {
+        let caller = "func f(_ lines: [String]) {\n  var i = 0\n  _ = lines.reduce(into: \"\") { text, line in\n    while i < text.count { i += 1 }\n  }\n  _ = lines.reduce(into: [Int]()) { rows, line in\n    while i < rows.count { i += 1 }\n  }\n  let measure = { (note: String) in\n    while i < note.count { i += 1 }\n  }\n}\n";
+
+        let found = crate::module::settled(StringCountInLoop, &[caller]);
+
+        assert_eq!(found[0].len(), 2);
     }
 
     fn in_loop(body: &str) -> String {
@@ -312,11 +360,8 @@ mod tests {
     }
 
     fn reported(source: &str) -> Vec<(String, String)> {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(StringCountInLoop.id(), Severity::Warning);
-        StringCountInLoop.check(&file, &Options::default(), &mut reporter).unwrap();
-        reporter
-            .findings
+        crate::module::settled(StringCountInLoop, &[source])
+            .remove(0)
             .iter()
             .map(|finding| (source[finding.start..finding.end].to_string(), finding.message.clone()))
             .collect()

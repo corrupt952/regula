@@ -198,7 +198,7 @@ fn stdlibNorms_FixWithoutPending_LeavesTheFileAlone() {
 }
 
 #[test]
-fn stdlibNorms_WithTypeFactsInAnotherFile_ReportNothing() {
+fn stdlibNorms_WithTypeFactsInAnotherFile_ReportThePropertiesTheyResolve() {
     let project = Project::new(
         "cross",
         "",
@@ -211,8 +211,13 @@ fn stdlibNorms_WithTypeFactsInAnotherFile_ReportNothing() {
 
     let text = stdout(&project.run(&["check", "--enable-pending"]));
 
-    for id in NORMS {
-        assert_eq!(count(&text, id), 0, "{id}: {text}");
+    for (id, expected) in [
+        ("concatenation-reassignment", 1),
+        ("array-remove-first-in-loop", 1),
+        ("string-count-in-loop", 1),
+        ("dictionary-default-subscript", 0),
+    ] {
+        assert_eq!(count(&text, id), expected, "{id}: {text}");
     }
 }
 

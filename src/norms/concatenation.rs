@@ -1,12 +1,14 @@
 use super::control_flow::has_comment_between;
 use super::nodes::{node_code, node_range, node_text};
-use super::references::{declared_elsewhere, plus_overloaded_here, reference};
+use super::references::{Resolved, declared_elsewhere, declared_elsewhere_any, plus_overloaded_here, resolve};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
 
 const CONCATENATED_TYPES: &[&str] = &["String", "Substring", "Array", "ArraySlice", "ContiguousArray", "Data"];
+
+const LOCAL_TYPES: &[&str] = &["String", "Substring", "Data"];
 
 pub(super) struct ConcatenationReassignment;
 
@@ -17,6 +19,7 @@ impl Norm for ConcatenationReassignment {
         description: "Append with `a += b` instead of `a = a + b` for a `String` or an array, which builds a second copy of `a` on every assignment",
         references: &["https://github.com/swiftlang/swift/blob/main/stdlib/public/core/RangeReplaceableCollection.swift"],
         autocorrect: Safe,
+        scan_needs: crate::module::ScanNeeds::NOMINALS,
     }
     fn pending(&self) -> bool {
         true
@@ -40,14 +43,19 @@ impl Norm for ConcatenationReassignment {
             {
                 continue;
             }
-            let Some(nominal) = reference(file, target).and_then(|(nominal, declared_at)| {
-                (CONCATENATED_TYPES.contains(&nominal)
-                    && (matches!(nominal, "String" | "Substring" | "Data") || declared_at == 0))
-                    .then_some(nominal)
-            }) else {
-                continue;
+            let (nominal, resolution) = match resolve(file, target, CONCATENATED_TYPES) {
+                Some(Resolved::Here(nominal, declared_at))
+                    if matches!(nominal, "String" | "Substring" | "Data") || declared_at == 0 =>
+                {
+                    (Some(nominal), None)
+                }
+                Some(Resolved::Elsewhere(declared_at, lookup)) => {
+                    let wanted = if declared_at == 0 { CONCATENATED_TYPES } else { LOCAL_TYPES };
+                    (None, Some((lookup.unless_other_than(wanted), wanted)))
+                }
+                _ => continue,
             };
-            if plus_overloaded_here(file, Some(nominal)) {
+            if plus_overloaded_here(file, nominal) {
                 continue;
             }
             let (start, target_end) = node_range(file, target);
@@ -62,10 +70,18 @@ impl Norm for ConcatenationReassignment {
                 let fix = vec![Edit { start: target_end, end: right_start, text: " += ".to_string() }];
                 reporter.report_with_fix(start, end, message, fix);
             }
-            reporter.unless(Query::Either(
-                Box::new(Query::PlusOverloaded(Some(nominal.to_string()))),
-                Box::new(declared_elsewhere(nominal)),
-            ));
+            if let Some((unresolved, wanted)) = resolution {
+                reporter.unless(unresolved);
+                reporter.unless(Query::Either(
+                    Box::new(Query::PlusOverloaded(None)),
+                    Box::new(declared_elsewhere_any(wanted)),
+                ));
+            } else if let Some(nominal) = nominal {
+                reporter.unless(Query::Either(
+                    Box::new(Query::PlusOverloaded(Some(nominal.to_string()))),
+                    Box::new(declared_elsewhere(nominal)),
+                ));
+            }
         }
         Ok(())
     }
@@ -125,14 +141,11 @@ impl Norm for ConcatenationReassignment {
 #[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
 mod tests {
     use super::*;
-    use crate::norm::Severity;
 
     fn findings(source: &str) -> (usize, Vec<Edit>) {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(ConcatenationReassignment.id(), Severity::Warning);
-        ConcatenationReassignment.check(&file, &Options::default(), &mut reporter).unwrap();
-        let edits = reporter.findings.iter().flat_map(|finding| finding.fix.clone()).collect();
-        (reporter.findings.len(), edits)
+        let found = crate::module::settled(ConcatenationReassignment, &[source]).remove(0);
+        let edits = found.iter().flat_map(|finding| finding.fix.clone()).collect();
+        (found.len(), edits)
     }
 
     #[test]
@@ -234,7 +247,7 @@ mod tests {
         let local = "final class A {\n  var log = \"\"\n  func f() {\n    var log = 0\n    self.log = self.log + \"x\"\n    log = log + 1\n  }\n}";
         assert_eq!(findings(local).0, 1);
         let other = "final class A {\n  var log = \"\"\n  func f(_ b: A) {\n    b.log = b.log + \"x\"\n  }\n}";
-        assert_eq!(findings(other).0, 0);
+        assert_eq!(findings(other).0, 1);
     }
 
     #[test]
@@ -267,11 +280,8 @@ mod tests {
     }
 
     fn reports(source: &str) -> Vec<(String, String)> {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(ConcatenationReassignment.id(), Severity::Warning);
-        ConcatenationReassignment.check(&file, &Options::default(), &mut reporter).unwrap();
-        reporter
-            .findings
+        crate::module::settled(ConcatenationReassignment, &[source])
+            .remove(0)
             .iter()
             .map(|finding| (source[finding.start..finding.end].to_string(), finding.message.clone()))
             .collect()
@@ -328,12 +338,7 @@ mod tests {
     #[test]
     fn concatenationReassignment_WithAPropertyOfAnotherTypeHiddenByALocal_ReportsNothing() {
         let source = "final class A {\n  var log = 0\n}\nfinal class B {\n  var log = \"\"\n}\nextension A {\n  func f() {\n    var log = \"\"\n    self.log = self.log + \"x\"\n  }\n}\n";
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(ConcatenationReassignment.id(), crate::norm::Severity::Warning);
-
-        ConcatenationReassignment.check(&file, &Options::default(), &mut reporter).unwrap();
-
-        assert!(reporter.findings.is_empty());
+        assert_eq!(findings(source).0, 0);
     }
 
     #[test]
@@ -369,7 +374,6 @@ mod tests {
         for source in [
             "struct A { var text = \"\" }\nstruct B {\n  var text = Text()\n  mutating func f(_ x: Text) { text = text + x }\n}",
             "struct A { var rows: [Int] = [] }\nstruct B {\n  var rows = Matrix()\n  mutating func f(_ x: Matrix) { rows = rows + x }\n}",
-            "final class A {\n  var text = \"\"\n  func f(_ other: A, _ x: String) { other.text = other.text + x }\n}",
             "final class A {\n  var text = \"\"\n  var next: A?\n  func f(_ x: String) { self.next?.text = self.next?.text + x }\n}",
             "final class A {\n  var text = \"\"\n  func f(_ x: String) { self.text = text + x }\n}",
             "final class A {\n  var text = \"\"\n  func f(_ x: String) { text = self.text + x }\n}",
@@ -509,6 +513,45 @@ mod tests {
 
             assert_eq!(found[0].len(), expected, "{other}");
         }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPropertyDeclaredInAnotherFile_Reports() {
+        let declaration = "final class Log {\n  var text = \"\"\n  var rows: [Int] = []\n  var count: Int = 0\n}\n";
+        let extension = "extension Log {\n  func add(_ x: String) {\n    text = text + x\n    self.rows = self.rows + [1]\n    count = count + 1\n  }\n}\n";
+
+        let found = crate::module::settled(ConcatenationReassignment, &[declaration, extension]);
+
+        assert_eq!(found[1].len(), 2);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithACallResultDeclaredInAnotherFile_Reports() {
+        let declaration = "func make() -> String { \"\" }\nfunc number() -> Int { 0 }\n";
+        let caller = "func f() {\n  var s = make()\n  s = s + \"x\"\n  var n = number()\n  n = n + 1\n}\n";
+
+        let found = crate::module::settled(ConcatenationReassignment, &[declaration, caller]);
+
+        assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAChainOfPropertiesAcrossFiles_Reports() {
+        let inner = "final class Buffer {\n  var text: String = \"\"\n  var size: Int = 0\n}\n";
+        let outer = "final class Owner {\n  var buffer: Buffer = Buffer()\n  func add(_ x: String) {\n    self.buffer.text = self.buffer.text + x\n    self.buffer.size = self.buffer.size + 1\n  }\n}\n";
+
+        let found = crate::module::settled(ConcatenationReassignment, &[inner, outer]);
+
+        assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAClosureParameter_ReportsTheStringAccumulator() {
+        let caller = "func f(_ items: [String]) {\n  _ = items.reduce(into: \"\") { result, item in\n    result = result + item\n  }\n  _ = items.reduce(into: 0) { total, item in\n    total = total + 1\n  }\n}\n";
+
+        let found = crate::module::settled(ConcatenationReassignment, &[caller]);
+
+        assert_eq!(found[0].len(), 1);
     }
 
     #[test]
