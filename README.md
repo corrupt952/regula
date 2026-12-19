@@ -31,6 +31,7 @@ regula explain NORM       # what a norm looks for, with examples and its setting
 regula todo               # park the current findings in regula.todo.toml
 regula metrics            # size and complexity of every file, type and function
 regula test               # run each norm's documented examples, Lua norms included
+regula --version          # the installed version
 ```
 
 `regula --help` and `regula COMMAND --help` list every option. The [documentation page](https://corrupt952.github.io/regula/) covers the commands, settings, Lua API, output formats and every norm; `regula docs --out DIR` writes the same page for the installed version.
