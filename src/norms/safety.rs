@@ -549,7 +549,7 @@ fn leaks_error(file: &SourceFile, closure: usize) -> bool {
         })
 }
 
-fn catches_everything(file: &SourceFile, statement: usize) -> bool {
+pub(super) fn catches_everything(file: &SourceFile, statement: usize) -> bool {
     let syntax = &file.syntax;
     syntax.children(statement).into_iter().filter(|&part| syntax.kind(part) == NodeKind::CatchClause).any(|clause| {
         let Some(body) = syntax.children(clause).last().filter(|&part| syntax.kind(part) == NodeKind::CodeBlock) else {

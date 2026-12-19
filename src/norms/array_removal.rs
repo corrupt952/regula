@@ -1,7 +1,7 @@
 use super::control_flow::{Diverging, statements};
-use super::nodes::{bare, node_range, node_text};
+use super::nodes::{bare, code_in, node_range, node_text};
 use super::references::{Resolved, declared_elsewhere, declared_elsewhere_any, owner_path, resolve};
-use super::safety::inside_loop_in_same_scope;
+use super::safety::{catches_everything, inside_loop_in_same_scope};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
@@ -153,21 +153,41 @@ fn loop_outlives(file: &SourceFile, call: usize, declared_at: usize) -> bool {
 fn exits_the_loop(file: &SourceFile, exit: usize) -> bool {
     let syntax = &file.syntax;
     let kind = syntax.kind(exit);
-    if kind == NodeKind::ThrowStmt {
-        return true;
-    }
-    if kind == NodeKind::BreakStmt && file.code_of(exit).len() > 1 {
-        return true;
-    }
+    let target =
+        (kind == NodeKind::BreakStmt).then(|| file.code_of(exit).get(1).map(|&token| file.code_text(token))).flatten();
+    let mut below = exit;
     for ancestor in syntax.ancestors(exit) {
+        if kind == NodeKind::ThrowStmt
+            && syntax.kind(ancestor) == NodeKind::DoStmt
+            && syntax.kind(below) == NodeKind::CodeBlock
+            && catches_everything(file, ancestor)
+        {
+            return false;
+        }
+        if let Some(target) = target
+            && syntax.kind(ancestor) == NodeKind::LabeledStmt
+            && label_name(file, ancestor) == Some(target)
+        {
+            return syntax.children(ancestor).first().is_some_and(|inner| {
+                matches!(syntax.kind(inner), NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt)
+            });
+        }
+        below = ancestor;
         match syntax.kind(ancestor) {
             NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt => return true,
-            NodeKind::SwitchExpr if kind == NodeKind::BreakStmt => return false,
-            NodeKind::ClosureExpr => return false,
+            NodeKind::SwitchExpr if kind == NodeKind::BreakStmt && target.is_none() => return false,
+            NodeKind::ClosureExpr => return kind == NodeKind::ThrowStmt,
             _ => {}
         }
     }
-    false
+    kind == NodeKind::ThrowStmt
+}
+
+fn label_name(file: &SourceFile, labeled: usize) -> Option<&str> {
+    let (start, end) = node_range(file, labeled);
+    let tokens = code_in(file, start, end);
+    let [label, colon, ..] = tokens[..] else { return None };
+    (file.token_text(colon) == ":").then(|| file.token_text(label))
 }
 
 enum Exit {
@@ -518,6 +538,25 @@ mod tests {
         assert_eq!(count(after_other), 1);
         let continued = "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    continue\n  }\n}\n";
         assert_eq!(count(continued), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithAThrowOrBreakThatStaysInsideTheLoop_FollowsWhereItLeads() {
+        for source in [
+            "func f(_ q: inout [Int]) {\n  while !q.isEmpty {\n    do {\n      _ = q.removeFirst()\n      throw Failure()\n    } catch {}\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    do {\n      q.removeFirst()\n      throw Failure()\n    } catch let error {\n      log(error)\n    }\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    inner: switch n {\n    case 1:\n      q.removeFirst()\n      break inner\n    default: break\n    }\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  while ready {\n    block: do {\n      q.removeFirst()\n      break block\n    }\n  }\n}",
+        ] {
+            assert_eq!(count(source), 1, "{source}");
+        }
+        for source in [
+            "func f(_ q: inout [Int]) throws {\n  while ready {\n    do {\n      q.removeFirst()\n      throw Failure()\n    } catch is Other {\n    }\n  }\n}",
+            "func f(_ q: inout [Int]) {\n  outer: while ready {\n    inner: while more {\n      q.removeFirst()\n      break outer\n    }\n  }\n}",
+            "func f(_ q: inout [Int]) throws {\n  while ready {\n    q.removeFirst()\n    throw Failure()\n  }\n}",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
     }
 
     #[test]
