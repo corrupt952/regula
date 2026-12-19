@@ -1361,6 +1361,8 @@ fn nominal_member_key(owner: u64, member: &str) -> u64 {
     member_key(owner, &format!("{member}:nominal"))
 }
 
+const PARENT: &str = "super";
+
 fn nominal_returns_key(function: &str) -> u64 {
     name_key(&format!("{function}():nominal"))
 }
@@ -1942,6 +1944,15 @@ impl Declared {
                 let ty = name_key(written);
                 for name in decl.names.iter().chain(decl.name.as_ref()) {
                     scratch.stored_types.push((member_key(owner, name), ty));
+                }
+            }
+            if nominals
+                && (decl.kind.is_type() || decl.kind == DeclKind::Extension)
+                && let Some(owner) = owner_keys[index]
+                && let Some(clause) = decl.inherits.as_deref()
+            {
+                for parent in inherited(clause) {
+                    scratch.stored_types.push((nominal_member_key(owner, PARENT), name_key(parent)));
                 }
             }
             if nominals
@@ -2957,17 +2968,26 @@ impl Index {
         let Some((last, through)) = steps.split_last() else { return false };
         let mut owner = qualified_key(owner);
         for step in through {
-            let key = nominal_member_key(owner, step);
-            let first = self.stored_types.partition_point(|&(other, _)| other < key);
-            let mut types =
-                self.stored_types[first..].iter().take_while(|&&(other, _)| other == key).map(|&(_, ty)| ty);
-            let Some(next) = types.next() else { return false };
-            if types.any(|other| other != next) {
-                return false;
-            }
+            let Some(next) = self.nominal_of(owner, step, &mut KeySet::default()) else { return false };
             owner = next;
         }
-        written_as(&self.stored_types, nominal_member_key(owner, last), written) == Some(true)
+        self.nominal_of(owner, last, &mut KeySet::default())
+            .is_some_and(|ty| written.iter().any(|name| name_key(name) == ty))
+    }
+
+    fn nominal_of(&self, owner: u64, member: &str, seen: &mut KeySet) -> Option<u64> {
+        if !seen.insert(owner) {
+            return None;
+        }
+        let entries = |key: u64| {
+            let first = self.stored_types.partition_point(|&(other, _)| other < key);
+            self.stored_types[first..].iter().take_while(move |&&(other, _)| other == key).map(|&(_, ty)| ty)
+        };
+        let mut own = entries(nominal_member_key(owner, member));
+        if let Some(ty) = own.next() {
+            return own.all(|other| other == ty).then_some(ty);
+        }
+        entries(nominal_member_key(owner, PARENT)).find_map(|parent| self.nominal_of(parent, member, seen))
     }
 
     fn closure_returns_void(&self, name: &str, call: &ClosureOf) -> bool {

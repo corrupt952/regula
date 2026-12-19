@@ -281,6 +281,16 @@ mod tests {
     }
 
     #[test]
+    fn arrayRemoveFirstInLoop_WithAnInheritedMemberDeclaredInAnotherFile_Reports() {
+        let base = "class Base {\n  var queue: [Int] = []\n}\nprotocol Queued {}\nextension Queued {\n  var backlog: [Int] { get { [] } set {} }\n}\nfinal class Other {}\n";
+        let users = "final class Child: Base {\n  func run() {\n    while ready { queue.removeFirst() }\n    while ready { self.queue.removeFirst() }\n  }\n}\nstruct Item: Queued {\n  mutating func run() {\n    while ready { backlog.removeFirst() }\n  }\n}\nextension Other {\n  func run() {\n    while ready { queue.removeFirst() }\n  }\n}\n";
+
+        let found = crate::module::settled(ArrayRemoveFirstInLoop, &[base, users]);
+
+        assert_eq!(found[1].len(), 3);
+    }
+
+    #[test]
     fn arrayRemoveFirstInLoop_WithAClosureParameter_ReportsTheArray() {
         let caller = "func f(_ items: [Int]) {\n  _ = items.reduce(into: [Int]()) { queue, item in\n    while ready { queue.removeFirst() }\n  }\n  _ = items.reduce(into: \"\") { text, item in\n    while ready { text.removeFirst() }\n  }\n  let drain = { (queue: inout [Int]) in\n    while ready { queue.removeFirst() }\n  }\n}\n";
 

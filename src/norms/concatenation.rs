@@ -555,6 +555,16 @@ mod tests {
     }
 
     #[test]
+    fn concatenationReassignment_WithAnInheritedMemberDeclaredInAnotherFile_Reports() {
+        let base = "class Base {\n  var text = \"\"\n}\nprotocol Tagged {}\nextension Tagged {\n  var tag: String { get { \"\" } set {} }\n}\nfinal class Other {}\n";
+        let users = "final class Child: Base {\n  func add(_ x: String) {\n    text = text + x\n    self.text = self.text + x\n  }\n}\nstruct Item: Tagged {\n  mutating func add(_ x: String) {\n    tag = tag + x\n  }\n}\nextension Other {\n  func add(_ x: String) {\n    text = text + x\n  }\n}\n";
+
+        let found = crate::module::settled(ConcatenationReassignment, &[base, users]);
+
+        assert_eq!(found[1].len(), 3);
+    }
+
+    #[test]
     fn concatenationReassignment_WithFixes_RewritesOnlyTheOperator() {
         for (source, expected) in [
             ("var s = \"\"\ns = s + \"x\"\n", "var s = \"\"\ns += \"x\"\n"),

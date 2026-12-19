@@ -347,6 +347,16 @@ mod tests {
     }
 
     #[test]
+    fn stringCountInLoop_WithAnInheritedMemberDeclaredInAnotherFile_Reports() {
+        let base = "class Base {\n  var text: String = \"\"\n}\nprotocol Titled {}\nextension Titled {\n  var title: String { get { \"\" } set {} }\n}\nfinal class Other {}\n";
+        let users = "final class Child: Base {\n  func run() {\n    var i = 0\n    while i < text.count { i += 1 }\n    while i < self.text.count { i += 1 }\n  }\n}\nstruct Item: Titled {\n  func run() {\n    var i = 0\n    while i < title.count { i += 1 }\n  }\n}\nextension Other {\n  func run() {\n    var i = 0\n    while i < text.count { i += 1 }\n  }\n}\n";
+
+        let found = crate::module::settled(StringCountInLoop, &[base, users]);
+
+        assert_eq!(found[1].len(), 3);
+    }
+
+    #[test]
     fn stringCountInLoop_WithAClosureParameter_ReportsTheString() {
         let caller = "func f(_ lines: [String]) {\n  var i = 0\n  _ = lines.reduce(into: \"\") { text, line in\n    while i < text.count { i += 1 }\n  }\n  _ = lines.reduce(into: [Int]()) { rows, line in\n    while i < rows.count { i += 1 }\n  }\n  let measure = { (note: String) in\n    while i < note.count { i += 1 }\n  }\n}\n";
 
