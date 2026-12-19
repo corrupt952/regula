@@ -15,9 +15,6 @@ impl Norm for ConcatenationReassignment {
         id: "concatenation-reassignment",
         group: Safety,
         description: "Append with `a += b` instead of `a = a + b` for a `String` or an array, which builds a second copy of `a` on every assignment",
-        known_problems: &[
-            "An array, `ArraySlice`, `ContiguousArray` or `Data` is checked only when it is declared at file scope or as a property; a local array or an `inout` parameter is not reported.",
-        ],
         references: &["https://github.com/swiftlang/swift/blob/main/stdlib/public/core/RangeReplaceableCollection.swift"],
         autocorrect: Safe,
     }
@@ -46,7 +43,7 @@ impl Norm for ConcatenationReassignment {
             }
             let Some(nominal) = reference(file, target).and_then(|(nominal, declared_at)| {
                 (CONCATENATED_TYPES.contains(&nominal)
-                    && (matches!(nominal, "String" | "Substring") || declared_at == 0))
+                    && (matches!(nominal, "String" | "Substring" | "Data") || declared_at == 0))
                     .then_some(nominal)
             }) else {
                 continue;
@@ -77,7 +74,7 @@ impl Norm for ConcatenationReassignment {
                 "var s = \"\"\nlet t = \"x\"\ns = t + s",
                 "var s = \"\"\ns = s + \"a\" + \"b\"",
                 "func f(_ more: [Int]) {\n  var items: [Int] = []\n  items = items + more\n}",
-                "func f(_ more: Data) {\n  var bytes = Data()\n  bytes = bytes + more\n}",
+                "func f(_ rows: inout [Int], _ more: [Int]) {\n  rows = rows + more\n}",
                 "var n = 0\nn = n + 1",
                 "var d: Double = 0\nd = d + 1.5",
                 "var unknown = make()\nunknown = unknown + other",
@@ -101,6 +98,8 @@ impl Norm for ConcatenationReassignment {
                 "func add(_ log: inout String, _ line: String) {\n  log = log + line\n}",
                 "var data = Data()\ndata = data + chunk",
                 "var path: Substring = \"\"\npath = path + tail",
+                "func f(_ more: Data) {\n  var bytes = Data()\n  bytes = bytes + more\n}",
+                "func f(_ bytes: inout Data, _ more: Data) {\n  bytes = bytes + more\n}",
             ]),
             fixed: vec![
                 ("var s = \"\"\ns = s + \"x\"\n".to_string(), "var s = \"\"\ns += \"x\"\n".to_string()),
@@ -158,6 +157,25 @@ mod tests {
             findings("final class A {\n  var a: [Int] = []\n  func f(_ m: [Int]) {\n    a = a + m\n  }\n}").0,
             1
         );
+    }
+
+    #[test]
+    fn concatenationReassignment_WithALocalOrInoutData_Reports() {
+        for source in [
+            "func f(_ more: Data) {\n  var bytes = Data()\n  bytes = bytes + more\n}",
+            "func f(_ more: Data) {\n  var bytes: Data = Data()\n  for _ in 0..<3 { bytes = bytes + more }\n}",
+            "func f(_ bytes: inout Data, _ more: Data) {\n  bytes = bytes + more\n}",
+        ] {
+            assert_eq!(findings(source).0, 1, "{source}");
+        }
+        for source in [
+            "func f(_ more: [Int]) {\n  var rows: [Int] = []\n  rows = rows + more\n}",
+            "func f(_ rows: inout [Int], _ more: [Int]) {\n  rows = rows + more\n}",
+            "func f(_ rows: inout ContiguousArray<Int>, _ more: [Int]) {\n  rows = rows + more\n}",
+            "func f(_ more: ArraySlice<Int>) {\n  var rows: ArraySlice<Int> = []\n  rows = rows + more\n}",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
     }
 
     #[test]
