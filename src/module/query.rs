@@ -38,6 +38,7 @@ pub(crate) enum Query {
     NotTestCase(String),
     WitnessesOutsideTheRun(String, String, Option<String>),
     ClosureReturnsVoid(String, ClosureOf),
+    ViewBuilderClosure(String, Option<String>),
     Conforms(String, String),
     ConformedMember(String, String),
     WitnessesRequirement(String, String),

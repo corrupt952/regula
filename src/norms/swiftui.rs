@@ -1107,8 +1107,16 @@ fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
                 let owner = closure_owner_call(file, ancestor)?;
                 let callee = syntax.children(owner).first()?;
                 if syntax.kind(callee) == NodeKind::DeclReferenceExpr {
-                    let (_, root) = view_call_among(file, owner, &BUILDER_CONTAINERS)?;
-                    shadows.push(Query::Global(root.to_string()));
+                    let name = unquoted(file.code_text(*file.code_of(callee).last()?));
+                    if !builder_call(file, owner, ancestor, name) {
+                        return None;
+                    }
+                    shadows.push(if SWIFTUI_BUILDER_VIEWS.contains(&name) {
+                        Query::Global(name.to_string())
+                    } else {
+                        let label = closure_label(file, ancestor).map(str::to_string);
+                        Query::Not(Box::new(Query::ViewBuilderClosure(name.to_string(), label)))
+                    });
                     continue;
                 }
                 if syntax.kind(callee) != NodeKind::MemberAccessExpr {
@@ -1116,7 +1124,14 @@ fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
                 }
                 let name = unquoted(file.code_text(*file.code_of(callee).last()?));
                 if let Some(callback) = MAIN_CALLBACKS.into_iter().find(|&callback| callback == name) {
-                    return Some(vec![Query::DeclaresMember(callback)]);
+                    shadows.push(Query::DeclaresMember(callback));
+                    return Some(shadows);
+                }
+                if BUILDER_MODIFIERS.contains(&name) {
+                    if deferred_label(closure_label(file, ancestor)) {
+                        return None;
+                    }
+                    continue;
                 }
                 if !SYNCHRONOUS_ITERATORS.contains(&name) {
                     return None;
@@ -1150,30 +1165,95 @@ fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
     })
 }
 
-const BUILDER_CONTAINERS: [&str; 12] = [
+const SWIFTUI_BUILDER_VIEWS: [&str; 24] = [
     "VStack",
     "HStack",
     "ZStack",
     "LazyVStack",
     "LazyHStack",
+    "LazyVGrid",
+    "LazyHGrid",
+    "Grid",
+    "GridRow",
     "List",
     "Form",
     "ScrollView",
     "NavigationStack",
+    "NavigationSplitView",
+    "NavigationLink",
+    "TabView",
     "Group",
     "Section",
     "ForEach",
+    "GeometryReader",
+    "ViewThatFits",
+    "Menu",
+    "Toggle",
+    "Button",
 ];
+const BUILDER_MODIFIERS: [&str; 17] = [
+    "sheet",
+    "fullScreenCover",
+    "popover",
+    "navigationDestination",
+    "overlayPreferenceValue",
+    "backgroundPreferenceValue",
+    "overlay",
+    "background",
+    "safeAreaInset",
+    "mask",
+    "toolbar",
+    "contextMenu",
+    "inspector",
+    "alert",
+    "confirmationDialog",
+    "swipeActions",
+    "searchSuggestions",
+];
+const ACTION_LABELS: [&str; 7] =
+    ["action", "primaryAction", "perform", "onDismiss", "onEditingChanged", "onPresentationChanged", "onCommit"];
+
+fn deferred_label(label: Option<&str>) -> bool {
+    label.is_some_and(|label| ACTION_LABELS.contains(&label))
+}
+
+fn stored_in_local_binding(file: &SourceFile, call: usize) -> bool {
+    let syntax = &file.syntax;
+    let Some(binding) = syntax
+        .ancestors(call)
+        .find(|&ancestor| matches!(syntax.kind(ancestor), NodeKind::Decl(_) | NodeKind::ClosureExpr))
+        .filter(|&ancestor| matches!(syntax.kind(ancestor), NodeKind::Decl(DeclKind::Var | DeclKind::Let)))
+    else {
+        return false;
+    };
+    let span = syntax.nodes[binding];
+    file.decls
+        .iter()
+        .filter(|decl| {
+            let at = file.tokens[decl.keyword].start();
+            span.start as usize <= at && at < span.end as usize
+        })
+        .min_by_key(|decl| file.tokens[decl.keyword].start())
+        .is_some_and(|decl| decl.context == Context::CodeBody)
+}
+
+fn builder_call(file: &SourceFile, owner: usize, closure: usize, name: &str) -> bool {
+    if deferred_label(closure_label(file, closure)) || stored_in_local_binding(file, owner) {
+        return false;
+    }
+    name != "Button" || closure_label(file, closure) == Some("label") || has_argument_label(file, owner, "action")
+}
 
 pub(super) struct SyncReadOnMain;
 
 impl Norm for SyncReadOnMain {
     norm_meta! {
         id: "sync-read-on-main",
+        scan_needs: crate::module::ScanNeeds::CLOSURES,
         group: Concurrency,
         description: "Do not read with `Data(contentsOf:)`, `String(contentsOf:)` or `NSData(contentsOf:)` where the main thread runs it: a `View`'s `init` or `body`, an `.onAppear`, `.onChange` or `.onChanged` closure, a `@MainActor` type or function, `viewDidLoad`, `viewWillAppear`, `tableView(_:cellForRowAt:)` or `collectionView(_:cellForItemAt:)`; the call blocks until the read finishes, and the interface hangs. A read of a URL written as an `http` or `https` literal is reported everywhere. Test files are left out by default",
         known_problems: &[
-            "A read in a closure that is not `.onAppear`, `.onChange`, `.onChanged`, the content of a stack, `List`, `Form`, `Group`, `Section`, `ScrollView` or `ForEach`, or a collection method such as `map` (a `lazy` one is skipped), a read in a helper method that a `View` or a `@MainActor` type's caller runs on the main thread, and a read through a type alias go unreported.",
+            "A read in a closure that is not `.onAppear`, `.onChange`, `.onChanged`, a content closure of a SwiftUI view such as a stack, `Form`, `Group`, `Section`, `ScrollView`, `Menu` or `Button`, the content closure of a project type whose initializer or memberwise `@ViewBuilder` stored property takes it, a content closure of `.overlay`, `.background`, `.toolbar`, `.sheet`, `.contextMenu` or a similar modifier, or a collection method such as `map` (a `lazy` one is skipped), a read in a helper method that a `View` or a `@MainActor` type's caller runs on the main thread, and a read through a type alias go unreported. The `View` protocol is `@MainActor` in the SwiftUICore interface, so a view builder closure runs on the main actor even when it is `@escaping`; a closure of a type from another package or of a type that no file declares with a `@ViewBuilder` parameter is not followed.",
             "A URL that reaches the call through a property, a function result or an interpolated scheme is not followed to its `http` literal.",
             "A read written inside a string interpolation goes unreported, and an extension of a `@MainActor` type is isolated only when the type is declared in the same file.",
         ],
@@ -5435,6 +5515,123 @@ extension Row {
             view_with("VStack {\n      let data = try? Data(contentsOf: fileURL)\n    }")
         );
         assert_eq!(settled(SyncReadOnMain, &[&shadowed, "struct Unrelated {}"])[0].len(), 0);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAReadInAnyViewBuilderClosureOfABody_ReportsTheCall() {
+        let read = "let data = try? Data(contentsOf: fileURL)";
+        for construction in [
+            format!("NavigationSplitView {{\n      {read}\n    }} detail: {{\n      Text(\"x\")\n    }}"),
+            format!("TabView {{\n      {read}\n    }}"),
+            format!("LazyVGrid(columns: columns) {{\n      {read}\n    }}"),
+            format!("Grid {{\n      GridRow {{\n        {read}\n      }}\n    }}"),
+            format!("GeometryReader {{ proxy in\n      {read}\n    }}"),
+            format!("ForEach(items) {{ item in\n      {read}\n    }}"),
+            format!("List(items) {{ item in\n      {read}\n    }}"),
+            format!("Text(\"a\").sheet(isPresented: $shown) {{\n      {read}\n    }}"),
+            format!("Text(\"a\").fullScreenCover(isPresented: $shown) {{\n      {read}\n    }}"),
+            format!("Text(\"a\").popover(isPresented: $shown) {{\n      {read}\n    }}"),
+            format!("Text(\"a\").navigationDestination(for: Int.self) {{ _ in\n      {read}\n    }}"),
+            format!("ViewThatFits {{\n      {read}\n    }}"),
+            format!("Menu {{\n      {read}\n    }} label: {{\n      Text(\"m\")\n    }}"),
+            format!("Section {{\n      Text(\"a\")\n    }} header: {{\n      {read}\n    }}"),
+            format!("Toggle(isOn: $on) {{\n      {read}\n    }}"),
+            format!("NavigationLink {{\n      {read}\n    }} label: {{\n      Text(\"l\")\n    }}"),
+            format!("Button(action: save) {{\n      {read}\n    }}"),
+            format!("Text(\"a\").overlay {{\n      {read}\n    }}"),
+            format!("Text(\"a\").background(alignment: .leading) {{\n      {read}\n    }}"),
+            format!("Text(\"a\").toolbar {{\n      {read}\n    }}"),
+            format!("Text(\"a\").contextMenu {{\n      {read}\n    }}"),
+            format!("Text(\"a\").safeAreaInset(edge: .top, content: {{\n      {read}\n    }})"),
+            format!(
+                "VStack {{\n      Text(\"a\").overlay {{\n        HStack {{\n          {read}\n        }}\n      }}\n    }}"
+            ),
+        ] {
+            let source = view_with(&construction);
+            assert_eq!(read_ranges(&source), ["Data(contentsOf: fileURL)"], "{construction}");
+        }
+        for construction in [
+            format!("Text(\"a\").task {{\n      {read}\n    }}"),
+            format!("Text(\"a\").refreshable {{\n      {read}\n    }}"),
+            format!(
+                "Text(\"a\").sheet(isPresented: $shown, onDismiss: {{\n      {read}\n    }}) {{\n      Text(\"s\")\n    }}"
+            ),
+            format!("Text(\"a\").onReceive(publisher) {{ _ in\n      {read}\n    }}"),
+            format!("Canvas(rendersAsynchronously: true) {{ context, size in\n      {read}\n    }}"),
+            format!("Slider(value: $value, onEditingChanged: {{ _ in\n      {read}\n    }})"),
+            format!("VStack {{\n      let make = Row {{\n        {read}\n      }}\n    }}"),
+            format!("VStack {{\n      Task {{\n        {read}\n      }}\n    }}"),
+            format!("Text(\"a\").onDrag {{\n      {read}\n      return NSItemProvider()\n    }}"),
+        ] {
+            let source = view_with(&construction);
+            assert!(read_ranges(&source).is_empty(), "{construction}");
+        }
+        let outside = format!("import SwiftUI\nfunc build() {{\n  Text(\"a\").overlay {{\n    {read}\n  }}\n}}\n");
+        assert!(read_ranges(&outside).is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAProjectTypeTakingAViewBuilderClosure_ReportsTheCall() {
+        let read = "let data = try? Data(contentsOf: fileURL)";
+        let declaration =
+            "import SwiftUI\nextension Row {\n  init(item: Int, @ViewBuilder content: () -> Text) {}\n}\n";
+        let positional = view_with(&format!("Row(item: 1) {{\n      {read}\n    }}"));
+        assert_eq!(settled(SyncReadOnMain, &[&positional, declaration])[0].len(), 1);
+        let escaping =
+            "import SwiftUI\nextension Row {\n  init(item: Int, @ViewBuilder content: @escaping () -> Text) {}\n}\n";
+        assert_eq!(settled(SyncReadOnMain, &[&positional, escaping])[0].len(), 1);
+        let labeled = view_with(&format!("Row(item: 1, content: {{\n      {read}\n    }})"));
+        assert_eq!(settled(SyncReadOnMain, &[&labeled, declaration])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAProjectTypeTakingAClosureThatIsNotAViewBuilder_ReportsNothing() {
+        let read = "let data = try? Data(contentsOf: fileURL)";
+        let view = view_with(&format!("Row(item: 1) {{\n      {read}\n    }}"));
+        for parameter in ["content: () -> Text", "content: @escaping () -> Text"] {
+            let declaration = format!("import SwiftUI\nextension Row {{\n  init(item: Int, {parameter}) {{}}\n}}\n");
+            assert_eq!(settled(SyncReadOnMain, &[&view, &declaration])[0].len(), 0, "{parameter}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAViewBuilderStoredPropertyOfAProjectType_ReportsTheCall() {
+        let read = "let data = try? Data(contentsOf: fileURL)";
+        for property in ["@ViewBuilder let content: Content", "@ViewBuilder let content: () -> Content"] {
+            let declaration = format!(
+                "import SwiftUI\nstruct Card<Content: View>: View {{\n  {property}\n  var body: some View {{ EmptyView() }}\n}}\n"
+            );
+            let trailing = view_with(&format!("Card {{\n      {read}\n    }}"));
+            assert_eq!(settled(SyncReadOnMain, &[&trailing, &declaration])[0].len(), 1, "{property}");
+            let labeled = view_with(&format!("Card(content: {{\n      {read}\n    }})"));
+            assert_eq!(settled(SyncReadOnMain, &[&labeled, &declaration])[0].len(), 1, "{property}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAPlainStoredPropertyOrAnExplicitInitializer_ReportsNothing() {
+        let read = "let data = try? Data(contentsOf: fileURL)";
+        let trailing = view_with(&format!("Card {{\n      {read}\n    }}"));
+        let labeled = view_with(&format!("Card(content: {{\n      {read}\n    }})"));
+        for body in [
+            "let content: () -> Content",
+            "@ViewBuilder let content: () -> Content\n  init(_ content: @escaping () -> Content) { self.content = content }",
+            "@ViewBuilder let content: Content\n  init(content: () -> Content) { self.content = content() }",
+        ] {
+            let declaration = format!(
+                "import SwiftUI\nstruct Card<Content: View>: View {{\n  {body}\n  var body: some View {{ EmptyView() }}\n}}\n"
+            );
+            for view in [&trailing, &labeled] {
+                assert_eq!(settled(SyncReadOnMain, &[view, &declaration])[0].len(), 0, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithATypeNoFileDeclares_ReportsNothing() {
+        let read = "let data = try? Data(contentsOf: fileURL)";
+        let view = view_with(&format!("Card(item: 1) {{\n      {read}\n    }}"));
+        assert_eq!(settled(SyncReadOnMain, &[&view, "struct Unrelated {}"])[0].len(), 0);
     }
 
     #[test]

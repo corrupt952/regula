@@ -469,6 +469,7 @@ struct ClosureParameter {
     unqualified_void: bool,
     defaulted: bool,
     variadic: bool,
+    view_builder: bool,
 }
 
 impl ClosureParameter {
@@ -515,9 +516,16 @@ impl Signatures {
             let mut after_attributes = 0;
             let mut ty = None;
             let mut defaulted = false;
+            let mut view_builder = false;
             for part in parts {
                 match syntax.kind(part) {
-                    NodeKind::Attribute => after_attributes = after_attributes.max(syntax.nodes[part].end as usize),
+                    NodeKind::Attribute => {
+                        after_attributes = after_attributes.max(syntax.nodes[part].end as usize);
+                        view_builder |= matches!(
+                            file.text[syntax.nodes[part].start as usize..syntax.nodes[part].end as usize].trim(),
+                            "@ViewBuilder" | "@SwiftUI.ViewBuilder"
+                        );
+                    }
                     NodeKind::IdentifierType | NodeKind::MemberType | NodeKind::OptionalType if ty.is_none() => {
                         ty = Some(part);
                     }
@@ -558,9 +566,28 @@ impl Signatures {
                     .map(text)
                     .take_while(|&token| token != "=")
                     .any(|token| matches!(token, "..." | "repeat")),
+                view_builder,
             });
         }
         self.entries.push(ClosureSignature { name, initializer, parameters: first..self.parameters.len() });
+    }
+
+    fn push_memberwise<'a>(&mut self, name: u64, properties: impl Iterator<Item = (&'a str, bool)>) {
+        let first = self.parameters.len();
+        for (label, view_builder) in properties {
+            let start = self.names.len();
+            self.names.push_str(label);
+            let end = self.names.len();
+            self.parameters.push(ClosureParameter {
+                text: [start, end, end],
+                shape: 0,
+                unqualified_void: false,
+                defaulted: false,
+                variadic: false,
+                view_builder,
+            });
+        }
+        self.entries.push(ClosureSignature { name, initializer: true, parameters: first..self.parameters.len() });
     }
 
     fn extend(&mut self, other: Self) {
@@ -1827,6 +1854,29 @@ impl Declared {
                         );
                     }
                 }
+                if decl.kind == DeclKind::Struct
+                    && let Some(name) = decl.name.as_deref()
+                    && !decl.children.iter().any(|&child| file.decls[child].kind == DeclKind::Init)
+                {
+                    let properties: Vec<_> = decl
+                        .children
+                        .iter()
+                        .map(|&child| &file.decls[child])
+                        .filter(|child| {
+                            child.is_stored_instance_property()
+                                && (child.kind != DeclKind::Let || child.value.is_none())
+                        })
+                        .collect();
+                    if properties.iter().any(|property| property.has_attribute("@ViewBuilder")) {
+                        let name = name.split('<').next().unwrap_or(name).rsplit('.').next().unwrap_or(name).trim();
+                        texts.get_or_insert_default().signatures.push_memberwise(
+                            name_key(name) & !SHAPE_FLAGS,
+                            properties.iter().map(|property| {
+                                (property.name.as_deref().unwrap_or("_"), property.has_attribute("@ViewBuilder"))
+                            }),
+                        );
+                    }
+                }
                 if (matches!(decl.kind, DeclKind::Typealias | DeclKind::AssociatedType)
                     || decl.kind.is_type() && decl.parent.is_some())
                     && let Some(name) = &decl.name
@@ -2956,6 +3006,21 @@ impl Index {
         shapes == VOID_CLOSURE
     }
 
+    fn view_builder_closure(&self, name: &str, label: Option<&str>) -> bool {
+        let names = &self.signatures.names;
+        let builds_synchronously = |parameter: &ClosureParameter| parameter.view_builder;
+        self.closure_signatures(name).any(|signature| {
+            let parameters = &self.signatures.parameters[signature.parameters.clone()];
+            signature.initializer
+                && match label {
+                    Some(label) => parameters
+                        .iter()
+                        .any(|parameter| parameter.label(names) == label && builds_synchronously(parameter)),
+                    None => parameters.last().is_some_and(builds_synchronously),
+                }
+        })
+    }
+
     fn match_closure(&self, signature: &ClosureSignature, call: &ClosureOf) -> u64 {
         let parameters = &self.signatures.parameters[signature.parameters.clone()];
         let names = &self.signatures.names;
@@ -3576,6 +3641,7 @@ impl Index {
             Query::AliasOf(name, _) => self.aliases_named(name_key(name)).next().is_some(),
             Query::MacroConforms(..)
             | Query::ClosureReturnsVoid(..)
+            | Query::ViewBuilderClosure(..)
             | Query::KnownType(_)
             | Query::ReferenceType(_)
             | Query::DeclaresMember(_)
@@ -4601,6 +4667,7 @@ impl Index {
                     .any(|&(_, alias, _)| self.has_visible_member(alias, member, target))
             }
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
+            Query::ViewBuilderClosure(name, label) => self.view_builder_closure(name, label.as_deref()),
             Query::GlobalActor(name) => self.global_actor(name_key(name)),
             Query::KnownAttribute(name) => {
                 let key = name_key(name);
