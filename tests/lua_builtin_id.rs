@@ -14,7 +14,7 @@ const COPY: &str = r#"regula.norm {
   autocorrect = "safe",
   options = { word = "string" },
   check = function(file)
-    file:report { start = 0, finish = 0, message = "LUA COPY", fix = { start = 0, finish = 0, text = "// LUA COPY\n" } }
+    file:report { start = 0, finish = 0, message = "LUA COPY", fix = { start = 0, finish = 0, text = "let luaCopy = 0\n" } }
   end,
   examples = { valid = { "let a = 1\n" } },
 }
