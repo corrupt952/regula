@@ -1032,6 +1032,7 @@ struct Texts {
     signatures: Signatures,
     ambiguous_types: Vec<u64>,
     callers: Vec<Box<str>>,
+    synchronous_members: Vec<u64>,
 }
 
 impl Shapes {
@@ -1914,6 +1915,25 @@ impl Declared {
                             function.map_or_else(|| name_key(name), |(_, key)| key) & !SHAPE_FLAGS,
                             decl.kind == DeclKind::Init,
                         );
+                        if decl.kind == DeclKind::Func
+                            && let Some(owner) = decl.parent.and_then(|parent| file.decls[parent].name.as_deref())
+                            && let Some(texts) = texts.as_mut()
+                            && let Some(entry) = texts.signatures.entries.last()
+                        {
+                            let owner = qualified_key(
+                                owner.split('<').next().unwrap_or(owner).rsplit('.').next().unwrap_or(owner).trim(),
+                            );
+                            let parameters = &texts.signatures.parameters[entry.parameters.clone()];
+                            let method = member_key(owner, name);
+                            if parameters.last().is_some_and(|parameter| parameter.synchronous) {
+                                texts.synchronous_members.push(member_key(method, "\0last"));
+                            }
+                            for parameter in parameters.iter().filter(|parameter| parameter.synchronous) {
+                                texts
+                                    .synchronous_members
+                                    .push(member_key(method, parameter.label(&texts.signatures.names)));
+                            }
+                        }
                     }
                 }
                 if decl.kind == DeclKind::Struct
@@ -2652,6 +2672,7 @@ pub(crate) struct Index {
     nested_optional_aliases: Vec<u64>,
     signatures: Signatures,
     ambiguous_overload_types: KeySet,
+    synchronous_members: Vec<u64>,
     task_callers: Vec<Box<str>>,
     obtained: Vec<(u64, u64)>,
     accepts: Vec<(u64, u64)>,
@@ -3360,6 +3381,7 @@ impl Index {
                     index.signatures.extend(texts.signatures);
                     index.ambiguous_overload_types.extend(texts.ambiguous_types);
                     index.task_callers.extend(texts.callers);
+                    index.synchronous_members.extend(texts.synchronous_members);
                 }
             }
             if let Some(attributes) = declared.attributes.take() {
@@ -3471,6 +3493,8 @@ impl Index {
         index.observable_types.dedup();
         index.main_actor_types.sort_unstable();
         index.main_actor_types.dedup();
+        index.synchronous_members.sort_unstable();
+        index.synchronous_members.dedup();
         index.shape_refs.sort_unstable_by_key(|shape| shape.owner);
         index.shape_refs.shrink_to_fit();
         index.shape_words.shrink_to_fit();
@@ -3732,6 +3756,7 @@ impl Index {
             | Query::ClosureReturnsVoid(..)
             | Query::ViewBuilderClosure(..)
             | Query::SynchronousClosure(..)
+            | Query::SynchronousMember(..)
             | Query::KnownType(_)
             | Query::ReferenceType(_)
             | Query::DeclaresMember(_)
@@ -4782,6 +4807,12 @@ impl Index {
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
             Query::ViewBuilderClosure(name, label) => self.view_builder_closure(name, label.as_deref()),
             Query::SynchronousClosure(name, label) => self.synchronous_closure(name, label.as_deref()),
+            Query::SynchronousMember(owner, name, label) => {
+                let method = member_key(qualified_key(owner), name);
+                self.synchronous_members
+                    .binary_search(&member_key(method, label.as_deref().unwrap_or("\0last")))
+                    .is_ok()
+            }
             Query::GlobalActor(name) => self.global_actor(name_key(name)),
             Query::KnownAttribute(name) => {
                 let key = name_key(name);

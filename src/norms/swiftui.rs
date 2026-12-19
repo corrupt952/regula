@@ -1745,6 +1745,16 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     continue;
                 }
                 if !SYNCHRONOUS_ITERATORS.contains(&name)
+                    && let Some(receiver) = super::safety::receiver_type(file, owner)
+                {
+                    shadows.push(Query::Not(Box::new(Query::SynchronousMember(
+                        receiver,
+                        name.to_string(),
+                        closure_label(file, ancestor).map(str::to_string),
+                    ))));
+                    continue;
+                }
+                if !SYNCHRONOUS_ITERATORS.contains(&name)
                     || lazy_receiver(file, callee)
                     || reactive_receiver(file, callee)
                 {
@@ -6661,6 +6671,28 @@ extension Row {
         ] {
             assert_eq!(read_ranges(&body(&call)).len(), 1, "{call}");
         }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithASynchronousClosureOfAnotherTypesMethod_ReportsTheRead() {
+        let loader = |call: &str| {
+            format!(
+                "@MainActor\nfinal class Loader {{\n  let runner = Runner()\n  func load(_ fileURL: URL) {{\n    {call}\n  }}\n}}\n"
+            )
+        };
+        let read = "_ = try? Data(contentsOf: fileURL)";
+        let trailing = loader(&format!("runner.perform {{ {read} }}"));
+        let labelled = loader(&format!("runner.perform(work: {{ {read} }})"));
+        let inline = "struct Runner {\n  func perform(_ work: () -> Void) { work() }\n}\n";
+        let escaping = "struct Runner {\n  func perform(_ work: @escaping () -> Void) {}\n}\n";
+        let other = "struct Runner {}\nstruct Other {\n  func perform(_ work: () -> Void) { work() }\n}\n";
+        let labelled_inline = "struct Runner {\n  func perform(work: () -> Void) { work() }\n}\n";
+        assert_eq!(settled(SyncReadOnMain, &[&trailing, inline])[0].len(), 1);
+        assert!(settled(SyncReadOnMain, &[&trailing, escaping])[0].is_empty());
+        assert!(settled(SyncReadOnMain, &[&trailing, other])[0].is_empty());
+        assert!(settled(SyncReadOnMain, &[&trailing, "struct Unrelated {}"])[0].is_empty());
+        assert_eq!(settled(SyncReadOnMain, &[&labelled, labelled_inline])[0].len(), 1);
+        assert!(settled(SyncReadOnMain, &[&labelled, inline])[0].is_empty());
     }
 
     #[test]

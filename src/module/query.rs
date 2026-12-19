@@ -40,6 +40,7 @@ pub(crate) enum Query {
     ClosureReturnsVoid(String, ClosureOf),
     ViewBuilderClosure(String, Option<String>),
     SynchronousClosure(String, Option<String>),
+    SynchronousMember(String, String, Option<String>),
     Conforms(String, String),
     ConformedMember(String, String),
     WitnessesRequirement(String, String),
