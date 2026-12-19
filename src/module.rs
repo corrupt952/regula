@@ -72,7 +72,7 @@ pub(crate) struct Declared {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ScanNeeds(u8);
+pub(crate) struct ScanNeeds(u16);
 
 impl ScanNeeds {
     pub(crate) const NONE: Self = Self(0);
@@ -83,7 +83,13 @@ impl ScanNeeds {
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
     pub(crate) const CLOSURE_EFFECTS: Self = Self(1 << 6);
-    pub(crate) const ALL: Self = Self((1 << 7) - 1);
+    pub(crate) const ALL: Self = Self::TEST_REFERENCES
+        .with(Self::DELEGATES)
+        .with(Self::ENVIRONMENT)
+        .with(Self::CLOSURES)
+        .with(Self::ORDERED)
+        .with(Self::TYPE_SHAPES)
+        .with(Self::CLOSURE_EFFECTS);
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
