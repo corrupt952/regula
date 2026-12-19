@@ -1195,11 +1195,22 @@ fn property_declaration(file: &SourceFile, closure: usize) -> Option<usize> {
     (member.context == Context::TypeBody).then_some(declaration)
 }
 
+fn closure_signature(closure_text: &str) -> &str {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    closure_text
+        .match_indices("in")
+        .find(|&(at, _)| {
+            !closure_text[..at].chars().next_back().is_some_and(word)
+                && !closure_text[at + "in".len()..].chars().next().is_some_and(word)
+        })
+        .map_or("", |(at, _)| &closure_text[..at])
+}
+
 fn sendable_property_closure(file: &SourceFile, declaration: usize, closure: usize) -> bool {
     let syntax = &file.syntax;
     let (start, closure_start) = (syntax.nodes[declaration].start as usize, syntax.nodes[closure].start as usize);
     let closure_text = node_text(file, closure);
-    let signature = closure_text.split_once(" in ").map_or("", |(head, _)| head);
+    let signature = closure_signature(closure_text);
     [&file.text[start..closure_start], signature].into_iter().any(|text| {
         ["Sendable", "nonisolated", "@concurrent"].into_iter().any(|word| text.match_indices(word).next().is_some())
     })
@@ -6235,6 +6246,21 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithASendableClosureSignatureEndingTheLine_ReportsNothing() {
+        let property = |header: &str| {
+            format!(
+                "import SwiftUI\nstruct Row: View {{\n  let load = {header}\n    try? Data(contentsOf: fileURL)\n  }}\n  var body: some View {{ Text(\"Row\") }}\n}}\n"
+            )
+        };
+        for header in ["{ @Sendable in", "{ @Sendable (url: URL) in", "{ [weak self] @Sendable in", "{ @concurrent in"]
+        {
+            assert!(read_ranges(&property(header)).is_empty(), "{header}");
+        }
+        assert_eq!(read_ranges(&property("{")).len(), 1);
+        assert_eq!(read_ranges(&property("{ (url: URL) in")).len(), 1);
     }
 
     #[test]
