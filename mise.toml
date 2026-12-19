@@ -1,5 +1,8 @@
+[settings]
+lockfile = true
+
 [tools]
-rust = { version = "1.100.0", profile = "minimal", components = "rustfmt,clippy" }
+rust ={ version = "1.100.0", profile = "minimal", components = "rustfmt,clippy" }
 "github:tang3cko/Caim" = "2.0.0"
 "github:EmbarkStudios/cargo-deny" = "0.22.3"
 zig = "0.17.1"
