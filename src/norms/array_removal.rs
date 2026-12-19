@@ -306,7 +306,7 @@ mod tests {
 
         let found = crate::module::settled(ArrayRemoveFirstInLoop, &[declaration, users]);
 
-        assert_eq!(found[1].len(), 3);
+        assert_eq!(found[1].len(), 4);
     }
 
     #[test]

@@ -1964,8 +1964,13 @@ impl Declared {
                     if let Some(nominal) = crate::norms::property_nominal(file, index, name) {
                         scratch.stored_types.push((nominal_member_key(owner, name), name_key(nominal)));
                     }
-                    if let Some(element) = crate::norms::property_element(file, index, name) {
-                        scratch.stored_types.push((nominal_member_key(owner, &format!("{name}[]")), name_key(element)));
+                    if let Some(written) = crate::norms::property_written(file, index, name) {
+                        for (suffix, nominal) in crate::norms::shapes(written).filter(|(suffix, _)| !suffix.is_empty())
+                        {
+                            scratch
+                                .stored_types
+                                .push((nominal_member_key(owner, &format!("{name}{suffix}")), name_key(nominal)));
+                        }
                     }
                 }
             }
@@ -1974,17 +1979,15 @@ impl Declared {
                 && let Some((name, _)) = function
             {
                 let written = return_written(file, decl, &mut return_buffer);
-                let nominal =
-                    crate::norms::written_nominal(written).map(|written| (name.to_string(), name_key(written)));
-                let element =
-                    crate::norms::element_nominal(written).map(|written| (format!("{name}[]"), name_key(written)));
-                for (label, ty) in nominal.into_iter().chain(element) {
+                for (suffix, nominal) in crate::norms::shapes(written) {
+                    let ty = name_key(nominal);
                     match (decl.context, outer) {
                         (Context::TypeBody, Some(owner)) => {
-                            let label = label.replacen(name, &format!("{name}()"), 1);
-                            scratch.stored_types.push((nominal_member_key(owner, &label), ty));
+                            scratch.stored_types.push((nominal_member_key(owner, &format!("{name}(){suffix}")), ty));
                         }
-                        (Context::File, _) => scratch.returns.push((nominal_returns_key(&label), ty)),
+                        (Context::File, _) => {
+                            scratch.returns.push((nominal_returns_key(&format!("{name}{suffix}")), ty));
+                        }
                         _ => {}
                     }
                 }

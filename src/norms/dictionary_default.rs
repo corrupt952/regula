@@ -2,9 +2,12 @@ use std::collections::HashMap;
 
 use super::control_flow::{has_comment_between, statements};
 use super::nodes::{code_slice, node_code, node_range, node_text};
-use super::references::{annotation, constructed_collection, declared_elsewhere, plus_overloaded_here, reference};
+use super::references::{
+    Resolved, annotation, constructed_collection, declared_elsewhere, local_written, plus_overloaded_here, reference,
+    resolve,
+};
 use super::strings;
-use super::types::written_nominal;
+use super::types::{written_nominal, written_value};
 use crate::module::Query;
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
@@ -48,6 +51,7 @@ impl Norm for DictionaryDefaultSubscript {
         group: Safety,
         autocorrect: Unsafe,
         description: "Change a dictionary value in place with `d[k, default: …]` instead of copying `d[k]` into a variable, mutating it and writing it back, which copies the whole value on every update",
+        scan_needs: crate::module::ScanNeeds::NOMINALS,
         references: &[
             "https://developer.apple.com/documentation/swift/dictionary/subscript(_:default:)",
             "https://stackoverflow.com/questions/42486686",
@@ -160,14 +164,14 @@ struct Found {
     start: usize,
     end: usize,
     message: String,
-    unless: Option<Query>,
+    unless: Vec<Query>,
     fix: Vec<Edit>,
 }
 
 fn report(reporter: &mut Reporter, found: Found) {
     reporter.report_with_fix(found.start, found.end, found.message, found.fix);
     reporter.unless(declared_elsewhere("Dictionary"));
-    if let Some(query) = found.unless {
+    for query in found.unless {
         reporter.unless(query);
     }
 }
@@ -235,42 +239,7 @@ fn value_semantic_value(dictionary: &str) -> bool {
 }
 
 fn value_nominal(file: &SourceFile, base: usize) -> Option<&str> {
-    annotation(file, base)
-        .or_else(|| constructed_collection(file, base))
-        .and_then(written_value)
-        .and_then(written_nominal)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "`[K: V]` and `Dictionary<K, V>` are Swift's spellings of a dictionary type"
-)]
-fn written_value(dictionary: &str) -> Option<&str> {
-    if let Some(inner) = dictionary.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-        let mut depth = 0usize;
-        let colon = inner.char_indices().find(|&(_, c)| {
-            match c {
-                '[' | '(' | '<' => depth += 1,
-                ']' | ')' | '>' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            depth == 0 && c == ':'
-        });
-        colon.map(|(at, _)| inner[at + 1..].trim())
-    } else if let Some(inner) = dictionary.strip_prefix("Dictionary<").and_then(|rest| rest.strip_suffix('>')) {
-        let mut depth = 0usize;
-        let comma = inner.char_indices().find(|&(_, c)| {
-            match c {
-                '[' | '(' | '<' => depth += 1,
-                ']' | ')' | '>' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            depth == 0 && c == ','
-        });
-        comma.map(|(at, _)| inner[at + 1..].trim())
-    } else {
-        None
-    }
+    local_written(file, base).and_then(written_value).and_then(written_nominal)
 }
 
 fn known_dictionary(file: &SourceFile, base: usize, need_value_type: bool) -> bool {
@@ -279,6 +248,26 @@ fn known_dictionary(file: &SourceFile, base: usize, need_value_type: bool) -> bo
             Some(declared) => value_semantic_value(declared),
             None => constructed_collection(file, base).map_or(!need_value_type, value_semantic_value),
         }
+}
+
+const VALUE_SEMANTIC: &[&str] = &["Array", "Set", "Dictionary", "ContiguousArray", "String"];
+
+fn receiver(file: &SourceFile, base: usize, need_value_type: bool) -> Option<Vec<Query>> {
+    if reference(file, base).is_some_and(|(nominal, _)| nominal == "Dictionary") {
+        return known_dictionary(file, base, need_value_type).then(Vec::new);
+    }
+    match resolve(file, base, &["Dictionary"])? {
+        Resolved::Here(..) => {
+            (!need_value_type || local_written(file, base).is_some_and(value_semantic_value)).then(Vec::new)
+        }
+        Resolved::Elsewhere(_, lookup) => {
+            let mut queries = vec![lookup.unless_other_than(&["Dictionary"])];
+            if need_value_type {
+                queries.push(lookup.values().unless_other_than(VALUE_SEMANTIC));
+            }
+            Some(queries)
+        }
+    }
 }
 
 fn is_mutation_of(file: &SourceFile, statement: usize, name: &str, dictionary: &str) -> bool {
@@ -390,9 +379,7 @@ fn binding<'a>(
     };
     let (base, _) = subscript(file, sub)?;
     let dictionary = node_text(file, base).trim();
-    if !known_dictionary(file, base, source != Source::Default) {
-        return None;
-    }
+    let pending = receiver(file, base, source != Source::Default)?;
     let bare = dictionary.rsplit('.').next().unwrap_or(dictionary);
     let rest = scoped.as_deref().unwrap_or(following);
     let written = rest.iter().position(|&next| written_back(file, next, sub, name))?;
@@ -430,7 +417,7 @@ fn binding<'a>(
         message: format!(
             "Mutate `{name}` in place through `{suggestion}`; reading the value into a variable and writing it back copies the whole value on every update."
         ),
-        unless: None,
+        unless: pending,
         fix,
     })
 }
@@ -479,7 +466,7 @@ fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
     let [read, operator, default] = syntax.children(inner).exact()?;
     (node_text(file, operator).trim() == "??" && literal_default(file, default) && same_code(file, read, target))
         .then_some(())?;
-    known_dictionary(file, base, false).then_some(())?;
+    let mut pending = receiver(file, base, false)?;
     let value = value_nominal(file, base);
     (!plus_overloaded_here(file, value)).then_some(())?;
     let (start, end) = node_range(file, statement);
@@ -498,7 +485,10 @@ fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
         message: format!(
             "Append in place with `{subscripted} += …`; building a new value from `{dictionary}[…] ?? …` copies the whole value on every update."
         ),
-        unless: Some(Query::PlusOverloaded(value.map(str::to_string))),
+        unless: {
+            pending.push(Query::PlusOverloaded(value.map(str::to_string)));
+            pending
+        },
         fix,
     })
 }
@@ -511,10 +501,18 @@ mod tests {
     use crate::norm::Severity;
 
     fn findings(source: &str) -> Vec<String> {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(DictionaryDefaultSubscript.id(), Severity::Warning);
-        DictionaryDefaultSubscript.check(&file, &Options::default(), &mut reporter).unwrap();
-        reporter.findings.iter().map(|finding| finding.message.clone()).collect()
+        crate::module::settled(DictionaryDefaultSubscript, &[source])
+            .remove(0)
+            .iter()
+            .map(|finding| finding.message.clone())
+            .collect()
+    }
+
+    fn across(sources: &[&str]) -> Vec<Vec<String>> {
+        crate::module::settled(DictionaryDefaultSubscript, sources)
+            .into_iter()
+            .map(|file| file.iter().map(|finding| finding.message.clone()).collect())
+            .collect()
     }
 
     fn body(statements: &str) -> String {
@@ -522,10 +520,8 @@ mod tests {
     }
 
     fn fixed(source: &str) -> String {
-        let file = SourceFile::parse("A.swift", source.to_string());
-        let mut reporter = Reporter::new(DictionaryDefaultSubscript.id(), Severity::Warning);
-        DictionaryDefaultSubscript.check(&file, &Options::default(), &mut reporter).unwrap();
-        let edits: Vec<_> = reporter.findings.iter().flat_map(|finding| finding.fix.iter()).collect();
+        let settled = crate::module::settled(DictionaryDefaultSubscript, &[source]);
+        let edits: Vec<_> = settled[0].iter().flat_map(|finding| finding.fix.iter()).collect();
         crate::engine::apply(source, &edits)
     }
 
@@ -926,7 +922,7 @@ mod tests {
         let actor = "actor A {\n  var groups: [String: [Int]] = [:]\n  func add(_ k: String, _ x: Int) {\n    var v = groups[k] ?? []\n    v.append(x)\n    groups[k] = v\n  }\n}\n";
         assert_eq!(findings(actor).len(), 1);
         let other_member = "struct A {\n  var groups: [String: [Int]] = [:]\n  func add(_ other: A, _ k: String) {\n    var v = other.groups[k] ?? []\n    v.append(1)\n    other.groups[k] = v\n  }\n}\n";
-        assert_eq!(findings(other_member).len(), 0);
+        assert_eq!(findings(other_member).len(), 1);
         let shadowed = "struct A {\n  var groups: [String: [Int]] = [:]\n  mutating func add(_ k: String) {\n    var groups: [String: Int] = [:]\n    var v = groups[k] ?? []\n    v.append(1)\n    groups[k] = v\n  }\n}\n";
         assert_eq!(findings(shadowed).len(), 0);
         let user_type = "struct Dictionary {}\nfunc f(_ d: inout Dictionary, _ k: String) {\n  var v = d[k] ?? []\n  v.append(1)\n  d[k] = v\n}\n";
@@ -967,5 +963,99 @@ mod tests {
         assert_eq!(findings(conditional).len(), 1);
         let text = "func f(_ d: inout [String: [Int]]) {\n  // var v = d[k] ?? []\n  let s = \"d[k] = (d[k] ?? []) + [x]\"\n}\n";
         assert_eq!(findings(text).len(), 0);
+    }
+
+    fn bang(table: &str, update: &str) -> String {
+        format!("    var v = {table}[k]!\n    {update}\n    {table}[k] = v\n")
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAPropertyDeclaredInAnotherFile_Reports() {
+        let declaration = "final class Index {\n  var groups: [String: [Int]] = [:]\n  var sizes: [String: Int] = [:]\n  var boxes: [String: Box] = [:]\n  var names: [String] = []\n}\n";
+        let users = format!(
+            "extension Index {{\n  func add(_ k: String) {{\n{}  }}\n  func size(_ k: String) {{\n{}  }}\n  func box(_ k: String) {{\n{}  }}\n  func name(_ k: String) {{\n{}  }}\n}}\n",
+            bang("groups", "v.append(1)"),
+            bang("sizes", "v += 1"),
+            bang("boxes", "v.items.append(1)"),
+            bang("names", "v.append(\"x\")"),
+        );
+
+        let found = across(&[declaration, &users]);
+
+        assert_eq!(found[1].len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithACallResultDeclaredInAnotherFile_Reports() {
+        let declaration = "func makeGroups() -> [String: [Int]] { [:] }\nfunc makeSizes() -> [String: Int] { [:] }\nfunc makeNames() -> [String] { [] }\nfinal class Index {\n  func table() -> [String: [Int]] { [:] }\n  func counts() -> [String: Int] { [:] }\n}\n";
+        for (call, update, expected) in [
+            ("makeGroups()", "v.append(1)", 1),
+            ("makeSizes()", "v += 1", 0),
+            ("makeNames()", "v.append(1)", 0),
+            ("self.table()", "v.append(1)", 1),
+            ("self.counts()", "v += 1", 0),
+            ("table()", "v.append(1)", 1),
+        ] {
+            let users = format!(
+                "extension Index {{\n  func run(_ k: String) {{\n    var g = {call}\n{}  }}\n}}\n",
+                bang("g", update)
+            );
+
+            let found = across(&[declaration, &users]);
+
+            assert_eq!(found[1].len(), expected, "{call} {found:?}");
+        }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAChainOfPropertiesAcrossFiles_Reports() {
+        let declaration = "final class State {\n  var groups: [String: [Int]] = [:]\n  var sizes: [String: Int] = [:]\n}\nfinal class Index {\n  var state = State()\n}\n";
+        let users = format!(
+            "extension Index {{\n  func add(_ k: String) {{\n{}  }}\n  func size(_ k: String) {{\n{}  }}\n}}\n",
+            bang("self.state.groups", "v.append(1)"),
+            bang("self.state.sizes", "v += 1"),
+        );
+
+        let found = across(&[declaration, &users]);
+
+        assert_eq!(found[1].len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAClosureParameter_Reports() {
+        let source = "func f(_ items: [Int], _ k: String) {\n  items.forEach { (d: inout [String: [Int]]) in\n    var v = d[k]!\n    v.append(1)\n    d[k] = v\n  }\n  items.forEach { (d: inout [String: Int]) in\n    var v = d[k]!\n    v += 1\n    d[k] = v\n  }\n  _ = items.reduce(into: [String: [Int]]()) { table, _ in\n    var v = table[k]!\n    v.append(1)\n    table[k] = v\n  }\n  _ = items.reduce(into: [String: Int]()) { table, _ in\n    var v = table[k]!\n    v += 1\n    table[k] = v\n  }\n}\n";
+
+        assert_eq!(findings(source).len(), 2);
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAnInheritedMemberDeclaredInAnotherFile_Reports() {
+        let declaration = "class Base {\n  var groups: [String: [Int]] = [:]\n  var sizes: [String: Int] = [:]\n}\nprotocol Tabular {}\nextension Tabular {\n  var table: [String: [Int]] { [:] }\n}\n";
+        let users = format!(
+            "final class Child: Base {{\n  func add(_ k: String) {{\n{}  }}\n  func size(_ k: String) {{\n{}  }}\n}}\n",
+            bang("groups", "v.append(1)"),
+            bang("sizes", "v += 1"),
+        );
+
+        let found = across(&[declaration, &users]);
+
+        assert_eq!(found[1].len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithShorthandClosureParameters_FollowsTheSeedAndTheElement() {
+        let source = "func f(_ items: [Int], _ k: String, _ tables: [[String: [Int]]], _ sizes: [[String: Int]]) {\n  _ = items.reduce(into: [String: [Int]]()) {\n    var v = $0[k]!\n    v.append(1)\n    $0[k] = v\n  }\n  _ = items.reduce(into: [String: Int]()) {\n    var v = $0[k]!\n    v += 1\n    $0[k] = v\n  }\n  tables.forEach {\n    var v = $0[k]!\n    v.append(1)\n    $0[k] = v\n  }\n  sizes.forEach {\n    var v = $0[k]!\n    v += 1\n    $0[k] = v\n  }\n}\n";
+
+        assert_eq!(findings(source).len(), 2);
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithShorthandElementsDeclaredInAnotherFile_Reports() {
+        let declaration = "final class Board {\n  var tables: [[String: [Int]]] = []\n  var sizes: [[String: Int]] = []\n}\nfunc makeTables() -> [[String: [Int]]] { [] }\n";
+        let users = "extension Board {\n  func run(_ k: String) {\n    tables.forEach {\n      var v = $0[k]!\n      v.append(1)\n      $0[k] = v\n    }\n    sizes.forEach {\n      var v = $0[k]!\n      v += 1\n      $0[k] = v\n    }\n    makeTables().forEach {\n      var v = $0[k]!\n      v.append(1)\n      $0[k] = v\n    }\n  }\n}\n";
+
+        let found = across(&[declaration, users]);
+
+        assert_eq!(found[1].len(), 2, "{found:?}");
     }
 }

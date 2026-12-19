@@ -23,19 +23,30 @@ pub(super) enum Resolved<'a> {
 
 pub(super) enum Lookup {
     Member(String, Vec<String>),
-    Call { name: String, function: bool, owner: Option<String>, element: bool },
+    Call { name: String, function: bool, owner: Option<String>, suffix: String },
 }
 
 impl Lookup {
-    fn elements(self) -> Self {
+    pub(super) fn elements(self) -> Self {
+        self.suffixed(super::types::ELEMENT)
+    }
+
+    pub(super) fn values(self) -> Self {
+        self.suffixed(super::types::VALUE)
+    }
+
+    fn suffixed(self, more: &str) -> Self {
         match self {
             Self::Member(owner, mut steps) => {
                 if let Some(last) = steps.last_mut() {
-                    last.push_str("[]");
+                    last.push_str(more);
                 }
                 Self::Member(owner, steps)
             }
-            Self::Call { name, function, owner, .. } => Self::Call { name, function, owner, element: true },
+            Self::Call { name, function, owner, mut suffix } => {
+                suffix.push_str(more);
+                Self::Call { name, function, owner, suffix }
+            }
         }
     }
 
@@ -44,8 +55,7 @@ impl Lookup {
         let wanted: Vec<String> = wanted.iter().map(|name| (*name).to_string()).collect();
         let resolved = match self {
             Self::Member(owner, steps) => Query::MemberNominal(owner.clone(), steps.clone(), wanted),
-            Self::Call { name, function, owner, element } => {
-                let suffix = if *element { "[]" } else { "" };
+            Self::Call { name, function, owner, suffix } => {
                 let function = function.then(|| Query::ReturnNominal(format!("{name}{suffix}"), wanted.clone()));
                 let method = owner.as_ref().map(|owner| {
                     Query::MemberNominal(owner.clone(), vec![format!("{name}(){suffix}")], wanted.clone())
@@ -73,40 +83,50 @@ pub(crate) fn property_nominal<'a>(file: &'a SourceFile, index: usize, name: &st
     file.types().declared_nominal(index, bare(name))
 }
 
-pub(crate) fn property_element<'a>(file: &'a SourceFile, index: usize, name: &str) -> Option<&'a str> {
+pub(crate) fn property_written<'a>(file: &'a SourceFile, index: usize, name: &str) -> Option<&'a str> {
     let name = bare(name);
     let bound = Types::bound_named(file, index, name)?;
-    match bound.annotation {
-        Some(annotation) => super::types::element_nominal(node_text(file, annotation)),
-        None => super::types::element_nominal(node_text(file, constructor(file, index, name)?)),
-    }
+    let written = match bound.annotation {
+        Some(annotation) => annotation,
+        None => constructor(file, index, name)?,
+    };
+    Some(node_text(file, written).trim())
 }
 
 pub(super) fn resolve<'a>(file: &'a SourceFile, node: usize, wanted: &[&str]) -> Option<Resolved<'a>> {
     match reference(file, node) {
         Some((nominal, declared_at)) if wanted.contains(&nominal) => Some(Resolved::Here(nominal, declared_at)),
         Some((_, declared_at)) => call_lookup(file, node).map(|lookup| Resolved::Elsewhere(declared_at, lookup)),
-        None => elsewhere(file, node).filter(|found| match found {
-            Resolved::Here(nominal, _) => wanted.contains(nominal),
-            Resolved::Elsewhere(..) => true,
-        }),
+        None => call_lookup(file, node)
+            .zip(origin(file, node))
+            .map(|(lookup, (_, declared_at))| Resolved::Elsewhere(declared_at, lookup))
+            .or_else(|| {
+                elsewhere(file, node).filter(|found| match found {
+                    Resolved::Here(nominal, _) => wanted.contains(nominal),
+                    Resolved::Elsewhere(..) => true,
+                })
+            }),
     }
 }
 
 fn call_lookup(file: &SourceFile, node: usize) -> Option<Lookup> {
-    let syntax = &file.syntax;
     let Origin::Declared(declared, name) = origin(file, node)?.0 else { return None };
     let bound = Types::bound_named(file, declared, name)?;
     let call = bound.value.filter(|_| bound.annotation.is_none())?;
+    lookup_of_call(file, call, node_range(file, node).0)
+}
+
+fn lookup_of_call(file: &SourceFile, call: usize, at: usize) -> Option<Lookup> {
+    let syntax = &file.syntax;
     (syntax.kind(call) == NodeKind::FunctionCallExpr).then_some(())?;
     let callee = syntax.children(call).first()?;
-    let owner = owner_path(file, node_range(file, node).0);
+    let owner = owner_path(file, at);
     match syntax.kind(callee) {
         NodeKind::DeclReferenceExpr if generic_name(file, callee).is_none() => Some(Lookup::Call {
             name: bare(node_text(file, callee).trim()).to_string(),
             function: true,
             owner,
-            element: false,
+            suffix: String::new(),
         }),
         NodeKind::MemberAccessExpr => {
             let base = syntax.children(callee).first()?;
@@ -116,7 +136,7 @@ fn call_lookup(file: &SourceFile, node: usize) -> Option<Lookup> {
                 name: bare(name).to_string(),
                 function: false,
                 owner,
-                element: false,
+                suffix: String::new(),
             })
         }
         _ => None,
@@ -169,20 +189,25 @@ fn elsewhere(file: &SourceFile, node: usize) -> Option<Resolved<'_>> {
     }
 }
 
-fn closure_parameter<'a>(file: &'a SourceFile, node: usize, name: &str) -> Option<Resolved<'a>> {
+fn find_closure_parameter(file: &SourceFile, node: usize, name: &str) -> Option<(usize, usize, Vec<usize>, usize)> {
     let syntax = &file.syntax;
-    let (closure, position) = syntax.ancestors(node).find_map(|ancestor| {
+    syntax.ancestors(node).find_map(|ancestor| {
         (syntax.kind(ancestor) == NodeKind::ClosureExpr).then_some(())?;
         let clause = syntax.of_kind_within(NodeKind::ClosureParameterClause, ancestor).find(|&clause| {
             syntax.ancestors(clause).find(|&outer| syntax.kind(outer) == NodeKind::ClosureExpr) == Some(ancestor)
         })?;
         let names = closure_parameters(file, clause);
         let position = names.iter().position(|&token| bare(file.token_text(token)) == name)?;
-        Some((ancestor, (clause, names, position)))
-    })?;
-    let (clause, names, position) = position;
+        Some((ancestor, clause, names, position))
+    })
+}
+
+fn closure_parameter<'a>(file: &'a SourceFile, node: usize, name: &str) -> Option<Resolved<'a>> {
+    let (closure, clause, names, position) = find_closure_parameter(file, node, name)?;
     let declared_at = node_range(file, closure).0;
-    if let Some(nominal) = annotated_closure_parameter(file, clause, &names, position) {
+    if let Some(nominal) =
+        annotated_closure_parameter(file, clause, &names, position).and_then(super::types::written_nominal)
+    {
         return Some(Resolved::Here(nominal, declared_at));
     }
     (position == 0).then_some(())?;
@@ -216,7 +241,54 @@ fn annotated_closure_parameter<'a>(
         written.remove(0);
     }
     let (first, last) = (*written.first()?, *written.last()?);
-    super::types::written_nominal(&file.text[file.tokens[first].start()..file.tokens[last].end()])
+    Some(&file.text[file.tokens[first].start()..file.tokens[last].end()])
+}
+
+pub(super) fn local_written(file: &SourceFile, node: usize) -> Option<&str> {
+    if let Some(written) = annotation(file, node).or_else(|| constructed_collection(file, node)) {
+        return Some(written);
+    }
+    let syntax = &file.syntax;
+    if syntax.kind(node) != NodeKind::DeclReferenceExpr {
+        return None;
+    }
+    let text = node_text(file, node).trim();
+    #[expect(clippy::disallowed_methods, reason = "`$0`, `$1` are Swift's shorthand closure parameters")]
+    let shorthand_position = text.strip_prefix('$').and_then(|digits| digits.parse::<usize>().ok());
+    let (closure, position) = match shorthand_position {
+        Some(position) => {
+            (syntax.ancestors(node).find(|&ancestor| syntax.kind(ancestor) == NodeKind::ClosureExpr)?, position)
+        }
+        None => {
+            let (closure, clause, names, position) = find_closure_parameter(file, node, bare(text))?;
+            if let Some(written) = annotated_closure_parameter(file, clause, &names, position) {
+                return Some(written);
+            }
+            (closure, position)
+        }
+    };
+    let (call, base, method) = closure_call(file, closure)?;
+    if method == "reduce" {
+        return match (position, reduce_seed(file, call)) {
+            (0, Some(seed)) => seed_written(file, seed),
+            (1, Some(_)) => element_written(file, base),
+            _ => None,
+        };
+    }
+    let wanted = position == 0 || position == 1 && PAIRED_METHODS.contains(&method);
+    (wanted && ELEMENT_METHODS.contains(&method)).then_some(())?;
+    element_written(file, base)
+}
+
+fn element_written(file: &SourceFile, base: usize) -> Option<&str> {
+    super::types::element_written(local_written(file, base)?)
+}
+
+fn seed_written(file: &SourceFile, seed: usize) -> Option<&str> {
+    let syntax = &file.syntax;
+    (syntax.kind(seed) == NodeKind::FunctionCallExpr).then_some(())?;
+    let callee = syntax.children(seed).first()?;
+    Some(node_text(file, callee).trim())
 }
 
 const ELEMENT_METHODS: &[&str] = &[
@@ -281,6 +353,9 @@ fn element_of<'a>(file: &'a SourceFile, base: usize, declared_at: usize) -> Opti
         return Some(Resolved::Here(element, declared_at));
     }
     let lookup = match reference(file, base) {
+        _ if file.syntax.kind(base) == NodeKind::FunctionCallExpr => {
+            lookup_of_call(file, base, node_range(file, base).0)?
+        }
         Some(_) => call_lookup(file, base)?,
         None => match elsewhere(file, base)? {
             Resolved::Elsewhere(_, lookup) => lookup,

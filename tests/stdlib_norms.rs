@@ -215,7 +215,7 @@ fn stdlibNorms_WithTypeFactsInAnotherFile_ReportThePropertiesTheyResolve() {
         ("concatenation-reassignment", 1),
         ("array-remove-first-in-loop", 1),
         ("string-count-in-loop", 1),
-        ("dictionary-default-subscript", 0),
+        ("dictionary-default-subscript", 1),
     ] {
         assert_eq!(count(&text, id), expected, "{id}: {text}");
     }
