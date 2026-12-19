@@ -33,6 +33,10 @@ pub(crate) use declarations_unused::{is_inert_attribute, keeps_member};
 pub(crate) use delegates::{delegate_assignment, delegate_call, held_at, parameter_types};
 pub(crate) use metrics::ordered_operands;
 pub(crate) use nodes::bare;
+pub(crate) use swiftui::{
+    BUILDER_MODIFIERS, INHERITING_MODIFIERS, held_type, helper_reference_names, holds_view_state, http_url_members,
+    lazy_row_names, main_helper_calls, observable_macro,
+};
 pub(crate) use testing::{TestReferences, TestScopes};
 
 use crate::norm::{Edit, Norm, Reporter};
@@ -107,9 +111,12 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(swiftui::SwiftUiTextBundle),
         Box::new(swiftui::PreferObservableMacro),
         Box::new(swiftui::ForEachIdSelf),
+        Box::new(swiftui::ForEachConstantViews),
         Box::new(swiftui::AccessibilityTapGesture),
         Box::new(swiftui::PreferPreviewMacro),
         Box::new(swiftui::ExpensiveInitInBody),
+        Box::new(swiftui::SyncReadOnMain),
+        Box::new(swiftui::GuardedLayoutWrite),
         Box::new(safety::RedundantSendable),
         Box::new(swiftui::RedundantMainActorOnView),
         Box::new(suppression::RedundantSuppression),

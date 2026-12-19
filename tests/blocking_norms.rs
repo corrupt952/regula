@@ -46,6 +46,19 @@ fn blocking(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn blocking_notice(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(|line| match line.strip_prefix(NOTICE) {
+            Some(names) => {
+                let names: Vec<&str> = names.split(", ").filter(|name| [BRIDGE, SYNC].contains(name)).collect();
+                format!("{NOTICE}{}\n", names.join(", "))
+            }
+            None => format!("{line}\n"),
+        })
+        .collect()
+}
+
 fn others(lines: &[String]) -> Vec<String> {
     let blocking = blocking(lines);
     lines.iter().filter(|line| !blocking.contains(line)).cloned().collect()
@@ -64,7 +77,7 @@ fn check_WithoutADecision_LeavesBothNormsOffAndNamesThemOnStandardError() {
     let notice = unfiltered_stderr(&project, &["check"]);
 
     assert_eq!(blocking(&lines), Vec::<String>::new());
-    assert_eq!(notice, format!("{NOTICE}{BRIDGE}, {SYNC}\n"));
+    assert_eq!(blocking_notice(&notice), format!("{NOTICE}{BRIDGE}, {SYNC}\n"));
 }
 
 #[test]
@@ -109,9 +122,9 @@ fn check_WithOneNormEnabledInItsTable_ReportsOnlyThatNormAndNamesTheOther() {
     let sync = project("table-sync", "[norms.no-dispatch-sync-in-async]\nenabled = true\n");
 
     assert_eq!(blocking(&json(&bridge, &[])), [BRIDGE_JSON]);
-    assert_eq!(unfiltered_stderr(&bridge, &["check"]), format!("{NOTICE}{SYNC}\n"));
+    assert_eq!(blocking_notice(&unfiltered_stderr(&bridge, &["check"])), format!("{NOTICE}{SYNC}\n"));
     assert_eq!(blocking(&json(&sync, &[])), [SYNC_JSON]);
-    assert_eq!(unfiltered_stderr(&sync, &["check"]), format!("{NOTICE}{BRIDGE}\n"));
+    assert_eq!(blocking_notice(&unfiltered_stderr(&sync, &["check"])), format!("{NOTICE}{BRIDGE}\n"));
 }
 
 #[test]
@@ -119,7 +132,7 @@ fn check_WithATableThatTurnsANormOff_LeavesItOffWithoutTheNotice() {
     let project = project("table-off", "[norms.no-semaphore-async-bridge]\nenabled = false\n");
 
     assert_eq!(blocking(&json(&project, &[])), Vec::<String>::new());
-    assert_eq!(unfiltered_stderr(&project, &["check"]), format!("{NOTICE}{SYNC}\n"));
+    assert_eq!(blocking_notice(&unfiltered_stderr(&project, &["check"])), format!("{NOTICE}{SYNC}\n"));
 }
 
 #[test]

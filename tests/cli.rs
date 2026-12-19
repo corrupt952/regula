@@ -1744,3 +1744,17 @@ fn check_WithSarifFormatAndAnUnsafePath_PercentEncodesTheUri() {
     let uri = result.get("locations").items()[0].get("physicalLocation").get("artifactLocation").get("uri").text();
     assert_eq!(uri, "A%2C%20b/%E6%97%A5%E6%9C%AC.swift");
 }
+
+#[test]
+fn check_WithUndecidedPendingNorms_NamesThemOnStandardError() {
+    let project = Project::new("pending-notice");
+    project.write("A.swift", "import SwiftUI\n");
+
+    let output = project.regula().args(["check"]).output().unwrap();
+
+    let notice = stderr(&output);
+    assert!(notice.contains("regula: pending norms are off until regula.toml decides on them"), "{notice}");
+    for id in ["foreach-constant-views", "sync-read-on-main", "guarded-layout-write"] {
+        assert!(notice.contains(id), "{id}: {notice}");
+    }
+}

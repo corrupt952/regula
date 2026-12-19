@@ -83,13 +83,24 @@ impl ScanNeeds {
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
     pub(crate) const CLOSURE_EFFECTS: Self = Self(1 << 6);
-    pub(crate) const ALL: Self = Self::TEST_REFERENCES
-        .with(Self::DELEGATES)
-        .with(Self::ENVIRONMENT)
-        .with(Self::CLOSURES)
-        .with(Self::ORDERED)
-        .with(Self::TYPE_SHAPES)
-        .with(Self::CLOSURE_EFFECTS);
+    pub(crate) const LAZY_ROWS: Self = Self(1 << 9);
+    pub(crate) const MAIN_HELPERS: Self = Self(1 << 10);
+    pub(crate) const LAYOUT_WRITES: Self = Self(1 << 11);
+    pub(crate) const ALL: Self = Self(0b1110_0111_1111);
+
+    #[cfg(test)]
+    pub(crate) const DEFINED: [Self; 10] = [
+        Self::TEST_REFERENCES,
+        Self::DELEGATES,
+        Self::ENVIRONMENT,
+        Self::CLOSURES,
+        Self::ORDERED,
+        Self::TYPE_SHAPES,
+        Self::CLOSURE_EFFECTS,
+        Self::LAZY_ROWS,
+        Self::MAIN_HELPERS,
+        Self::LAYOUT_WRITES,
+    ];
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -478,6 +489,8 @@ struct ClosureParameter {
     unqualified_void: bool,
     defaulted: bool,
     variadic: bool,
+    view_builder: bool,
+    synchronous: bool,
 }
 
 const INLINE_CLOSURE: u64 = 1;
@@ -591,9 +604,16 @@ impl Signatures {
             let mut after_attributes = 0;
             let mut ty = None;
             let mut defaulted = false;
+            let mut view_builder = false;
             for part in parts {
                 match syntax.kind(part) {
-                    NodeKind::Attribute => after_attributes = after_attributes.max(syntax.nodes[part].end as usize),
+                    NodeKind::Attribute => {
+                        after_attributes = after_attributes.max(syntax.nodes[part].end as usize);
+                        view_builder |= matches!(
+                            file.text[syntax.nodes[part].start as usize..syntax.nodes[part].end as usize].trim(),
+                            "@ViewBuilder" | "@SwiftUI.ViewBuilder"
+                        );
+                    }
                     NodeKind::IdentifierType | NodeKind::MemberType | NodeKind::OptionalType if ty.is_none() => {
                         ty = Some(part);
                     }
@@ -615,6 +635,9 @@ impl Signatures {
             } else {
                 result.map_or(0, |result| shape_of_result(result, text))
             };
+            let written_type: Vec<&str> = tokens.iter().map(text).take_while(|&token| token != "=").collect();
+            let synchronous = written_type.contains(&"->")
+                && !written_type.iter().any(|&token| matches!(token, "@escaping" | "escaping" | "?" | "!"));
             let start = names.len();
             names.push_str(label_before_colon(tokens, text).unwrap_or("_"));
             let label_end = names.len();
@@ -635,9 +658,36 @@ impl Signatures {
                     .map(text)
                     .take_while(|&token| token != "=")
                     .any(|token| matches!(token, "..." | "repeat")),
+                view_builder,
+                synchronous,
             });
         }
         self.entries.push(ClosureSignature { name, owner, initializer, parameters: first..self.parameters.len() });
+    }
+
+    fn push_memberwise<'a>(&mut self, name: u64, properties: impl Iterator<Item = (&'a str, bool)>) {
+        let first = self.parameters.len();
+        for (label, view_builder) in properties {
+            let start = self.names.len();
+            self.names.push_str(label);
+            let end = self.names.len();
+            self.parameters.push(ClosureParameter {
+                text: [start, end, end],
+                shape: 0,
+                effects: 0,
+                unqualified_void: false,
+                defaulted: false,
+                variadic: false,
+                view_builder,
+                synchronous: false,
+            });
+        }
+        self.entries.push(ClosureSignature {
+            name,
+            owner: 0,
+            initializer: true,
+            parameters: first..self.parameters.len(),
+        });
     }
 
     fn extend(&mut self, other: Self) {
@@ -737,6 +787,9 @@ struct Scratch {
     accepts: Vec<(u64, u64)>,
     ordered: Vec<u64>,
     ordered_calls: Vec<u64>,
+    main_calls: Vec<u64>,
+    helper_calls: Vec<(u64, u64)>,
+    http_members: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     refs: Vec<ShapeRef>,
@@ -875,6 +928,20 @@ fn read_uses(file: &SourceFile, needs: ScanNeeds, delegate_owners: bool, scratch
                 |function| scratch.ordered_calls.push(name_key(function)),
             );
         }
+    }
+    if needs.has(ScanNeeds::MAIN_HELPERS) {
+        let (main_calls, helper_calls) = (&mut scratch.main_calls, &mut scratch.helper_calls);
+        crate::norms::main_helper_calls(
+            file,
+            |owner, called| main_calls.push(member_key(qualified_key(owner), called)),
+            |owner, caller, called| {
+                helper_calls.push((member_key(qualified_key(owner), called), member_key(qualified_key(owner), caller)));
+            },
+        );
+        let http_members = &mut scratch.http_members;
+        crate::norms::http_url_members(file, |owner, member| {
+            http_members.push(member_key(qualified_key(owner), member))
+        });
     }
     for index in syntax.of_kind(NodeKind::InOutExpr).chain(syntax.of_kind(NodeKind::KeyPathExpr)) {
         written(file, index, &mut scratch.functions);
@@ -1041,7 +1108,7 @@ enum TypeKind {
 
 struct Shapes {
     words: Box<[u64]>,
-    cuts: [u32; 10],
+    cuts: [u32; 13],
     texts: Option<Box<Texts>>,
     flow: Option<FlowSource>,
 }
@@ -1051,6 +1118,7 @@ struct Texts {
     signatures: Signatures,
     ambiguous_types: Vec<u64>,
     callers: Vec<Box<str>>,
+    synchronous_members: Vec<u64>,
 }
 
 impl Shapes {
@@ -1067,13 +1135,16 @@ impl Shapes {
             scratch.ordered_calls.len(),
             scratch.returns.len() * 2,
             scratch.stored_types.len() * 2,
+            scratch.main_calls.len(),
+            scratch.helper_calls.len() * 2,
+            scratch.http_members.len(),
         ];
         let total = sections.iter().sum::<usize>();
         if total == 0 && texts.is_none() && flow.is_none() {
             return None;
         }
         let mut words = Vec::with_capacity(total);
-        let mut cuts = [0u32; 10];
+        let mut cuts = [0u32; 13];
         let mut cut = |words: &Vec<u64>, at: usize| cuts[at] = u32::try_from(words.len()).unwrap_or(u32::MAX);
         for shape in &scratch.refs {
             words.extend([
@@ -1102,6 +1173,12 @@ impl Shapes {
         words.extend(scratch.returns.iter().flat_map(|&(function, written)| [function, written]));
         cut(&words, 9);
         words.extend(scratch.stored_types.iter().flat_map(|&(member, written)| [member, written]));
+        cut(&words, 10);
+        words.extend_from_slice(&scratch.main_calls);
+        cut(&words, 11);
+        words.extend(scratch.helper_calls.iter().flat_map(|&(called, caller)| [called, caller]));
+        cut(&words, 12);
+        words.extend_from_slice(&scratch.http_members);
         Some(Box::new(Self { words: words.into_boxed_slice(), cuts, texts, flow }))
     }
 
@@ -1150,6 +1227,11 @@ struct AttributeFacts {
     macro_conformances: Vec<(u64, u64)>,
     wrapped: Vec<u64>,
     types: Vec<(u64, Box<str>)>,
+    view_members: Vec<(u64, bool, u64)>,
+    observable_types: Vec<u64>,
+    main_actor_types: Vec<u64>,
+    lazy_rows: Vec<u64>,
+    helper_refs: Vec<(u64, u64)>,
 }
 
 fn takes_wrapped_value(file: &SourceFile, decl: &crate::syntax::Decl) -> bool {
@@ -1187,9 +1269,52 @@ const HEADER_TYPE_START: u32 = u32::MAX;
 
 const RECORDED_MODIFIERS: [&str; 2] = ["final", "nonisolated"];
 
-const WATCHED_MEMBERS: [&str; 6] = ["addObserver", "removeObserver", "nan", "aspectRatio", "enumerated", "!"];
+const WATCHED_MEMBERS: [&str; 15] = [
+    "addObserver",
+    "removeObserver",
+    "nan",
+    "aspectRatio",
+    "enumerated",
+    "!",
+    "onAppear",
+    "onChange",
+    "onChanged",
+    "onEnded",
+    "onDisappear",
+    "onTapGesture",
+    "onLongPressGesture",
+    "onSubmit",
+    "onGeometryChange",
+];
 
-const WATCHED_FUNCTIONS: [&str; 5] = ["addObserver", "removeObserver", "aspectRatio", "enumerated", "!"];
+const WATCHED_FUNCTIONS: [&str; 14] = [
+    "addObserver",
+    "removeObserver",
+    "aspectRatio",
+    "enumerated",
+    "!",
+    "onAppear",
+    "onChange",
+    "onChanged",
+    "onEnded",
+    "onDisappear",
+    "onTapGesture",
+    "onLongPressGesture",
+    "onSubmit",
+    "onGeometryChange",
+];
+
+fn watched_function(name: &str) -> bool {
+    WATCHED_FUNCTIONS.contains(&name)
+        || crate::norms::BUILDER_MODIFIERS.contains(&name)
+        || crate::norms::INHERITING_MODIFIERS.contains(&name)
+}
+
+fn watched_member(name: &str) -> bool {
+    WATCHED_MEMBERS.contains(&name)
+        || crate::norms::BUILDER_MODIFIERS.contains(&name)
+        || crate::norms::INHERITING_MODIFIERS.contains(&name)
+}
 
 const ANY_OWNER: u64 = 0;
 
@@ -1746,6 +1871,9 @@ impl Declared {
         scratch.accepts.clear();
         scratch.ordered.clear();
         scratch.ordered_calls.clear();
+        scratch.main_calls.clear();
+        scratch.helper_calls.clear();
+        scratch.http_members.clear();
         scratch.returns.clear();
         scratch.stored_types.clear();
         scratch.refs.clear();
@@ -1879,6 +2007,48 @@ impl Declared {
                             effects: closure_effects,
                         };
                         texts.get_or_insert_default().signatures.push(file, clause, site);
+                        if decl.kind == DeclKind::Func
+                            && let Some(owner) = decl.parent.and_then(|parent| file.decls[parent].name.as_deref())
+                            && let Some(texts) = texts.as_mut()
+                            && let Some(entry) = texts.signatures.entries.last()
+                        {
+                            let owner = qualified_key(
+                                owner.split('<').next().unwrap_or(owner).rsplit('.').next().unwrap_or(owner).trim(),
+                            );
+                            let parameters = &texts.signatures.parameters[entry.parameters.clone()];
+                            let method = member_key(owner, name);
+                            if parameters.last().is_some_and(|parameter| parameter.synchronous) {
+                                texts.synchronous_members.push(member_key(method, "\0last"));
+                            }
+                            for parameter in parameters.iter().filter(|parameter| parameter.synchronous) {
+                                texts
+                                    .synchronous_members
+                                    .push(member_key(method, parameter.label(&texts.signatures.names)));
+                            }
+                        }
+                    }
+                }
+                if decl.kind == DeclKind::Struct
+                    && let Some(name) = decl.name.as_deref()
+                    && !decl.children.iter().any(|&child| file.decls[child].kind == DeclKind::Init)
+                {
+                    let properties: Vec<_> = decl
+                        .children
+                        .iter()
+                        .map(|&child| &file.decls[child])
+                        .filter(|child| {
+                            child.is_stored_instance_property()
+                                && (child.kind != DeclKind::Let || child.value.is_none())
+                        })
+                        .collect();
+                    if properties.iter().any(|property| property.has_attribute("@ViewBuilder")) {
+                        let name = name.split('<').next().unwrap_or(name).rsplit('.').next().unwrap_or(name).trim();
+                        texts.get_or_insert_default().signatures.push_memberwise(
+                            name_key(name) & !SHAPE_FLAGS,
+                            properties.iter().map(|property| {
+                                (property.name.as_deref().unwrap_or("_"), property.has_attribute("@ViewBuilder"))
+                            }),
+                        );
                     }
                 }
                 if (matches!(decl.kind, DeclKind::Typealias | DeclKind::AssociatedType)
@@ -1925,9 +2095,9 @@ impl Declared {
                                     .as_deref()
                                     .into_iter()
                                     .chain(child.names.iter().map(String::as_str))
-                                    .filter(|name| child.kind == DeclKind::Func || !WATCHED_FUNCTIONS.contains(name))
+                                    .filter(|name| child.kind == DeclKind::Func || !watched_function(name))
                             })
-                            .filter(|name| WATCHED_MEMBERS.contains(name))
+                            .filter(|name| watched_member(name))
                             .map(|name| member_key(ANY_OWNER, name)),
                     );
                 }
@@ -1954,6 +2124,21 @@ impl Declared {
                 let ty = name_key(written);
                 for name in decl.names.iter().chain(decl.name.as_ref()) {
                     scratch.stored_types.push((member_key(owner, name), ty));
+                }
+            }
+            if needs.has(ScanNeeds::LAYOUT_WRITES)
+                && decl.kind.is_property()
+                && decl.context == Context::TypeBody
+                && !decl.is_static()
+                && let Some(owner) = outer
+            {
+                let state = crate::norms::holds_view_state(decl);
+                let held = crate::norms::held_type(file, decl).map_or(0, |held| name_key(&held));
+                if state || held != 0 {
+                    let facts = declared.attributes.get_or_insert_default();
+                    for name in decl.names.iter().chain(decl.name.as_ref()) {
+                        facts.view_members.push((member_key(owner, name), state, held));
+                    }
                 }
             }
             if let Some((_, key)) = function {
@@ -2076,6 +2261,12 @@ impl Declared {
                                     facts.types.push((owner, text.into()));
                                 }
                             }
+                            if needs.has(ScanNeeds::LAYOUT_WRITES) && crate::norms::observable_macro(file, decl) {
+                                facts.observable_types.push(owner);
+                            }
+                            if decl.has_attribute("@MainActor") && !decl.has_modifier("nonisolated") {
+                                facts.main_actor_types.push(owner);
+                            }
                         }
                     }
                     _ => {}
@@ -2144,6 +2335,23 @@ impl Declared {
                 },
                 superclass,
             });
+        }
+        if needs.has(ScanNeeds::LAZY_ROWS) {
+            for (index, name) in crate::norms::lazy_row_names(file) {
+                if let Some(owner) = owner_keys[index] {
+                    declared.attributes.get_or_insert_default().lazy_rows.push(member_key(owner, name));
+                }
+            }
+            for (index, name) in crate::norms::helper_reference_names(file) {
+                let decl = &file.decls[index];
+                if let (Some(owner), Some(helper)) = (decl.parent.and_then(|parent| owner_keys[parent]), &decl.name) {
+                    declared
+                        .attributes
+                        .get_or_insert_default()
+                        .helper_refs
+                        .push((member_key(owner, name), member_key(owner, helper)));
+                }
+            }
         }
         let mut callers = read_uses(file, needs, delegate_owners, &mut scratch);
         if !callers.is_empty() {
@@ -2541,6 +2749,9 @@ pub(crate) struct Index {
     written: Vec<u64>,
     ordered: Vec<u64>,
     ordered_calls: Vec<u64>,
+    main_calls: Vec<u64>,
+    helper_calls: Vec<(u64, u64)>,
+    http_members: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
     tested_references: Vec<u64>,
@@ -2555,6 +2766,7 @@ pub(crate) struct Index {
     nested_optional_aliases: Vec<u64>,
     signatures: Signatures,
     ambiguous_overload_types: KeySet,
+    synchronous_members: Vec<u64>,
     task_callers: Vec<Box<str>>,
     obtained: Vec<(u64, u64)>,
     accepts: Vec<(u64, u64)>,
@@ -2568,6 +2780,11 @@ pub(crate) struct Index {
     macro_conformances: NameRows<u64>,
     wrapped: Vec<u64>,
     type_attributes: NameRows<Box<str>>,
+    view_members: Vec<(u64, bool, u64)>,
+    lazy_rows: Vec<u64>,
+    helper_refs: Vec<(u64, u64)>,
+    observable_types: Vec<u64>,
+    main_actor_types: Vec<u64>,
     ui_roots: Vec<(u64, u32, u32)>,
     ui_names: Vec<Box<[u64]>>,
     dotted: KeySet,
@@ -2972,6 +3189,44 @@ impl Index {
         shapes == VOID_CLOSURE
     }
 
+    fn view_builder_closure(&self, name: &str, label: Option<&str>) -> bool {
+        let names = &self.signatures.names;
+        let builds_synchronously = |parameter: &ClosureParameter| parameter.view_builder;
+        self.closure_signatures(name).any(|signature| {
+            let parameters = &self.signatures.parameters[signature.parameters.clone()];
+            signature.initializer
+                && match label {
+                    Some(label) => parameters
+                        .iter()
+                        .any(|parameter| parameter.label(names) == label && builds_synchronously(parameter)),
+                    None => parameters.last().is_some_and(builds_synchronously),
+                }
+        })
+    }
+
+    fn initializer_labelled(&self, name: &str, label: &str) -> bool {
+        let names = &self.signatures.names;
+        self.closure_signatures(name).any(|signature| {
+            signature.initializer
+                && self.signatures.parameters[signature.parameters.clone()]
+                    .first()
+                    .is_some_and(|parameter| parameter.label(names) == label)
+        })
+    }
+
+    fn synchronous_closure(&self, name: &str, label: Option<&str>) -> bool {
+        let names = &self.signatures.names;
+        self.closure_signatures(name).any(|signature| {
+            let parameters = &self.signatures.parameters[signature.parameters.clone()];
+            match label {
+                Some(label) => {
+                    parameters.iter().any(|parameter| parameter.label(names) == label && parameter.synchronous)
+                }
+                None => parameters.last().is_some_and(|parameter| parameter.synchronous),
+            }
+        })
+    }
+
     fn closure_parameter(
         &self,
         function: &str,
@@ -3278,11 +3533,15 @@ impl Index {
                 index.ordered_calls.extend_from_slice(shapes.section(8));
                 index.returns.extend(pairs(9));
                 index.stored_types.extend(pairs(10));
+                index.main_calls.extend_from_slice(shapes.section(11));
+                index.helper_calls.extend(pairs(12));
+                index.http_members.extend_from_slice(shapes.section(13));
                 flow.extend(shapes.flow);
                 if let Some(texts) = shapes.texts {
                     index.signatures.extend(texts.signatures);
                     index.ambiguous_overload_types.extend(texts.ambiguous_types);
                     index.task_callers.extend(texts.callers);
+                    index.synchronous_members.extend(texts.synchronous_members);
                 }
             }
             if let Some(attributes) = declared.attributes.take() {
@@ -3292,6 +3551,11 @@ impl Index {
                 }
                 macros.extend(attributes.macro_conformances);
                 index.wrapped.extend(attributes.wrapped);
+                index.view_members.extend(attributes.view_members);
+                index.lazy_rows.extend(attributes.lazy_rows);
+                index.helper_refs.extend(attributes.helper_refs);
+                index.observable_types.extend(attributes.observable_types);
+                index.main_actor_types.extend(attributes.main_actor_types);
                 attributes_by_type.extend(attributes.types);
             }
             let mut member_start = 0;
@@ -3379,6 +3643,18 @@ impl Index {
         index.globals = NameRows::of_sorted(globals);
         index.watched_members.sort_unstable();
         index.watched_members.dedup();
+        index.view_members.sort_unstable();
+        index.view_members.dedup();
+        index.lazy_rows.sort_unstable();
+        index.lazy_rows.dedup();
+        index.helper_refs.sort_unstable();
+        index.helper_refs.dedup();
+        index.observable_types.sort_unstable();
+        index.observable_types.dedup();
+        index.main_actor_types.sort_unstable();
+        index.main_actor_types.dedup();
+        index.synchronous_members.sort_unstable();
+        index.synchronous_members.dedup();
         index.shape_refs.sort_unstable_by_key(|shape| shape.owner);
         index.shape_refs.shrink_to_fit();
         index.shape_words.shrink_to_fit();
@@ -3551,7 +3827,12 @@ impl Index {
         index.written.sort_unstable();
         index.written.dedup();
         index.written.shrink_to_fit();
-        for keys in [&mut index.ordered, &mut index.ordered_calls] {
+        index.helper_calls.sort_unstable();
+        index.helper_calls.dedup();
+        index.helper_calls.shrink_to_fit();
+        index.http_members.sort_unstable();
+        index.http_members.dedup();
+        for keys in [&mut index.ordered, &mut index.ordered_calls, &mut index.main_calls] {
             keys.sort_unstable();
             keys.dedup();
             keys.shrink_to_fit();
@@ -3606,7 +3887,11 @@ impl Index {
             | Query::WitnessesRequirement(name, _)
             | Query::WitnessesRequirementOf(name, _)
             | Query::RequiresKnown(name, _)
-            | Query::RequiredOutsideTheRun(name, _) => !self.symbols.matching(TypeRef::written(name)).is_empty(),
+            | Query::RequiredOutsideTheRun(name, _)
+            | Query::ObservableType(name)
+            | Query::PlainClass(name) => !self.symbols.matching(TypeRef::written(name)).is_empty(),
+            Query::ViewStateWrite(owner, member, _) => self.view_members_of(owner, member).next().is_some(),
+            Query::LazyRows(..) => false,
             Query::Subclassed(name) | Query::OverriddenBelow(name, _) => {
                 self.subclasses.contains_key(&name_key(simple_name(name)))
             }
@@ -3631,6 +3916,11 @@ impl Index {
             Query::AliasOf(name, _) => self.aliases_named(name_key(name)).next().is_some(),
             Query::MacroConforms(..)
             | Query::ClosureReturnsVoid(..)
+            | Query::ViewBuilderClosure(..)
+            | Query::SynchronousClosure(..)
+            | Query::InitializerLabelled(..)
+            | Query::HttpMember(..)
+            | Query::SynchronousMember(..)
             | Query::ClosureParameter { .. }
             | Query::KnownType(_)
             | Query::ReferenceType(_)
@@ -3639,6 +3929,8 @@ impl Index {
             | Query::Written(_)
             | Query::OrderedMember(..)
             | Query::OrderedCall(_)
+            | Query::MainThreadHelper(..)
+            | Query::MainActorType(_)
             | Query::CalledInTests(_)
             | Query::CalledOutsideTests(_)
             | Query::ComparesStored(..)
@@ -3702,6 +3994,48 @@ impl Index {
     fn objc_class_conforms(&self, name: u64, protocol: u64, target: u32) -> bool {
         self.kinds_in(TypeRef::simple(name), target) & KINDS == 0
             && self.external().is_some_and(|ext| ext.objc_class_conforms(name, protocol))
+    }
+
+    fn observable_type(&self, name: u64, module: usize) -> bool {
+        let observable = name_key("Observable");
+        self.observable_types.binary_search(&name).is_ok()
+            || self.conforms_keys(name, name_key("ObservableObject"), module)
+            || self.type_attributes.get(&name).is_some_and(|attributes| {
+                attributes.iter().any(|attribute| {
+                    self.macro_conformances.get(&name_key(attribute)).is_some_and(|added| added.contains(&observable))
+                })
+            })
+    }
+
+    fn plain_class_key(&self, name: u64, module: usize) -> bool {
+        let target = u32::try_from(module).unwrap_or(u32::MAX);
+        let own = self.kinds_in(TypeRef::simple(name), target) & (KINDS | PROTOCOL);
+        let kinds = if own == 0 { self.external().map_or(0, |ext| ext.kinds_of(name)) } else { own };
+        kinds == CLASS && !self.observable_type(name, module)
+    }
+
+    fn lazy_rows_shown(&self, member: u64) -> bool {
+        let mut pending = vec![member];
+        let mut seen = KeySet::default();
+        while let Some(key) = pending.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            if self.lazy_rows.binary_search(&key).is_ok() {
+                return true;
+            }
+            let first = self.helper_refs.partition_point(|&(target, _)| target < key);
+            pending.extend(
+                self.helper_refs[first..].iter().take_while(|&&(target, _)| target == key).map(|&(_, user)| user),
+            );
+        }
+        false
+    }
+
+    fn view_members_of(&self, owner: &str, member: &str) -> impl Iterator<Item = &(u64, bool, u64)> {
+        let key = member_key(qualified_key(owner), member);
+        let first = self.view_members.partition_point(|&(other, ..)| other < key);
+        self.view_members[first..].iter().take_while(move |&&(other, ..)| other == key)
     }
 
     fn conforms_keys(&self, name: u64, protocol: u64, module: usize) -> bool {
@@ -4554,6 +4888,27 @@ impl Index {
                 self.ordered_calls.binary_search(&key).is_ok()
                     && self.globals.get(&key).is_some_and(|slots| slots.len() == 1)
             }
+            Query::MainThreadHelper(owner, method) => {
+                let owner = qualified_key(owner);
+                let mut visited = vec![member_key(owner, method)];
+                let mut pending = visited.clone();
+                while let Some(key) = pending.pop() {
+                    if self.main_calls.binary_search(&key).is_ok() {
+                        return true;
+                    }
+                    let first = self.helper_calls.partition_point(|&(called, _)| called < key);
+                    for &(called, caller) in &self.helper_calls[first..] {
+                        if called != key {
+                            break;
+                        }
+                        if !visited.contains(&caller) {
+                            visited.push(caller);
+                            pending.push(caller);
+                        }
+                    }
+                }
+                false
+            }
             Query::CalledInTests(name) => self.tested_references.binary_search(&name_key(name)).is_ok(),
             Query::ComparesStored(name, compared, by_is_equal) => {
                 let compared: Vec<u64> = compared.iter().map(|name| name_key(name)).collect();
@@ -4615,6 +4970,18 @@ impl Index {
                     .any(|&(_, alias, _)| self.has_visible_member(alias, member, target))
             }
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
+            Query::ViewBuilderClosure(name, label) => self.view_builder_closure(name, label.as_deref()),
+            Query::SynchronousClosure(name, label) => self.synchronous_closure(name, label.as_deref()),
+            Query::InitializerLabelled(name, label) => self.initializer_labelled(name, label),
+            Query::HttpMember(owner, member) => {
+                self.http_members.binary_search(&member_key(qualified_key(owner), member)).is_ok()
+            }
+            Query::SynchronousMember(owner, name, label) => {
+                let method = member_key(qualified_key(owner), name);
+                self.synchronous_members
+                    .binary_search(&member_key(method, label.as_deref().unwrap_or("\0last")))
+                    .is_ok()
+            }
             Query::ClosureParameter { function, owner, call, effect } => {
                 self.closure_parameter(function, owner, call, *effect, target)
             }
@@ -4652,6 +5019,19 @@ impl Index {
                     })
                 })
             }
+            Query::ObservableType(name) => self.observable_type(name_key(name), module),
+            Query::PlainClass(name) => {
+                let imports = slot.and_then(|slot| self.file_imports.get(slot));
+                self.kinds_written_in(name, imports, target) == CLASS && !self.observable_type(name_key(name), module)
+            }
+            Query::LazyRows(owner, member) => self.lazy_rows_shown(member_key(qualified_key(owner), member)),
+            Query::ViewStateWrite(owner, member, nested) => {
+                self.view_members_of(owner, member).any(|&(_, state, held)| match (*nested, held) {
+                    (false, _) | (true, 0) => state,
+                    (true, held) if state => !self.plain_class_key(held, module),
+                    (true, held) => self.observable_type(held, module),
+                })
+            }
             Query::AliasOf(name, target) => {
                 let wanted = [qualified_key(target), qualified_key(&format!("Swift.{target}"))];
                 let asked = u32::try_from(module).unwrap_or(u32::MAX);
@@ -4669,6 +5049,7 @@ impl Index {
                 }
                 false
             }
+            Query::MainActorType(name) => self.main_actor_types.binary_search(&qualified_key(name)).is_ok(),
             Query::TypeKeepsMember(name, member) => {
                 self.type_attributes.get(&qualified_key(name)).is_some_and(|attributes| {
                     attributes.iter().any(|attribute| {
