@@ -173,6 +173,7 @@ Suppress a finding with `// regula:disable-next-line NORM`, `// regula:disable-l
 around a range of lines (NORM may be a comma-separated list, or `all`; ` -- ` starts a reason).
 `regula:todo`, `todo-line` and `todo-next-line` are the same, for breaches to come back to.
 A configuration inherits other files with `inherit = [\"regula.todo.toml\", ...]`.
+`regula --version` (or `regula version`) prints the version.
 Exit status: 0 clean, 1 findings or a file not read, parsed or written, 2 usage or configuration, 3 a norm failed.";
 
 fn help() -> String {
