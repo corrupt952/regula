@@ -2082,7 +2082,17 @@ impl Norm for LockWithoutDeferUnlock {
     }
 }
 
-const ADDED_LOOP_FORMATTERS: [&str; 2] = ["DateIntervalFormatter", "PersonNameComponentsFormatter"];
+const LOOP_FORMATTERS: [&str; 9] = [
+    "DateFormatter",
+    "ISO8601DateFormatter",
+    "NumberFormatter",
+    "ByteCountFormatter",
+    "DateComponentsFormatter",
+    "RelativeDateTimeFormatter",
+    "MeasurementFormatter",
+    "DateIntervalFormatter",
+    "PersonNameComponentsFormatter",
+];
 const LOCALIZED_STRING_FORMATTERS: [(&str, &[&str]); 2] =
     [("DateFormatter", &["from", "dateStyle", "timeStyle"]), ("NumberFormatter", &["from", "number"])];
 
@@ -2104,14 +2114,14 @@ fn without_init(written: &str) -> &str {
     written.strip_suffix("init").and_then(|head| head.trim_end().strip_suffix('.')).unwrap_or(written)
 }
 
-fn added_formatter_use(file: &SourceFile, call: usize, callee: usize) -> Option<(&'static str, String)> {
+fn formatter_use(file: &SourceFile, call: usize, callee: usize) -> Option<(&'static str, String)> {
     let spelled: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
     let written = without_init(&spelled);
     let (module, path) = match written.split_once('.') {
         Some(("Foundation", rest)) => (Some("Foundation"), rest),
         _ => (None, written),
     };
-    if let Some(name) = ADDED_LOOP_FORMATTERS.into_iter().find(|&name| name == path) {
+    if let Some(name) = LOOP_FORMATTERS.into_iter().find(|&name| name == path) {
         return Some((
             module.unwrap_or(name),
             format!(
@@ -2150,38 +2160,13 @@ impl Norm for FormatterInLoop {
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let parts = syntax.children(call);
             let Some(callee) = parts.first() else { continue };
-            if let Some((root, message)) = added_formatter_use(file, call, callee) {
-                if !inside_loop_in_same_scope(file, call) || file.bindings().hides(root, node_range(file, callee).0) {
-                    continue;
-                }
-                let (start, end) = node_range(file, call);
-                reporter.report(start, end, message);
-                reporter.unless(Query::Global(root.to_string()));
-                continue;
-            }
-            let spelled = node_text(file, callee).trim();
-            let name = without_init(spelled).trim().rsplit('.').next().unwrap_or_default().trim();
-            if !matches!(
-                name,
-                "DateFormatter"
-                    | "ISO8601DateFormatter"
-                    | "NumberFormatter"
-                    | "ByteCountFormatter"
-                    | "DateComponentsFormatter"
-                    | "RelativeDateTimeFormatter"
-                    | "MeasurementFormatter"
-            ) {
-                continue;
-            }
-            if !inside_loop_in_same_scope(file, call) {
+            let Some((root, message)) = formatter_use(file, call, callee) else { continue };
+            if !inside_loop_in_same_scope(file, call) || file.bindings().hides(root, node_range(file, callee).0) {
                 continue;
             }
             let (start, end) = node_range(file, call);
-            reporter.report(
-                start,
-                end,
-                format!("Hoist `{name}()` out of the loop; allocating a Foundation formatter on every iteration is expensive."),
-            );
+            reporter.report(start, end, message);
+            reporter.unless(Query::Global(root.to_string()));
         }
         Ok(())
     }
@@ -3246,7 +3231,38 @@ mod tests {
                     "Hoist `{name}()` out of the loop; allocating a Foundation formatter on every iteration is expensive."
                 )
             );
-            assert!(found[0][0].unless.is_none());
+            assert_eq!(found[0][0].unless, Some(Query::Global(name.to_string())), "{name}");
+        }
+    }
+
+    #[test]
+    fn formatter_in_loop_yields_the_original_formatters_to_a_type_of_the_same_name() {
+        for name in [
+            "DateFormatter",
+            "NumberFormatter",
+            "ISO8601DateFormatter",
+            "ByteCountFormatter",
+            "DateComponentsFormatter",
+            "RelativeDateTimeFormatter",
+            "MeasurementFormatter",
+        ] {
+            let source = in_loop(&format!("use({name}().string(from: date))"));
+            for shadow in
+                [format!("struct {name} {{}}"), format!("final class {name} {{}}"), format!("typealias {name} = Other")]
+            {
+                assert!(crate::module::settled(FormatterInLoop, &[&source, &shadow])[0].is_empty(), "{shadow}");
+            }
+            assert_eq!(crate::module::settled(FormatterInLoop, &[&source, "struct Unrelated {}"])[0].len(), 1);
+            let own = format!("struct {name} {{}}\n{source}");
+            assert!(crate::module::settled(FormatterInLoop, &[&own])[0].is_empty(), "{name}");
+            let hidden =
+                format!("func render(_ dates: [Date], {name}: Maker) {{\n  for _ in dates {{ use({name}()) }}\n}}\n");
+            assert!(loop_ranges(&[&hidden]).is_empty(), "{name}");
+            let qualified = in_loop(&format!("use(Foundation.{name}().string(from: date))"));
+            assert_eq!(loop_ranges(&[&qualified]), [format!("Foundation.{name}()")]);
+            assert!(crate::module::settled(FormatterInLoop, &[&qualified, "struct Foundation {}"])[0].is_empty());
+            let nested = in_loop(&format!("use(Other.{name}().string(from: date))"));
+            assert!(loop_ranges(&[&nested]).is_empty(), "{name}");
         }
     }
 
