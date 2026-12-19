@@ -2165,7 +2165,10 @@ impl Norm for FormatterInLoop {
             let parts = syntax.children(call);
             let Some(callee) = parts.first() else { continue };
             let Some((root, message)) = formatter_use(file, call, callee) else { continue };
-            if !inside_loop_in_same_scope(file, call) || file.bindings().hides(root, node_range(file, callee).0) {
+            if !inside_loop_in_same_scope(file, call)
+                || file.bindings().hides(root, node_range(file, callee).0)
+                || super::swiftui::generic_shadows(file, call, root)
+            {
                 continue;
             }
             let (start, end) = node_range(file, call);
@@ -3224,6 +3227,19 @@ mod tests {
             crate::module::settled(FormatterInLoop, &[&qualified, "struct DateComponentsFormatter {}"])[0].len(),
             1
         );
+    }
+
+    #[test]
+    fn formatter_in_loop_yields_to_a_generic_parameter_named_like_the_formatter() {
+        for source in [
+            "func render<DateFormatter: Maker>(_ dates: [Date], as _: DateFormatter.Type) {\n  for _ in dates { _ = DateFormatter() }\n}\n",
+            "struct Box<NumberFormatter: Maker> {\n  func render(_ dates: [Date]) {\n    for _ in dates { _ = NumberFormatter() }\n  }\n}\n",
+            "func render<Foundation: Maker>(_ dates: [Date], as _: Foundation.Type) {\n  for _ in dates { _ = Foundation.DateFormatter() }\n}\n",
+        ] {
+            assert!(loop_ranges(&[source]).is_empty(), "{source}");
+        }
+        let other = "func render<Other: Maker>(_ dates: [Date]) {\n  for _ in dates { _ = DateFormatter() }\n}\n";
+        assert_eq!(loop_ranges(&[other]).len(), 1);
     }
 
     #[test]

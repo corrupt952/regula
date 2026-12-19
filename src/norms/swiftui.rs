@@ -619,7 +619,7 @@ impl Norm for ForEachConstantViews {
     }
 }
 
-fn generic_shadows(file: &SourceFile, declaration: usize, name: &str) -> bool {
+pub(super) fn generic_shadows(file: &SourceFile, declaration: usize, name: &str) -> bool {
     let syntax = &file.syntax;
     std::iter::once(declaration)
         .chain(syntax.ancestors(declaration))
