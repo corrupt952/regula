@@ -76,6 +76,7 @@ pub(crate) enum Query {
     },
     ReturnsType(String, Vec<String>),
     MemberNominal(String, Vec<String>, Vec<String>),
+    AccessedMember(String, Vec<String>),
     ReturnNominal(String, Vec<String>),
     WithMemberTypes(std::sync::Arc<MemberTypeBatch>, Box<Query>),
     AliasMember(String, String),

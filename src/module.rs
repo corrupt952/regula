@@ -1383,6 +1383,8 @@ fn nominal_member_key(owner: u64, member: &str) -> u64 {
 
 const PARENT: &str = "super";
 
+const ACCESSED: &str = ":accessed";
+
 fn nominal_returns_key(function: &str) -> u64 {
     name_key(&format!("{function}():nominal"))
 }
@@ -1981,7 +1983,13 @@ impl Declared {
                 && decl.context == Context::TypeBody
                 && let Some(owner) = outer
             {
+                let plain = crate::norms::plain_storage(file, index);
                 for name in decl.names.iter().chain(decl.name.as_ref()) {
+                    if !plain {
+                        scratch
+                            .stored_types
+                            .push((nominal_member_key(owner, &format!("{name}{ACCESSED}")), name_key("accessed")));
+                    }
                     if let Some(nominal) = crate::norms::property_nominal(file, index, name) {
                         scratch.stored_types.push((nominal_member_key(owner, name), name_key(nominal)));
                     }
@@ -3008,6 +3016,33 @@ impl Index {
             .is_some_and(|ty| written.iter().any(|name| name_key(name) == ty))
     }
 
+    fn accessed_member(&self, owner: &str, steps: &[String]) -> bool {
+        let Some((last, through)) = steps.split_last() else { return false };
+        let mut owner = qualified_key(owner);
+        for step in through {
+            let Some(next) = self.nominal_of(owner, step, &mut KeySet::default()) else { return false };
+            owner = next;
+        }
+        self.accessed_of(owner, last, &mut KeySet::default())
+    }
+
+    fn accessed_of(&self, owner: u64, member: &str, seen: &mut KeySet) -> bool {
+        if !seen.insert(owner) {
+            return false;
+        }
+        let entries = |key: u64| {
+            let first = self.stored_types.partition_point(|&(other, _)| other < key);
+            self.stored_types[first..].iter().take_while(move |&&(other, _)| other == key).map(|&(_, ty)| ty)
+        };
+        if entries(nominal_member_key(owner, &format!("{member}{ACCESSED}"))).next().is_some() {
+            return true;
+        }
+        if entries(nominal_member_key(owner, member)).next().is_some() {
+            return false;
+        }
+        entries(nominal_member_key(owner, PARENT)).any(|parent| self.accessed_of(parent, member, seen))
+    }
+
     fn nominal_of(&self, owner: u64, member: &str, seen: &mut KeySet) -> Option<u64> {
         if !seen.insert(owner) {
             return None;
@@ -3687,6 +3722,7 @@ impl Index {
             | Query::CasesWithoutPayload(..)
             | Query::ReturnsType(..)
             | Query::MemberNominal(..)
+            | Query::AccessedMember(..)
             | Query::ReturnNominal(..)
             | Query::AliasMember(..)
             | Query::GlobalActor(_)
@@ -4672,6 +4708,7 @@ impl Index {
                 written_as(&self.returns, name_key(function), written) == Some(true)
             }
             Query::MemberNominal(owner, steps, written) => self.member_nominal(owner, steps, written),
+            Query::AccessedMember(owner, steps) => self.accessed_member(owner, steps),
             Query::ReturnNominal(function, written) => {
                 written_as(&self.returns, nominal_returns_key(function), written) == Some(true)
             }

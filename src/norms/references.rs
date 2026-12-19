@@ -531,6 +531,39 @@ pub(crate) fn plus_operand(file: &SourceFile, index: usize) -> Option<Operand<'_
     }
 }
 
+const PLAIN_ATTRIBUTES: &[&str] = &[
+    "@objc",
+    "@nonobjc",
+    "@available",
+    "@MainActor",
+    "@IBOutlet",
+    "@IBInspectable",
+    "@NSManaged",
+    "@usableFromInline",
+    "@inlinable",
+    "@preconcurrency",
+    "@_spi",
+];
+
+pub(crate) fn plain_storage(file: &SourceFile, declared: usize) -> bool {
+    let decl = &file.decls[declared];
+    if decl.computed || decl.attributes.iter().any(|attribute| !PLAIN_ATTRIBUTES.contains(&attribute.name.as_str())) {
+        return false;
+    }
+    let mut observes = false;
+    let mut did_set = false;
+    let mut reads_old_value = false;
+    for token in file.code_between(decl.first, decl.last) {
+        match file.token_text(token) {
+            "willSet" => observes = true,
+            "didSet" => did_set = true,
+            "oldValue" => reads_old_value = true,
+            _ => {}
+        }
+    }
+    !observes && !(did_set && reads_old_value)
+}
+
 pub(super) fn plus_overloaded_here(file: &SourceFile, ty: Option<&str>) -> bool {
     (0..file.decls.len()).filter_map(|index| plus_operand(file, index)).any(|operand| match (operand, ty) {
         (Operand::Any, _) | (_, None) => true,

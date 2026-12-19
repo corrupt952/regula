@@ -1,7 +1,8 @@
 use super::control_flow::has_comment_between;
 use super::nodes::{node_code, node_range, node_text};
 use super::references::{
-    Resolved, declaration, declared_elsewhere, declared_elsewhere_any, plus_overloaded_here, resolve,
+    Lookup, Resolved, declaration, declared_elsewhere, declared_elsewhere_any, plain_storage, plus_overloaded_here,
+    resolve,
 };
 use super::strings;
 use crate::module::Query;
@@ -53,7 +54,11 @@ impl Norm for ConcatenationReassignment {
                 }
                 Some(Resolved::Elsewhere(declared_at, lookup)) => {
                     let wanted = if declared_at == 0 { CONCATENATED_TYPES } else { LOCAL_TYPES };
-                    (None, Some((lookup.unless_other_than(wanted), wanted)))
+                    let accessed = match &lookup {
+                        Lookup::Member(owner, steps) => Some(Query::AccessedMember(owner.clone(), steps.clone())),
+                        Lookup::Call { .. } => None,
+                    };
+                    (None, Some((lookup.unless_other_than(wanted), wanted, accessed)))
                 }
                 _ => continue,
             };
@@ -72,7 +77,10 @@ impl Norm for ConcatenationReassignment {
                 let fix = vec![Edit { start: target_end, end: right_start, text: " += ".to_string() }];
                 reporter.report_with_fix(start, end, message, fix);
             }
-            if let Some((unresolved, wanted)) = resolution {
+            if let Some((unresolved, wanted, accessed)) = resolution {
+                if let Some(accessed) = accessed {
+                    reporter.unless(accessed);
+                }
                 reporter.unless(unresolved);
                 reporter.unless(Query::Either(
                     Box::new(Query::PlusOverloaded(None)),
@@ -142,38 +150,8 @@ impl Norm for ConcatenationReassignment {
     }
 }
 
-const PLAIN_ATTRIBUTES: &[&str] = &[
-    "@objc",
-    "@nonobjc",
-    "@available",
-    "@MainActor",
-    "@IBOutlet",
-    "@IBInspectable",
-    "@NSManaged",
-    "@usableFromInline",
-    "@inlinable",
-    "@preconcurrency",
-    "@_spi",
-];
-
 fn appends_in_place(file: &SourceFile, target: usize) -> bool {
-    let Some(declared) = declaration(file, target) else { return true };
-    let decl = &file.decls[declared];
-    if decl.computed || decl.attributes.iter().any(|attribute| !PLAIN_ATTRIBUTES.contains(&attribute.name.as_str())) {
-        return false;
-    }
-    let mut observes = false;
-    let mut did_set = false;
-    let mut reads_old_value = false;
-    for token in file.code_between(decl.first, decl.last) {
-        match file.token_text(token) {
-            "willSet" => observes = true,
-            "didSet" => did_set = true,
-            "oldValue" => reads_old_value = true,
-            _ => {}
-        }
-    }
-    !observes && !(did_set && reads_old_value)
+    declaration(file, target).is_none_or(|declared| plain_storage(file, declared))
 }
 
 #[cfg(test)]
@@ -220,6 +198,32 @@ mod tests {
         ] {
             assert_eq!(findings(source).0, 1, "{source}");
         }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPropertyDeclaredInAnotherFile_ReportsOnlyAPlainStoredOne() {
+        let user = "extension Log {\n  func add(_ line: String) {\n    text = text + line\n  }\n}\n";
+        for (declaration, expected) in [
+            ("final class Log {\n  var text: String = \"\"\n}\n", 1),
+            ("final class Log {\n  var text: String = \"\" {\n    didSet { print(text) }\n  }\n}\n", 1),
+            (
+                "final class Log {\n  private var storage = \"\"\n  var text: String {\n    get { storage }\n    set { storage = newValue }\n  }\n}\n",
+                0,
+            ),
+            ("final class Log {\n  var text: String = \"\" {\n    willSet { print(newValue) }\n  }\n}\n", 0),
+            ("final class Log {\n  var text: String = \"\" {\n    didSet { print(oldValue) }\n  }\n}\n", 0),
+            ("import SwiftUI\nfinal class Log {\n  @State var text: String = \"\"\n}\n", 0),
+            ("final class Log {\n  @Published var text: String = \"\"\n}\n", 0),
+        ] {
+            let found = crate::module::settled(ConcatenationReassignment, &[user, declaration]);
+
+            assert_eq!(found[0].len(), expected, "{declaration}");
+        }
+        let inherited = "class Base {\n  var text: String { get { \"\" } set {} }\n}\n";
+        let child = "final class Log: Base {\n  func add(_ line: String) {\n    text = text + line\n  }\n}\n";
+        assert_eq!(crate::module::settled(ConcatenationReassignment, &[child, inherited])[0].len(), 0);
+        let plain = "class Base {\n  var text: String = \"\"\n}\n";
+        assert_eq!(crate::module::settled(ConcatenationReassignment, &[child, plain])[0].len(), 1);
     }
 
     #[test]
@@ -613,13 +617,13 @@ mod tests {
     }
 
     #[test]
-    fn concatenationReassignment_WithAnInheritedMemberDeclaredInAnotherFile_Reports() {
+    fn concatenationReassignment_WithAnInheritedMemberDeclaredInAnotherFile_ReportsTheStoredOnes() {
         let base = "class Base {\n  var text = \"\"\n}\nprotocol Tagged {}\nextension Tagged {\n  var tag: String { get { \"\" } set {} }\n}\nfinal class Other {}\n";
         let users = "final class Child: Base {\n  func add(_ x: String) {\n    text = text + x\n    self.text = self.text + x\n  }\n}\nstruct Item: Tagged {\n  mutating func add(_ x: String) {\n    tag = tag + x\n  }\n}\nextension Other {\n  func add(_ x: String) {\n    text = text + x\n  }\n}\n";
 
         let found = crate::module::settled(ConcatenationReassignment, &[base, users]);
 
-        assert_eq!(found[1].len(), 3);
+        assert_eq!(found[1].len(), 2);
     }
 
     #[test]
