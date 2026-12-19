@@ -2154,9 +2154,22 @@ const LAYOUT_CALLBACK: &str = "onGeometryChange";
 const COMPARISONS: [&str; 6] = ["==", "!=", "<", ">", "<=", ">="];
 const LAYOUT_WRAPPERS: [&str; 3] = ["DispatchQueue.main.async", "withAnimation", "SwiftUI.withAnimation"];
 
+const CONTINUOUS_TRANSFORMS: [&str; 6] = ["CGFloat", "Double", "Int", "CGSize", "CGRect", "CGPoint"];
+
 fn layout_callback(file: &SourceFile, call: usize) -> Option<usize> {
     let callee = file.syntax.children(call).first()?;
     if super::nodes::accessed_member(file, callee)? != LAYOUT_CALLBACK {
+        return None;
+    }
+    let arguments = call_arguments(file, call)?;
+    let transformed = file.syntax.children(arguments).into_iter().find_map(|argument| {
+        (argument_label(file, argument) == Some("for")).then(|| argument_value(file, argument)).flatten()
+    })?;
+    let syntax = &file.syntax;
+    let [base] = syntax.children(transformed).exact()?;
+    let is_metatype = syntax.kind(transformed) == NodeKind::MemberAccessExpr
+        && file.code_of(transformed).last().is_some_and(|&last| file.code_text(last) == "self");
+    if !is_metatype || !CONTINUOUS_TRANSFORMS.contains(&node_text(file, base).trim()) {
         return None;
     }
     labeled_closure(file, call, "action", &["of"])
@@ -2181,6 +2194,38 @@ fn compares(file: &SourceFile, node: usize) -> bool {
         .any(|operator| COMPARISONS.contains(&node_text(file, operator).trim()))
 }
 
+fn flag_of_comparison(file: &SourceFile, condition: usize, action: usize) -> bool {
+    let syntax = &file.syntax;
+    let name = match file.code_of(condition) {
+        [name] => *name,
+        [negation, name] if file.code_text(*negation) == "!" => *name,
+        _ => return false,
+    };
+    if file.code_token(name).kind != crate::syntax::TokenKind::Ident {
+        return false;
+    }
+    let name = file.code_text(name);
+    let Some(declared) = file.bindings().declared_by(name, syntax.nodes[condition].start as usize) else {
+        return false;
+    };
+    let decl = &file.decls[declared];
+    let Some((first, last)) = decl.value else { return false };
+    let (from, to) = (file.tokens[first].start(), file.tokens[last].end());
+    decl.kind == SourceDeclKind::Let
+        && decl.context == Context::CodeBody
+        && from >= syntax.nodes[action].start as usize
+        && syntax.of_kind_within(NodeKind::BinaryOperatorExpr, action).any(|operator| {
+            let span = &syntax.nodes[operator];
+            from <= span.start as usize
+                && span.end as usize <= to
+                && COMPARISONS.contains(&node_text(file, operator).trim())
+        })
+}
+
+fn compares_or_flags(file: &SourceFile, condition: usize, action: usize) -> bool {
+    compares(file, condition) || flag_of_comparison(file, condition, action)
+}
+
 fn exits_early(file: &SourceFile, statement: usize) -> bool {
     let syntax = &file.syntax;
     let scope = owner(file, statement);
@@ -2190,18 +2235,18 @@ fn exits_early(file: &SourceFile, statement: usize) -> bool {
         .any(|exit| owner(file, exit) == scope)
 }
 
-fn guards_by_comparison(file: &SourceFile, statement: usize) -> bool {
+fn guards_by_comparison(file: &SourceFile, statement: usize, action: usize) -> bool {
     let syntax = &file.syntax;
     match syntax.kind(statement) {
         NodeKind::GuardStmt => syntax
             .children(statement)
             .into_iter()
             .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement)
-            .any(|condition| compares(file, condition)),
+            .any(|condition| compares_or_flags(file, condition, action)),
         NodeKind::IfExpr => {
             let conditions =
                 syntax.children(statement).into_iter().filter(|&part| syntax.kind(part) == NodeKind::ConditionElement);
-            let compared = conditions.into_iter().any(|condition| compares(file, condition));
+            let compared = conditions.into_iter().any(|condition| compares_or_flags(file, condition, action));
             let branches: Vec<usize> = syntax
                 .children(statement)
                 .into_iter()
@@ -2223,7 +2268,7 @@ fn guarded_by_comparison(file: &SourceFile, assignment: usize, action: usize) ->
                     .children(ancestor)
                     .into_iter()
                     .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement);
-                if conditions.into_iter().any(|condition| compares(file, condition)) {
+                if conditions.into_iter().any(|condition| compares_or_flags(file, condition, action)) {
                     return true;
                 }
             }
@@ -2232,7 +2277,7 @@ fn guarded_by_comparison(file: &SourceFile, assignment: usize, action: usize) ->
                     .children(ancestor)
                     .into_iter()
                     .take_while(|&statement| statement != below)
-                    .any(|statement| guards_by_comparison(file, statement));
+                    .any(|statement| guards_by_comparison(file, statement, action));
                 if before {
                     return true;
                 }
@@ -2409,7 +2454,6 @@ impl Norm for GuardedLayoutWrite {
         description: "In the action of `onGeometryChange(for:of:action:)`, test whether the change is bigger than a threshold before writing a `@State`, `@Binding` or observable property; a view's geometry can change often, and Apple advises this test to reduce how often the write updates the views that depend on it",
         known_problems: &[
             "Only a write to a `@State` or `@Binding` property, or to a property of an observable object held in a property, is reported; a write through a function call, a key path or a type the run cannot see goes unreported.",
-            "A guard counts when an `if` or `guard` around the write, or an earlier `if` that leaves the closure, compares with `==`, `!=`, `<`, `>`, `<=` or `>=`; a flag that is not a comparison does not.",
         ],
         references: &[
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
@@ -6296,6 +6340,43 @@ extension Row {
             for modifier in [geometry(action), preference(action)] {
                 assert!(layout_ranges(&panel(state, &modifier)).is_empty(), "{modifier}");
             }
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAFlagBoundToAComparison_ReportsNothing() {
+        let state = "@State private var width: CGFloat = 0";
+        for action in [
+            "        let changed = abs(newWidth - width) > 1\n        if changed {\n          width = newWidth\n        }",
+            "        let changed = newWidth != width\n        guard changed else { return }\n        width = newWidth",
+            "        let unchanged = newWidth == width\n        if unchanged { return }\n        width = newWidth",
+            "        let unchanged = newWidth == width\n        if !unchanged { width = newWidth }",
+        ] {
+            assert!(layout_ranges(&panel(state, &geometry(action))).is_empty(), "{action}");
+        }
+        for action in [
+            "        let ready = isReady\n        if ready { width = newWidth }",
+            "        var changed = newWidth != width\n        changed = true\n        if changed { width = newWidth }",
+            "        if changed { width = newWidth }",
+        ] {
+            assert_eq!(layout_ranges(&panel(state, &geometry(action))).len(), 1, "{action}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithATransformThatIsNotANumberOrAGeometry_ReportsNothing() {
+        let state = "@State private var isWide = false";
+        for transform in ["Bool.self", "String.self", "Edge.Set.self"] {
+            let modifier = format!(
+                ".onGeometryChange(for: {transform}) {{ proxy in\n        proxy.size.width > 400\n      }} action: {{ wide in\n        isWide = wide\n      }}"
+            );
+            assert!(layout_ranges(&panel(state, &modifier)).is_empty(), "{transform}");
+        }
+        for transform in ["CGFloat", "Double", "Int", "CGSize", "CGRect", "CGPoint"] {
+            let modifier = format!(
+                ".onGeometryChange(for: {transform}.self) {{ proxy in\n        proxy.size\n      }} action: {{ value in\n        isWide = value\n      }}"
+            );
+            assert_eq!(layout_ranges(&panel(state, &modifier)), ["isWide = value"], "{transform}");
         }
     }
 
