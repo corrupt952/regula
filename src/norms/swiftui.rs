@@ -303,21 +303,33 @@ pub(crate) fn lazy_row_names(file: &SourceFile) -> Vec<(usize, &str)> {
             continue;
         };
         let Some(index) = decl_index_of(file, owner) else { continue };
-        for closure in syntax.of_kind_within(NodeKind::ClosureExpr, call) {
-            if closure_owner_call(file, closure) != Some(call) {
-                continue;
-            }
-            for &token in code_slice(file, closure) {
-                if matches!(
-                    file.code_token(token).kind,
-                    crate::syntax::TokenKind::Ident | crate::syntax::TokenKind::RawIdent
-                ) {
-                    names.push((index, unquoted(file.code_text(token))));
-                }
+        for (node, name) in named_views(file, call) {
+            if matches!(reach(file, node), Some((Reach::Container(shown_by, ..), _)) if shown_by == call) {
+                names.push((index, name));
             }
         }
     }
     names
+}
+
+fn named_views(file: &SourceFile, within: usize) -> Vec<(usize, &str)> {
+    let syntax = &file.syntax;
+    let mut named: Vec<(usize, &str)> = syntax
+        .of_kind_within(NodeKind::DeclReferenceExpr, within)
+        .map(|node| (node, unquoted(node_text(file, node).trim())))
+        .filter(|&(_, name)| name != "self")
+        .collect();
+    for node in syntax.of_kind_within(NodeKind::MemberAccessExpr, within) {
+        let [base] = syntax.children(node).exact().unwrap_or([node]);
+        if base != node
+            && syntax.kind(base) == NodeKind::DeclReferenceExpr
+            && node_text(file, base).trim() == "self"
+            && let Some(&member) = file.code_of(node).last()
+        {
+            named.push((node, unquoted(file.code_text(member))));
+        }
+    }
+    named
 }
 
 pub(crate) fn helper_reference_names(file: &SourceFile) -> Vec<(usize, &str)> {
@@ -327,26 +339,45 @@ pub(crate) fn helper_reference_names(file: &SourceFile) -> Vec<(usize, &str)> {
     }
     let mut names = Vec::new();
     for (index, decl) in file.decls.iter().enumerate() {
-        let Some((open, close)) = decl.body else { continue };
-        if !matches!(decl.kind, SourceDeclKind::Func | SourceDeclKind::Var)
+        if decl.body.is_none()
+            || !matches!(decl.kind, SourceDeclKind::Func | SourceDeclKind::Var)
             || decl.context != Context::TypeBody
             || decl.parent.is_none()
             || !view_returned(file, decl)
         {
             continue;
         }
-        for token in file.code_between(open, close) {
-            if matches!(file.tokens[token].kind, crate::syntax::TokenKind::Ident | crate::syntax::TokenKind::RawIdent) {
-                names.push((index, unquoted(file.token_text(token))));
+        let kind = if decl.kind == SourceDeclKind::Func { DeclKind::Func } else { DeclKind::Var };
+        let start = file.decl_start(decl);
+        let Some(helper) =
+            file.syntax.of_kind(NodeKind::Decl(kind)).find(|&node| file.syntax.nodes[node].start as usize == start)
+        else {
+            continue;
+        };
+        for (node, name) in named_views(file, helper) {
+            if matches!(reach(file, node), Some((Reach::Decl(shown_by), _)) if shown_by == helper) {
+                names.push((index, name));
             }
         }
     }
     names
 }
 
+enum Reach {
+    Container(usize, &'static str, &'static str),
+    Decl(usize),
+}
+
 fn lazy_container(file: &SourceFile, call: usize) -> Option<(RowsIn, Vec<&'static str>)> {
+    match reach(file, call)? {
+        (Reach::Decl(parent), passed) => Some((rows_helper(file, parent)?, passed)),
+        (Reach::Container(_, name, root), passed) => Some((RowsIn::Container(name, root), passed)),
+    }
+}
+
+fn reach(file: &SourceFile, start: usize) -> Option<(Reach, Vec<&'static str>)> {
     let syntax = &file.syntax;
-    let mut node = call;
+    let mut node = start;
     let mut passed = Vec::new();
     loop {
         let parent = syntax.parent(node)?;
@@ -356,12 +387,12 @@ fn lazy_container(file: &SourceFile, call: usize) -> Option<(RowsIn, Vec<&'stati
             {
                 node = parent;
             }
-            NodeKind::Decl(DeclKind::Func | DeclKind::Var) => return Some((rows_helper(file, parent)?, passed)),
+            NodeKind::Decl(DeclKind::Func | DeclKind::Var) => return Some((Reach::Decl(parent), passed)),
             NodeKind::FunctionCallExpr | NodeKind::Decl(_) | NodeKind::SourceFile => return None,
             NodeKind::ClosureExpr => {
                 let owner = closure_owner_call(file, parent)?;
                 if let Some((name, root)) = view_call_among(file, owner, &LAZY_CONTAINERS) {
-                    return Some((RowsIn::Container(name, root), passed));
+                    return Some((Reach::Container(owner, name, root), passed));
                 }
                 let (name, root) = view_call_among(file, owner, &TRANSPARENT_CONTAINERS)?;
                 if name == "Section" && matches!(closure_label(file, parent), Some("header" | "footer")) {
@@ -5420,6 +5451,35 @@ extension Row {
         let hidden = "import SwiftUI\nextension Rows {\n  var shown: some View { rows }\n}\n";
         let list = "import SwiftUI\nstruct Rows: View {\n  var body: some View { List { shown } }\n}\n";
         assert_eq!(settled(ForEachConstantViews, &[helper, hidden, list])[0].len(), 1);
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAHelperNamedOnlyInsideAnotherViewOrAsAMember_ReportsNothing() {
+        let rows = "var rows: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }";
+        let shown = |shown: &str, other: &str| {
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  {rows}\n  {other}\n  var body: some View {{ List {{ {shown} }} }}\n}}\n"
+            )
+        };
+        for source in [
+            shown("VStack { rows }", ""),
+            shown("Text(title).overlay { rows }", ""),
+            shown("ForEach(items) { Text($0.rows) }", ""),
+            shown("Text(model.rows)", ""),
+            shown("Row(rows: items)", ""),
+            shown("sheetRows", "var sheetRows: some View { VStack { rows } }"),
+        ] {
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{source}");
+        }
+        for source in [
+            shown("rows", ""),
+            shown("self.rows", ""),
+            shown("rows.padding()", ""),
+            shown("Group { rows }", ""),
+            shown("sheetRows", "var sheetRows: some View { Group { rows } }"),
+        ] {
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["if"], "{source}");
+        }
     }
 
     #[test]
