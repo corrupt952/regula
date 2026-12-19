@@ -2311,6 +2311,18 @@ fn within_action(file: &SourceFile, assignment: usize, action: usize) -> bool {
     true
 }
 
+fn key_path_member(file: &SourceFile, subscript: usize) -> Option<String> {
+    let syntax = &file.syntax;
+    let arguments = call_arguments(file, subscript)?;
+    let [argument] = syntax.children(arguments).exact()?;
+    let path = argument_value(file, argument)?;
+    if argument_label(file, argument) != Some("keyPath") || syntax.kind(path) != NodeKind::KeyPathExpr {
+        return None;
+    }
+    let last = *file.code_of(path).last()?;
+    (file.code_token(last).kind == crate::syntax::TokenKind::Ident).then(|| unquoted(file.code_text(last)).to_string())
+}
+
 fn written_path(file: &SourceFile, target: usize) -> Option<(Vec<String>, usize)> {
     let syntax = &file.syntax;
     let mut names = Vec::new();
@@ -2320,7 +2332,7 @@ fn written_path(file: &SourceFile, target: usize) -> Option<(Vec<String>, usize)
             NodeKind::MemberAccessExpr => {
                 names.push(unquoted(file.code_text(*file.code_of(node).last()?)).to_string());
             }
-            NodeKind::SubscriptCallExpr => names.push("[]".to_string()),
+            NodeKind::SubscriptCallExpr => names.push(key_path_member(file, node).unwrap_or_else(|| "[]".to_string())),
             NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {}
             _ => break,
         }
@@ -2445,6 +2457,60 @@ fn layout_state_write(file: &SourceFile, target: usize) -> Option<Vec<Query>> {
     }
 }
 
+fn called_member(file: &SourceFile, call: usize) -> Option<(&str, bool, usize)> {
+    let callee = file.syntax.children(call).first()?;
+    match file.code_of(callee) {
+        [name] => Some((file.code_text(*name), false, callee)),
+        [receiver, dot, name] if file.code_text(*receiver) == "self" && file.code_text(*dot) == "." => {
+            Some((file.code_text(*name), true, callee))
+        }
+        _ => None,
+    }
+}
+
+fn function_state_write(file: &SourceFile, call: usize) -> Option<(String, String, Vec<Query>)> {
+    let syntax = &file.syntax;
+    let (name, through_self, callee) = called_member(file, call)?;
+    let at = syntax.nodes[callee].start as usize;
+    let owner = enclosing_type(file, at)?;
+    let type_name = file.decls[owner].name.as_deref();
+    let mut declared = file.decls.iter().enumerate().filter(|(_, decl)| {
+        decl.kind == SourceDeclKind::Func
+            && decl.name.as_deref() == Some(name)
+            && decl.context == Context::TypeBody
+            && decl.parent.is_some_and(|parent| {
+                parent == owner || type_name.is_some() && file.decls[parent].name.as_deref() == type_name
+            })
+    });
+    let (function, _) = declared.next()?;
+    if declared.next().is_some() {
+        return None;
+    }
+    if !through_self {
+        let shadowed = file.bindings().parameter_of(name, at).is_some()
+            || file.bindings().declared_by(name, at).is_some_and(|found| found != function);
+        if shadowed {
+            return None;
+        }
+    }
+    let start = file.decl_start(&file.decls[function]);
+    let node =
+        syntax.of_kind(NodeKind::Decl(DeclKind::Func)).find(|&node| syntax.nodes[node].start as usize == start)?;
+    let body = syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::CodeBlock)?;
+    syntax.of_kind_within(NodeKind::SequenceExpr, body).find_map(|sequence| {
+        let [target, operator] = syntax.children(sequence).first_chunk()?;
+        if !is_assignment(file, operator)
+            || !within_action(file, sequence, body)
+            || guarded_by_comparison(file, sequence, body)
+        {
+            return None;
+        }
+        let queries = layout_state_write(file, target)?;
+        let written: String = node_text(file, target).chars().filter(|c| !c.is_whitespace()).collect();
+        Some((name.to_string(), written, queries))
+    })
+}
+
 pub(super) struct GuardedLayoutWrite;
 
 impl Norm for GuardedLayoutWrite {
@@ -2453,7 +2519,7 @@ impl Norm for GuardedLayoutWrite {
         group: Lint,
         description: "In the action of `onGeometryChange(for:of:action:)`, test whether the change is bigger than a threshold before writing a `@State`, `@Binding` or observable property; a view's geometry can change often, and Apple advises this test to reduce how often the write updates the views that depend on it",
         known_problems: &[
-            "Only a write to a `@State` or `@Binding` property, or to a property of an observable object held in a property, is reported; a write through a function call, a key path or a type the run cannot see goes unreported.",
+            "A write is reported when the action assigns to a `@State` or `@Binding` property, or to a property of an observable object held in a property, directly, through a key path, or in a function of the same type that the action calls; a function, closure or mutating method of a type the run has no declaration for is not followed.",
         ],
         references: &[
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
@@ -2489,6 +2555,27 @@ impl Norm for GuardedLayoutWrite {
                     end,
                     format!(
                         "Test whether the change is bigger than a threshold before writing `{written}` from `onGeometryChange`; a view's geometry can change often, and each write updates the views that depend on it."
+                    ),
+                );
+                reporter.unless(Query::DeclaresMember(LAYOUT_CALLBACK));
+                for query in queries {
+                    reporter.unless(query);
+                }
+            }
+            for called in syntax.of_kind_within(NodeKind::FunctionCallExpr, action) {
+                if !within_action(file, called, action) {
+                    continue;
+                }
+                let Some((name, written, queries)) = function_state_write(file, called) else { continue };
+                if guarded_by_comparison(file, called, action) {
+                    continue;
+                }
+                let (start, end) = (syntax.nodes[called].start as usize, syntax.nodes[called].end as usize);
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Test whether the change is bigger than a threshold before calling `{name}` from `onGeometryChange`, which writes `{written}`; a view's geometry can change often, and each write updates the views that depend on it."
                     ),
                 );
                 reporter.unless(Query::DeclaresMember(LAYOUT_CALLBACK));
@@ -6394,6 +6481,62 @@ extension Row {
         ] {
             assert_eq!(layout_ranges(&panel(state, &geometry(action))).len(), 1, "{action}");
         }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAWriteThroughAKeyPath_ReportsTheWrite() {
+        let state = "@State private var width: CGFloat = 0\n  var plain: CGFloat = 0";
+        for (action, written) in [
+            ("        self[keyPath: \\.width] = newWidth", "self[keyPath: \\.width] = newWidth"),
+            ("        self[keyPath: \\Panel.width] = newWidth", "self[keyPath: \\Panel.width] = newWidth"),
+        ] {
+            assert_eq!(layout_ranges(&panel(state, &geometry(action))), [written], "{action}");
+        }
+        for action in [
+            "        self[keyPath: \\.plain] = newWidth",
+            "        other[keyPath: \\.width] = newWidth",
+            "        if newWidth != width { self[keyPath: \\.width] = newWidth }",
+        ] {
+            assert!(layout_ranges(&panel(state, &geometry(action))).is_empty(), "{action}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithACallOfAFunctionThatWritesState_ReportsTheCall() {
+        let function = "func apply(_ value: CGFloat) {\n    width = value\n  }";
+        let properties = format!("@State private var width: CGFloat = 0\n  {function}");
+        for (action, called) in [
+            ("        apply(newWidth)", "apply(newWidth)"),
+            ("        self.apply(newWidth)", "self.apply(newWidth)"),
+            ("        withAnimation { apply(newWidth) }", "apply(newWidth)"),
+        ] {
+            assert_eq!(layout_ranges(&panel(&properties, &geometry(action))), [called], "{action}");
+        }
+        let found = settled(GuardedLayoutWrite, &[&panel(&properties, &geometry("        apply(newWidth)"))]);
+        assert_eq!(
+            found[0][0].message,
+            "Test whether the change is bigger than a threshold before calling `apply` from `onGeometryChange`, which writes `width`; a view's geometry can change often, and each write updates the views that depend on it."
+        );
+        for action in [
+            "        if newWidth != width { apply(newWidth) }",
+            "        guard newWidth != width else { return }\n        apply(newWidth)",
+            "        let changed = newWidth != width\n        if changed { apply(newWidth) }",
+        ] {
+            assert!(layout_ranges(&panel(&properties, &geometry(action))).is_empty(), "{action}");
+        }
+        let guarded = "@State private var width: CGFloat = 0\n  func apply(_ value: CGFloat) {\n    guard value != width else { return }\n    width = value\n  }";
+        let local = "@State private var width: CGFloat = 0\n  func apply(_ value: CGFloat) {\n    var width = 0.0\n    width = value\n  }";
+        let overloaded = format!("{properties}\n  func apply(_ value: Int) {{}}");
+        let unrelated =
+            "@State private var width: CGFloat = 0\n  func apply(_ value: CGFloat) {\n    print(value)\n  }";
+        for properties in [guarded, local, unrelated, overloaded.as_str()] {
+            let source = panel(properties, &geometry("        apply(newWidth)"));
+            assert!(layout_ranges(&source).is_empty(), "{properties}");
+        }
+        let other = "struct Other {\n  func apply(_ value: CGFloat) {}\n}";
+        let source = panel(&properties, &geometry("        other.apply(newWidth)"));
+        assert!(layout_ranges(&source).is_empty());
+        assert_eq!(layout_count(&[&panel(&properties, &geometry("        apply(newWidth)")), other]), 1);
     }
 
     #[test]
