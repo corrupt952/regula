@@ -107,6 +107,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
+          cache: false
           install_args: rust github:EmbarkStudios/cargo-deny
 
       - name: cargo deny
@@ -131,6 +132,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
+          cache: false
           install_args: rust
 
       - name: Third-party licenses
