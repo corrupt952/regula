@@ -168,6 +168,9 @@ impl WorkerNorms {
         let mut all = crate::norms::all();
         if let Some(compiled) = &self.compiled_lua {
             for norm in crate::lua::LuaRuntime::load_worker(compiled, &config.lua_limits, &self.lua_meta)? {
+                if all.iter().any(|known| known.id() == norm.id()) {
+                    continue;
+                }
                 all.push(Box::new(norm));
             }
         }
@@ -191,12 +194,26 @@ fn append_lua(all: &mut Vec<Box<dyn Norm>>, config: &Config) -> Result<(), Strin
     if !config.lua.is_empty() {
         for norm in crate::lua::LuaRuntime::load(&config.lua, &config.lua_limits)? {
             if all.iter().any(|known| known.id() == norm.id()) {
-                return Err(format!("the Lua norm {:?} has the id of a built-in norm", norm.id()));
+                warn_shadowed(norm.file(), norm.id());
+                continue;
             }
             all.push(Box::new(norm));
         }
     }
     Ok(())
+}
+
+fn warn_shadowed(file: &str, id: &str) {
+    static WARNED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (file.to_string(), id.to_string());
+    if warned.contains(&key) {
+        return;
+    }
+    eprintln!(
+        "regula: the Lua norm {id:?} in {file} has the id of a built-in norm, which is used instead; remove {file} from `lua = [...]`"
+    );
+    warned.push(key);
 }
 
 fn validate_ids(all: &[Box<dyn Norm>], config: &Config) -> Result<(), String> {

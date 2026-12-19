@@ -257,6 +257,34 @@ fn lsp_binary_reports_a_failing_lua_norm_as_a_diagnostic() {
     assert!(diagnostics.iter().any(|d| d["code"] == "regula" && d["severity"] == 1), "{published}");
 }
 
+#[test]
+fn lsp_binary_serves_a_lua_norm_of_a_built_in_id_with_the_built_in() {
+    let dir = temp_dir("shadowed-norm");
+    std::fs::write(dir.join("regula.toml"), "lua = [\"n.lua\"]\n").expect("write regula.toml");
+    std::fs::write(
+        dir.join("n.lua"),
+        "regula.norm { id = \"duplicate-imports\", check = function(file) file:report { start = 0, finish = 0, message = \"LUA COPY\" } end }\n",
+    )
+    .expect("write n.lua");
+    let text = "import Foundation\nimport Foundation\n";
+    let swift_path = dir.join("A.swift");
+    std::fs::write(&swift_path, text).expect("write A.swift");
+
+    let mut client = LspClient::spawn();
+    client.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": format!("file://{}", dir.display())}}));
+    client.recv();
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": format!("file://{}", swift_path.display()), "languageId": "swift", "version": 1, "text": text}}
+    }));
+    let published = client.recv();
+
+    let diagnostics = published["params"]["diagnostics"].as_array().expect("diagnostics");
+    assert!(diagnostics.iter().any(|d| d["code"] == "duplicate-imports"), "{published}");
+    assert!(diagnostics.iter().all(|d| d["message"] != "LUA COPY"), "{published}");
+}
+
 fn open_and_fix_all(dir: &std::path::Path, name: &str, text: &str) -> (Value, Value) {
     let path = dir.join(name);
     std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
