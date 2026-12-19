@@ -42,6 +42,10 @@ pub(crate) use references::{
     Operand, RECEIVER_PROTOCOLS, plain_storage, plus_operand, property_nominal, property_written,
 };
 pub(crate) use string_count::{callee_name, changed_words};
+pub(crate) use swiftui::{
+    BUILDER_MODIFIERS, INHERITING_MODIFIERS, held_type, helper_reference_names, holds_view_state, http_url_members,
+    lazy_row_names, main_helper_calls, observable_macro,
+};
 pub(crate) use testing::{TestReferences, TestScopes};
 pub(crate) use types::shapes;
 
@@ -119,9 +123,12 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(swiftui::SwiftUiTextBundle),
         Box::new(swiftui::PreferObservableMacro),
         Box::new(swiftui::ForEachIdSelf),
+        Box::new(swiftui::ForEachConstantViews),
         Box::new(swiftui::AccessibilityTapGesture),
         Box::new(swiftui::PreferPreviewMacro),
         Box::new(swiftui::ExpensiveInitInBody),
+        Box::new(swiftui::SyncReadOnMain),
+        Box::new(swiftui::GuardedLayoutWrite),
         Box::new(safety::RedundantSendable),
         Box::new(swiftui::RedundantMainActorOnView),
         Box::new(suppression::RedundantSuppression),
