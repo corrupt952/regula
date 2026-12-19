@@ -978,6 +978,37 @@ fn alias_of_read_type(read: &SynchronousRead) -> Query {
     Query::Not(Box::new(any))
 }
 
+fn written_url_type(written: &str) -> bool {
+    let written: String = written.chars().filter(|c| !c.is_whitespace() && *c != '?' && *c != '!').collect();
+    matches!(written.as_str(), "URL" | "Foundation.URL")
+}
+
+fn written_url_argument(file: &SourceFile, argument: usize) -> bool {
+    let syntax = &file.syntax;
+    match syntax.kind(argument) {
+        NodeKind::ForceUnwrapExpr | NodeKind::TryExpr | NodeKind::AwaitExpr | NodeKind::TupleExpr => {
+            syntax.children(argument).exact().is_some_and(|[inner]| written_url_argument(file, inner))
+        }
+        NodeKind::FunctionCallExpr => syntax.children(argument).first().is_some_and(|callee| {
+            let named: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
+            matches!(named.as_str(), "URL" | "Foundation.URL")
+        }),
+        NodeKind::DeclReferenceExpr => {
+            let name = unquoted(node_text(file, argument).trim());
+            let at = syntax.nodes[argument].start as usize;
+            if let Some(parameter) = file.bindings().parameter_of(name, at) {
+                return node_text(file, parameter)
+                    .split_once(':')
+                    .is_some_and(|(_, written)| written_url_type(written));
+            }
+            file.decls.iter().any(|decl| {
+                decl.name.as_deref() == Some(name) && decl.type_annotation.as_deref().is_some_and(written_url_type)
+            })
+        }
+        _ => false,
+    }
+}
+
 fn http_literal(file: &SourceFile, node: usize) -> bool {
     let text = node_text(file, node).trim_start_matches(['#', '"']);
     text.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
@@ -1665,6 +1696,9 @@ impl Norm for SyncReadOnMain {
                 for query in queries.into_iter().chain(helper) {
                     reporter.unless(query);
                 }
+            }
+            if read.root.is_some() && !remote && !value.is_some_and(|value| written_url_argument(file, value)) {
+                reporter.unless(Query::HasMember(name.clone(), "init".to_string()));
             }
             match read.root {
                 Some(root) => reporter.unless(Query::Global(root.to_string())),
@@ -6296,6 +6330,25 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAProjectInitializerOfTheSameLabel_ReportsOnlyAUrlArgument() {
+        let view = |read: &str| {
+            format!(
+                "import SwiftUI\nstruct Row: View {{\n  let lines: [String]\n  let fileURL: URL\n  var body: some View {{\n    Text({read})\n  }}\n}}\n"
+            )
+        };
+        let own = "extension String {\n  init(contentsOf lines: [String]) {\n    self = lines.joined(separator: \"\\n\")\n  }\n}\n";
+        let lines = view("String(contentsOf: lines)");
+        assert_eq!(settled(SyncReadOnMain, &[&lines])[0].len(), 1);
+        assert!(settled(SyncReadOnMain, &[&lines, own])[0].is_empty());
+        assert!(settled(SyncReadOnMain, &[&format!("{own}{lines}")])[0].is_empty());
+        for url in ["String(contentsOf: fileURL)", "String(contentsOf: URL(fileURLWithPath: path))"] {
+            assert_eq!(settled(SyncReadOnMain, &[&view(url), own])[0].len(), 1, "{url}");
+        }
+        let other = "extension Array {\n  init(contentsOf lines: [String]) { self.init() }\n}\n";
+        assert_eq!(settled(SyncReadOnMain, &[&lines, other])[0].len(), 1);
     }
 
     #[test]
