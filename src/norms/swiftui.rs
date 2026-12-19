@@ -269,6 +269,21 @@ fn lacks_else(file: &SourceFile, statement: usize) -> bool {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "`#available` and `#unavailable` are Swift's availability conditions")]
+fn only_availability(file: &SourceFile, statement: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut conditions = syntax
+        .children(statement)
+        .into_iter()
+        .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement)
+        .peekable();
+    conditions.peek().is_some()
+        && conditions.all(|condition| {
+            let text = node_text(file, condition);
+            text.starts_with("#available") || text.starts_with("#unavailable")
+        })
+}
+
 pub(super) struct ForEachConstantViews;
 
 impl Norm for ForEachConstantViews {
@@ -307,6 +322,7 @@ impl Norm for ForEachConstantViews {
             if let [statement] = statements[..]
                 && syntax.kind(statement) == NodeKind::IfExpr
                 && lacks_else(file, statement)
+                && !only_availability(file, statement)
                 && let Some(&keyword) = file.code_of(statement).first()
             {
                 let token = file.code_token(keyword);
@@ -3762,6 +3778,27 @@ extension Row {
     }
 
     #[test]
+    fn foreachConstantViews_WithAnAvailabilityConditionOnly_ReportsNothing() {
+        for content in [
+            "if #available(iOS 17, *) { Text(item.name) }",
+            "if #unavailable(iOS 17, *) { Text(item.name) }",
+            "if #available(iOS 17, *), #available(macOS 14, *) { Text(item.name) }",
+        ] {
+            let source = rows_in("List", content);
+
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{content}");
+        }
+        for content in [
+            "if #available(iOS 17, *), item.isVisible { Text(item.name) }",
+            "if item.isVisible, #available(iOS 17, *) { Text(item.name) }",
+        ] {
+            let source = rows_in("List", content);
+
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["if"], "{content}");
+        }
+    }
+
+    #[test]
     fn foreachConstantViews_WithATableRowsClosure_ReportsTheIf() {
         let source = "import SwiftUI\nstruct Grid: View {\n  var body: some View {\n    Table(items) {\n      TableColumn(\"a\") { Text($0.a) }\n    } rows: {\n      ForEach(items) { item in\n        if item.isVisible { TableRow(item) }\n      }\n    }\n  }\n}\n";
 
@@ -3778,7 +3815,6 @@ extension Row {
             "if a { A() } else if b { B() }",
             "if a { A() } else if b { B() } else { }",
             "if let value = item.value { A(value) }",
-            "if #available(iOS 17, *) { A() }",
             "if a,\n          b { A() }",
             "if\n          a\n        {\n          A()\n        }",
         ] {
