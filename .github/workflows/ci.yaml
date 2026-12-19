@@ -12,6 +12,10 @@ concurrency:
 
 permissions: {}
 
+env:
+  # Debug info only slows the test build here; a failing assertion still reports its file and line.
+  CARGO_PROFILE_DEV_DEBUG: "false"
+
 defaults:
   run:
     shell: bash
