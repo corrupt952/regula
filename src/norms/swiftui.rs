@@ -429,7 +429,7 @@ fn row_views(file: &SourceFile, statement: usize, passed: &[&'static str], rows:
     let syntax = &file.syntax;
     match syntax.kind(statement) {
         NodeKind::IfExpr => {
-            if lacks_else(file, statement) && !only_availability(file, statement) {
+            if lacks_else(file, statement) && !only_unavailability(file, statement) {
                 rows.conditions.push((statement, passed.to_vec()));
             }
             branch_rows(file, statement, passed, rows);
@@ -479,18 +479,32 @@ fn lacks_else(file: &SourceFile, statement: usize) -> bool {
 }
 
 #[expect(clippy::disallowed_methods, reason = "`#available` and `#unavailable` are Swift's availability conditions")]
-fn only_availability(file: &SourceFile, statement: usize) -> bool {
+fn availability_conditions(file: &SourceFile, statement: usize) -> Option<Vec<bool>> {
     let syntax = &file.syntax;
-    let mut conditions = syntax
+    let conditions: Vec<bool> = syntax
         .children(statement)
         .into_iter()
         .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement)
-        .peekable();
-    conditions.peek().is_some()
-        && conditions.all(|condition| {
+        .map(|condition| {
             let text = node_text(file, condition);
-            text.starts_with("#available") || text.starts_with("#unavailable")
+            if text.starts_with("#available") {
+                Some(true)
+            } else if text.starts_with("#unavailable") {
+                Some(false)
+            } else {
+                None
+            }
         })
+        .collect::<Option<_>>()?;
+    (!conditions.is_empty()).then_some(conditions)
+}
+
+fn only_unavailability(file: &SourceFile, statement: usize) -> bool {
+    availability_conditions(file, statement).is_some_and(|conditions| !conditions.contains(&true))
+}
+
+fn only_availability(file: &SourceFile, statement: usize) -> bool {
+    availability_conditions(file, statement).is_some()
 }
 
 pub(super) struct ForEachConstantViews;
@@ -549,13 +563,16 @@ impl Norm for ForEachConstantViews {
             for (statement, through) in rows.conditions {
                 let Some(&keyword) = file.code_of(statement).first() else { continue };
                 let token = file.code_token(keyword);
-                reporter.report(
-                    token.start(),
-                    token.end(),
+                let message = if only_availability(file, statement) {
+                    format!(
+                        "Give each `ForEach` element in {place} a constant number of views: this `#available` has no `else`, so SwiftUI builds an `AnyView` for it and cannot tell how many views a row makes. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or give it an `else`."
+                    )
+                } else {
                     format!(
                         "Give each `ForEach` element in {place} a constant number of views: this `if` has no `else`, so a row can be empty. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
-                    ),
-                );
+                    )
+                };
+                reporter.report(token.start(), token.end(), message);
                 reporter.unless(Query::Global(foreach_root.to_string()));
                 reporter.unless(container_unless.clone());
                 for root in &through {
@@ -4964,15 +4981,21 @@ extension Row {
     }
 
     #[test]
-    fn foreachConstantViews_WithAnAvailabilityConditionOnly_ReportsNothing() {
+    fn foreachConstantViews_WithAnAvailabilityConditionOnly_ReportsOnlyTheAvailableForm() {
+        let unavailable = rows_in("List", "if #unavailable(iOS 17, *) { Text(item.name) }");
+        assert!(ranges(ForEachConstantViews, &[&unavailable]).is_empty());
         for content in [
             "if #available(iOS 17, *) { Text(item.name) }",
-            "if #unavailable(iOS 17, *) { Text(item.name) }",
             "if #available(iOS 17, *), #available(macOS 14, *) { Text(item.name) }",
         ] {
             let source = rows_in("List", content);
 
-            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{content}");
+            let found = settled(ForEachConstantViews, &[&source]);
+
+            assert_eq!(found[0].len(), 1, "{content}");
+            assert_eq!(&source[found[0][0].start..found[0][0].end], "if", "{content}");
+            assert!(found[0][0].message.contains("`#available`"), "{content}");
+            assert!(found[0][0].message.contains("`AnyView`"), "{content}");
         }
         for content in [
             "if #available(iOS 17, *), item.isVisible { Text(item.name) }",
@@ -5064,7 +5087,7 @@ extension Row {
             assert_eq!(ranges(ForEachConstantViews, &[&source]), found, "{content}");
         }
         for content in [
-            "Text(item.name)\n        if #available(iOS 17, *) { Badge() }",
+            "Text(item.name)\n        if #unavailable(iOS 17, *) { Badge() }",
             "Text(item.name)\n        VStack { AnyView(Badge()) }",
             "Text(item.name)\n        Row(item: item) { if item.ok { Text(\"a\") } }",
             "Text(item.name)\n        if item.ok { A() } else { B() }",
