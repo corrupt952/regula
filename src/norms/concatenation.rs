@@ -1,0 +1,230 @@
+use super::control_flow::has_comment_between;
+use super::nodes::{node_code, node_range, node_text};
+use super::references::reference;
+use super::strings;
+use crate::module::Query;
+use crate::norm::{Edit, Examples, Norm, Options, Reporter};
+use crate::syntax::{NodeKind, SourceFile};
+
+const CONCATENATED_TYPES: &[&str] = &["String", "Substring", "Array", "ArraySlice", "ContiguousArray", "Data"];
+
+pub(super) struct ConcatenationReassignment;
+
+impl Norm for ConcatenationReassignment {
+    norm_meta! {
+        id: "concatenation-reassignment",
+        group: Safety,
+        description: "Append with `a += b` instead of `a = a + b` for a `String` or an array, which builds a second copy of `a` on every assignment",
+        references: &["https://github.com/swiftlang/swift/blob/main/stdlib/public/core/RangeReplaceableCollection.swift"],
+        autocorrect: Safe,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        let syntax = &file.syntax;
+        let types = file.types();
+        for assignment in syntax.of_kind(NodeKind::AssignmentExpr) {
+            let Some(sequence) =
+                syntax.parent(assignment).filter(|&parent| syntax.kind(parent) == NodeKind::SequenceExpr)
+            else {
+                continue;
+            };
+            let elements = syntax.children(sequence);
+            let Some([target, _, left, operator, right]) = elements.exact() else { continue };
+            if node_text(file, operator).trim() != "+" || !types.standard_operator("+") {
+                continue;
+            }
+            let (written, repeated) = (node_code(file, target), node_code(file, left));
+            if written.len() != repeated.len()
+                || !written.iter().zip(&repeated).all(|(&a, &b)| file.token_text(a) == file.token_text(b))
+            {
+                continue;
+            }
+            if !reference(file, target).is_some_and(|(nominal, declared_at)| {
+                CONCATENATED_TYPES.contains(&nominal) && (matches!(nominal, "String" | "Substring") || declared_at == 0)
+            }) {
+                continue;
+            }
+            let (start, target_end) = node_range(file, target);
+            let (right_start, end) = node_range(file, right);
+            let message = format!(
+                "Append with `+=` instead of reassigning `{}`; `a = a + b` copies `a` before storing the result.",
+                node_text(file, target).trim()
+            );
+            if has_comment_between(file, target_end, right_start) {
+                reporter.report(start, end, message);
+            } else {
+                let fix = vec![Edit { start: target_end, end: right_start, text: " += ".to_string() }];
+                reporter.report_with_fix(start, end, message, fix);
+            }
+            reporter
+                .unless(Query::Either(Box::new(Query::Global("+".to_string())), Box::new(Query::DeclaresMember("+"))));
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "var s = \"\"\ns += \"x\"",
+                "var s = \"\"\nlet t = \"x\"\ns = t + s",
+                "var s = \"\"\ns = s + \"a\" + \"b\"",
+                "func f(_ more: [Int]) {\n  var items: [Int] = []\n  items = items + more\n}",
+                "func f(_ more: Data) {\n  var bytes = Data()\n  bytes = bytes + more\n}",
+                "var n = 0\nn = n + 1",
+                "var d: Double = 0\nd = d + 1.5",
+                "var unknown = make()\nunknown = unknown + other",
+                "var s = \"\"\nvar t = \"\"\ns = t + \"x\"",
+                "var s = \"\"\nlet t = \"\"\nt = s + \"x\"",
+                "struct Vec { var x = 0 }\nfunc + (a: Vec, b: Vec) -> Vec { a }\nvar v = Vec()\nv = v + v",
+                "final class A {\n  var items: [Int] = []\n  func add(_ other: [Int]) {\n    self.items = other + self.items\n  }\n}",
+                "final class A {\n  var items: [Int] = []\n  func add(_ other: [Int]) {\n    var items = 0\n    self.items += other\n    items = items + 1\n  }\n}",
+                "final class A {\n  var count = 0\n  func add() {\n    self.count = self.count + 1\n  }\n}",
+                "final class A {\n  var title: String?\n  func add() {\n    self.title = self.title + \"x\"\n  }\n}",
+                "struct String {}\nvar s = String()\ns = s + s",
+                "var s = \"abc\"\nlet note = \"s = s + x\"",
+            ]),
+            invalid: strings(&[
+                "var s = \"\"\ns = s + \"x\"",
+                "func f(_ x: String) {\n  var s: String = \"\"\n  s = s + x\n}",
+                "var items: [Int] = []\nitems = items + [1]",
+                "var items = [1, 2]\nitems = items + other",
+                "final class A {\n  var items: [Int] = []\n  func add(_ other: [Int]) {\n    self.items = self.items + other\n  }\n}",
+                "final class A {\n  var items: [Int] = []\n  func add(_ other: [Int]) {\n    items = items + other\n  }\n}",
+                "func add(_ log: inout String, _ line: String) {\n  log = log + line\n}",
+                "var data = Data()\ndata = data + chunk",
+                "var path: Substring = \"\"\npath = path + tail",
+            ]),
+            fixed: vec![
+                ("var s = \"\"\ns = s + \"x\"\n".to_string(), "var s = \"\"\ns += \"x\"\n".to_string()),
+                (
+                    "var items: [Int] = []\nitems = items + [1]\n".to_string(),
+                    "var items: [Int] = []\nitems += [1]\n".to_string(),
+                ),
+                (
+                    "final class A {\n  var log = \"\"\n  func add(_ line: String) {\n    self.log = self.log + line\n  }\n}\n"
+                        .to_string(),
+                    "final class A {\n  var log = \"\"\n  func add(_ line: String) {\n    self.log += line\n  }\n}\n"
+                        .to_string(),
+                ),
+            ],
+            ..Examples::default()
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+mod tests {
+    use super::*;
+    use crate::norm::Severity;
+
+    fn findings(source: &str) -> (usize, Vec<Edit>) {
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(ConcatenationReassignment.id(), Severity::Warning);
+        ConcatenationReassignment.check(&file, &Options::default(), &mut reporter).unwrap();
+        let edits = reporter.findings.iter().flat_map(|finding| finding.fix.clone()).collect();
+        (reporter.findings.len(), edits)
+    }
+
+    #[test]
+    fn concatenationReassignment_WithKnownCollectionTypes_Reports() {
+        for source in [
+            "var s = \"\"\ns = s + \"x\"",
+            "var a: [Int] = []\na = a + [1]",
+            "var a: Array<Int> = []\na = a + [1]",
+            "var a: ContiguousArray<Int> = []\na = a + b",
+            "func f(_ x: String) {\n  var s = String()\n  s = s + x\n}",
+            "var a = [Int]()\na = a + [1]",
+            "var a = [Int](repeating: 0, count: 3)\na = a + b",
+        ] {
+            assert_eq!(findings(source).0, 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithALocalCollection_ReportsOnlyTheString() {
+        assert_eq!(findings("func f(_ m: [Int]) {\n  var a: [Int] = []\n  a = a + m\n}").0, 0);
+        assert_eq!(findings("func f(_ m: [Int]) {\n  var a = [Int]()\n  a = a + m\n}").0, 0);
+        assert_eq!(findings("func f(_ m: String) {\n  var s = \"\"\n  s = s + m\n}").0, 1);
+        assert_eq!(
+            findings("final class A {\n  var a: [Int] = []\n  func f(_ m: [Int]) {\n    a = a + m\n  }\n}").0,
+            1
+        );
+    }
+
+    #[test]
+    fn concatenationReassignment_WithUnknownOrOtherTypes_ReportsNothing() {
+        for source in [
+            "var n = 0\nn = n + 1",
+            "var d: Double = 0\nd = d + 1",
+            "var u = make()\nu = u + x",
+            "var s = \"\"\ns = x + s",
+            "var s = \"\"\ns = s + a + b",
+            "var s = \"\"\ns = s - x",
+            "var s: String? = nil\ns = s + x",
+            "var m: [String: Int] = [:]\nm = m + x",
+            "var m = [String: Int]()\nm = m + x",
+            "var a: [Int]? = [Int]()\na = a + x",
+            "var s = \"\"\ns = (s + x)",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithShadowedName_UsesTheInnerType() {
+        let source = "var s = \"\"\nfunc f() {\n  var s = 0\n  s = s + 1\n}";
+        assert_eq!(findings(source).0, 0);
+        let source = "var s = 0\nfunc f() {\n  var s = \"\"\n  s = s + \"x\"\n}";
+        assert_eq!(findings(source).0, 1);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithSelfMember_ReportsOnlyTheMember() {
+        let member =
+            "final class A {\n  var log = \"\"\n  func f(_ other: Int) {\n    self.log = self.log + \"x\"\n  }\n}";
+        assert_eq!(findings(member).0, 1);
+        let local = "final class A {\n  var log = \"\"\n  func f() {\n    var log = 0\n    self.log = self.log + \"x\"\n    log = log + 1\n  }\n}";
+        assert_eq!(findings(local).0, 0);
+        let other = "final class A {\n  var log = \"\"\n  func f(_ b: A) {\n    b.log = b.log + \"x\"\n  }\n}";
+        assert_eq!(findings(other).0, 0);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithCustomPlusOrType_ReportsNothing() {
+        assert_eq!(findings("func + (a: String, b: Int) -> String { a }\nvar s = \"\"\ns = s + 1").0, 0);
+        assert_eq!(findings("struct Array {}\nvar a: Array = Array()\na = a + a").0, 0);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithNestedClosure_ReportsInsideIt() {
+        let source = "var s = \"\"\nlet f = { (x: String) in\n  s = s + x\n}\nitems.forEach { s = s + $0 }";
+        assert_eq!(findings(source).0, 2);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithConditionalCompilationAndText_ReportsOnlyCode() {
+        let source = "var s = \"\"\n#if DEBUG\ns = s + \"x\"\n#endif\nlet t = \"s = s + x\"\n// s = s + x\n";
+        assert_eq!(findings(source).0, 1);
+    }
+
+    #[test]
+    fn concatenationReassignment_WithPlainShape_FixesToCompoundAssignment() {
+        let source = "var s = \"\"\ns   =   s + \"x\" // tail\n";
+        let (count, edits) = findings(source);
+        assert_eq!(count, 1);
+        assert_eq!(
+            crate::engine::apply(source, &edits.iter().collect::<Vec<_>>()),
+            "var s = \"\"\ns += \"x\" // tail\n"
+        );
+    }
+
+    #[test]
+    fn concatenationReassignment_WithCommentInsideStatement_ReportsWithoutFix() {
+        let source = "var s = \"\"\ns = /* why */ s + x\n";
+        let (count, edits) = findings(source);
+        assert_eq!(count, 1);
+        assert!(edits.is_empty());
+    }
+}

@@ -1,0 +1,116 @@
+use super::nodes::{bare, node_range, node_text};
+use super::types::Types;
+use crate::syntax::{Context, DeclKind, NodeKind, SourceFile};
+
+enum Origin<'a> {
+    Parameter(usize),
+    Declared(usize, &'a str),
+}
+
+pub(super) fn reference(file: &SourceFile, node: usize) -> Option<(&str, usize)> {
+    let (origin, declared_at) = origin(file, node)?;
+    let nominal = match origin {
+        Origin::Parameter(parameter) => file.types().nominal(node).or_else(|| inout_nominal(file, parameter))?,
+        Origin::Declared(declared, name) => declared_type(file, declared, name)?,
+    };
+    (!declares_type(file, nominal)).then_some((nominal, declared_at))
+}
+
+pub(super) fn annotation(file: &SourceFile, node: usize) -> Option<&str> {
+    match origin(file, node)?.0 {
+        Origin::Parameter(parameter) => Some(parameter_annotation(file, parameter)?.1),
+        Origin::Declared(declared, name) => {
+            let annotation = Types::bound_named(file, declared, name)?.annotation?;
+            Some(node_text(file, annotation).trim())
+        }
+    }
+}
+
+fn origin(file: &SourceFile, node: usize) -> Option<(Origin<'_>, usize)> {
+    let at = node_range(file, node).0;
+    let bindings = file.bindings();
+    match file.syntax.kind(node) {
+        NodeKind::DeclReferenceExpr => {
+            let name = bare(node_text(file, node).trim());
+            match bindings.parameter_of(name, at) {
+                Some(parameter) => Some((Origin::Parameter(parameter), node_range(file, parameter).0)),
+                None => {
+                    let declared = bindings.declared_by(name, at)?;
+                    Some((Origin::Declared(declared, name), declaration_start(file, declared)))
+                }
+            }
+        }
+        NodeKind::MemberAccessExpr => {
+            #[expect(clippy::disallowed_methods, reason = "`self.` is Swift's member access on self")]
+            let name = node_text(file, node).trim().strip_prefix("self.")?.trim();
+            let declared = bindings.declared_by(name, at)?;
+            (file.decls[declared].context == Context::TypeBody).then_some(())?;
+            Some((Origin::Declared(declared, name), 0))
+        }
+        _ => None,
+    }
+}
+
+fn declared_type<'a>(file: &'a SourceFile, declared: usize, name: &str) -> Option<&'a str> {
+    let types = file.types();
+    types.declared_nominal(declared, name).or_else(|| {
+        let bound = Types::bound_named(file, declared, name)?;
+        let call = bound.value.filter(|_| bound.annotation.is_none())?;
+        let syntax = &file.syntax;
+        (syntax.kind(call) == NodeKind::FunctionCallExpr).then_some(())?;
+        let callee = syntax.children(call).first()?;
+        (syntax.kind(callee) == NodeKind::CollectionExpr).then(|| types.nominal(callee)).flatten()
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`inout` is Swift's parameter modifier, and `[T]` and `Name<T>` are its type syntax"
+)]
+fn parameter_annotation(file: &SourceFile, parameter: usize) -> Option<(bool, &str)> {
+    let text = node_text(file, parameter);
+    let annotation = text.split_once(':')?.1.split('=').next()?.trim();
+    match annotation.strip_prefix("inout") {
+        Some(rest) => Some((true, rest.trim())),
+        None => Some((false, annotation)),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`[T]` and `Name<T>` are Swift's type syntax for the standard library's value collections"
+)]
+fn inout_nominal(file: &SourceFile, parameter: usize) -> Option<&str> {
+    let (inout, annotation) = parameter_annotation(file, parameter)?;
+    if !inout {
+        return None;
+    }
+    if let Some(inner) = annotation.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return Some(if keyed(inner) { "Dictionary" } else { "Array" });
+    }
+    let base = annotation.split('<').next()?.trim();
+    matches!(base, "Array" | "ContiguousArray" | "String" | "Substring" | "Data" | "Dictionary").then_some(base)
+}
+
+fn keyed(inner: &str) -> bool {
+    let mut depth = 0usize;
+    inner.chars().any(|c| {
+        match c {
+            '[' | '(' | '<' => depth += 1,
+            ']' | ')' | '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && c == ':'
+    })
+}
+
+fn declaration_start(file: &SourceFile, declared: usize) -> usize {
+    let decl = &file.decls[declared];
+    if decl.context == Context::CodeBody { file.decl_start(decl) } else { 0 }
+}
+
+fn declares_type(file: &SourceFile, name: &str) -> bool {
+    file.decls
+        .iter()
+        .any(|decl| (decl.kind.is_type() || decl.kind == DeclKind::Typealias) && decl.name.as_deref() == Some(name))
+}

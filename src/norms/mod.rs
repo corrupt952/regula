@@ -1,13 +1,16 @@
 mod architecture;
+mod array_removal;
 pub(crate) mod bindings;
 mod bugs;
 mod comments;
 mod composition;
+mod concatenation;
 mod concurrency;
 mod control_flow;
 mod declarations;
 mod declarations_unused;
 mod delegates;
+mod dictionary_default;
 mod files;
 mod idiom_norms;
 mod idioms;
@@ -18,7 +21,9 @@ mod naming;
 mod nodes;
 mod numbers;
 mod order;
+mod references;
 mod safety;
+mod string_count;
 mod style;
 mod suppression;
 mod swift_testing;
@@ -84,10 +89,12 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(concurrency::NonisolatedExtension),
         Box::new(safety::NoForceCast),
         Box::new(safety::NoForceTry),
+        Box::new(concatenation::ConcatenationReassignment),
         Box::new(safety::FatalErrorMessage),
         Box::new(safety::ClassDelegateProtocol),
         Box::new(safety::WeakDelegate),
         Box::new(safety::DuplicateImports),
+        Box::new(string_count::StringCountInLoop),
         Box::new(safety::UnhandledThrowingTask),
         Box::new(safety::PrivateSwiftUiState),
         Box::new(safety::ObservedObjectInitialValue),
@@ -128,6 +135,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(lint::DuplicateDictionaryKey),
         Box::new(lint::AsyncWithoutAwait),
         Box::new(lint::UnneededThrows),
+        Box::new(array_removal::ArrayRemoveFirstInLoop),
+        Box::new(dictionary_default::DictionaryDefaultSubscript),
         Box::new(lint::NotificationCenterDetachment),
         Box::new(lint::DiscardedNotificationObserver),
         Box::new(idioms::DuplicateConditions),

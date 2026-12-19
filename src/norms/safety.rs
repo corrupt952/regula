@@ -1891,7 +1891,7 @@ fn is_start_index_expr(file: &SourceFile, node: usize) -> bool {
         && node_text(file, node).rsplit('.').next().is_some_and(|member| member.trim() == "startIndex")
 }
 
-fn inside_loop_in_same_scope(file: &SourceFile, node: usize) -> bool {
+pub(super) fn inside_loop_in_same_scope(file: &SourceFile, node: usize) -> bool {
     let syntax = &file.syntax;
     let mut below = node;
     for ancestor in syntax.ancestors(node) {
@@ -1913,7 +1913,7 @@ fn inside_loop_in_same_scope(file: &SourceFile, node: usize) -> bool {
     false
 }
 
-fn is_iterated_sequence(file: &SourceFile, statement: usize, child: usize) -> bool {
+pub(super) fn is_iterated_sequence(file: &SourceFile, statement: usize, child: usize) -> bool {
     let syntax = &file.syntax;
     let Some(&keyword) = file.code_of(statement).iter().find(|&&token| file.code_text(token) == "in") else {
         return false;
