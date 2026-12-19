@@ -1,5 +1,5 @@
 use super::control_flow::has_comment_between;
-use super::nodes::{closure_parameters, code_slice, last_code_token, node_text, unquoted};
+use super::nodes::{closure_parameters, code_slice, last_code_token, node_text, owner, unquoted};
 use super::{removal_of, strings};
 use crate::module::{Query, type_path};
 use crate::norm::{Examples, Norm, Options, Reporter};
@@ -176,6 +176,196 @@ impl Norm for ForEachIdSelf {
     }
 }
 
+fn written_callee(file: &SourceFile, call: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let mut callee = syntax.children(call).first()?;
+    if syntax.kind(callee) == NodeKind::MemberAccessExpr
+        && last_code_token(file, callee).is_some_and(|token| unquoted(file.token_text(token)) == "init")
+    {
+        callee = syntax.children(callee).first()?;
+    }
+    if syntax.kind(callee) == NodeKind::GenericSpecializationExpr {
+        callee = syntax.children(callee).first()?;
+    }
+    Some(callee)
+}
+
+fn view_call(file: &SourceFile, call: usize, name: &'static str) -> Option<(usize, &'static str)> {
+    if file.syntax.kind(call) != NodeKind::FunctionCallExpr {
+        return None;
+    }
+    let callee = written_callee(file, call)?;
+    let tokens: Vec<u32> =
+        file.code_of(callee).iter().copied().take_while(|&token| file.code_text(token) != "<").collect();
+    let (token, root) = match tokens[..] {
+        [token] => (token, name),
+        [module, dot, token] if unquoted(file.code_text(module)) == "SwiftUI" && file.code_text(dot) == "." => {
+            (token, "SwiftUI")
+        }
+        _ => return None,
+    };
+    (unquoted(file.code_text(token)) == name && !file.bindings().hides(root, file.syntax.nodes[callee].start as usize))
+        .then_some((token as usize, root))
+}
+
+fn view_call_among(file: &SourceFile, call: usize, names: &[&'static str]) -> Option<(&'static str, &'static str)> {
+    names.iter().find_map(|&name| view_call(file, call, name).map(|(_, root)| (name, root)))
+}
+
+fn closure_owner_call(file: &SourceFile, closure: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let mut node = syntax.parent(closure)?;
+    while matches!(syntax.kind(node), NodeKind::LabeledExpr | NodeKind::ArgumentList | NodeKind::TrailingClosure) {
+        node = syntax.parent(node)?;
+    }
+    (syntax.kind(node) == NodeKind::FunctionCallExpr && syntax.children(node).first() != Some(closure)).then_some(node)
+}
+
+const LAZY_CONTAINERS: [&str; 4] = ["List", "LazyVStack", "LazyHStack", "Table"];
+const TRANSPARENT_CONTAINERS: [&str; 3] = ["Section", "Group", "ForEach"];
+
+fn lazy_container(file: &SourceFile, call: usize) -> Option<(&'static str, &'static str)> {
+    let syntax = &file.syntax;
+    let mut node = call;
+    loop {
+        let parent = syntax.parent(node)?;
+        match syntax.kind(parent) {
+            NodeKind::MemberAccessExpr | NodeKind::FunctionCallExpr
+                if syntax.children(parent).first() == Some(node) =>
+            {
+                node = parent;
+            }
+            NodeKind::FunctionCallExpr | NodeKind::Decl(_) | NodeKind::SourceFile => return None,
+            NodeKind::ClosureExpr => {
+                let owner = closure_owner_call(file, parent)?;
+                if let Some(found) = view_call_among(file, owner, &LAZY_CONTAINERS) {
+                    return Some(found);
+                }
+                view_call_among(file, owner, &TRANSPARENT_CONTAINERS)?;
+                node = owner;
+            }
+            _ => node = parent,
+        }
+    }
+}
+
+fn foreach_content(file: &SourceFile, call: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    labeled_closure(file, call, "content", &[])
+        .or_else(|| syntax.children(call).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureExpr))
+}
+
+fn lacks_else(file: &SourceFile, statement: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut branches = syntax
+        .children(statement)
+        .into_iter()
+        .filter(|&part| matches!(syntax.kind(part), NodeKind::CodeBlock | NodeKind::IfExpr));
+    let (Some(_), otherwise) = (branches.next(), branches.next()) else { return false };
+    match otherwise {
+        None => true,
+        Some(branch) if syntax.kind(branch) == NodeKind::IfExpr => lacks_else(file, branch),
+        Some(branch) => syntax.children(branch).is_empty(),
+    }
+}
+
+pub(super) struct ForEachConstantViews;
+
+impl Norm for ForEachConstantViews {
+    norm_meta! {
+        id: "foreach-constant-views",
+        group: Idioms,
+        description: "Make each `ForEach` element in a `List`, `LazyVStack`, `LazyHStack` or `Table` produce a constant number of views: do not make its content a lone `if` without `else`, and do not return `AnyView`; wrap the condition in a `VStack`, `HStack` or `ZStack`",
+        known_problems: &[
+            "Only a `ForEach` written inside the container's own closure, through `Section`, `Group` or another `ForEach`, is followed; one in a helper `@ViewBuilder` or in a property goes unreported.",
+            "Only a content closure that is one `if` statement, or that returns `AnyView(...)`, is reported; a condition beside other views is not.",
+        ],
+        references: &[
+            "https://developer.apple.com/documentation/swiftui/foreach",
+            "https://developer.apple.com/videos/play/wwdc2023/10160/",
+        ],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("ForEach") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((_, foreach_root)) = view_call(file, call, "ForEach") else { continue };
+            let Some(content) = foreach_content(file, call) else { continue };
+            let Some((container, container_root)) = lazy_container(file, call) else { continue };
+            let statements: Vec<usize> = syntax
+                .children(content)
+                .into_iter()
+                .filter(|&part| !matches!(syntax.kind(part), NodeKind::ClosureSignature))
+                .collect();
+            if let [statement] = statements[..]
+                && syntax.kind(statement) == NodeKind::IfExpr
+                && lacks_else(file, statement)
+                && let Some(&keyword) = file.code_of(statement).first()
+            {
+                let token = file.code_token(keyword);
+                reporter.report(
+                    token.start(),
+                    token.end(),
+                    format!(
+                        "Give each `ForEach` element in `{container}` a constant number of views: this `if` has no `else`, so a row can be empty. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
+                    ),
+                );
+                reporter.unless(Query::Global(foreach_root.to_string()));
+                reporter.unless(Query::Global(container_root.to_string()));
+            }
+            let mut returned: Vec<usize> = Vec::new();
+            if let [statement] = statements[..]
+                && syntax.kind(statement) == NodeKind::FunctionCallExpr
+            {
+                returned.push(statement);
+            }
+            returned.extend(
+                syntax
+                    .of_kind_within(NodeKind::ReturnStmt, content)
+                    .filter(|&statement| owner(file, statement) == Some(content))
+                    .filter_map(|statement| syntax.children(statement).first()),
+            );
+            for value in returned {
+                let Some((token, any_root)) = view_call(file, value, "AnyView") else { continue };
+                let span = &file.tokens[token];
+                reporter.report(
+                    span.start(),
+                    span.end(),
+                    format!(
+                        "Return a concrete view instead of `AnyView` from this `ForEach` in `{container}`; SwiftUI cannot tell how many views each element makes and has to build the rows to find out."
+                    ),
+                );
+                reporter.unless(Query::Global(foreach_root.to_string()));
+                reporter.unless(Query::Global(container_root.to_string()));
+                reporter.unless(Query::Global(any_root.to_string()));
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        VStack {\n          if item.isVisible { Text(item.name) }\n        }\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) } else { EmptyView() }\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    VStack {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) }\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    LazyVStack {\n      ForEach(items) { item in\n        Text(item.name)\n      }\n    }\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) }\n        ^^\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    LazyVStack {\n      ForEach(items) { item in\n        AnyView(Text(item.name))\n        ^^^^^^^\n      }\n    }\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
 fn generic_shadows(file: &SourceFile, declaration: usize, name: &str) -> bool {
     let syntax = &file.syntax;
     std::iter::once(declaration)
@@ -341,23 +531,29 @@ impl Norm for PreferPreviewMacro {
     }
 }
 
+const BODY_FORMATTERS: [&str; 3] = ["DateFormatter", "NumberFormatter", "MeasurementFormatter"];
+
 pub(super) struct ExpensiveInitInBody;
 
 impl Norm for ExpensiveInitInBody {
     norm_meta! {
         id: "expensive-init-in-body",
         group: Lint,
-        description: "Reuse a `DateFormatter` instead of creating one directly in a SwiftUI `View.body`; nested closures are ignored because they may run later",
+        description: "Reuse a `DateFormatter`, `NumberFormatter` or `MeasurementFormatter` instead of creating one directly in a SwiftUI `View.body`; nested closures are ignored because they may run later",
         references: &[
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
             "https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/DataFormatting/Articles/dfDateFormatting10_4.html",
+            "https://developer.apple.com/videos/play/wwdc2025/306/",
         ],
         source: Community,
         on_by_default: false,
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !file.text.contains("DateFormatter") || !file.text.contains("View") || !file.text.contains("body") {
+        if !BODY_FORMATTERS.iter().any(|name| file.text.contains(name))
+            || !file.text.contains("View")
+            || !file.text.contains("body")
+        {
             return Ok(());
         }
         let syntax = &file.syntax;
@@ -388,14 +584,18 @@ impl Norm for ExpensiveInitInBody {
                 if !syntax.children(arguments).is_empty() {
                     continue;
                 }
-                let Some((token, root)) = framework_type_name(file, callee, "DateFormatter", "Foundation") else {
+                let Some((name, token, root)) = BODY_FORMATTERS.iter().find_map(|&name| {
+                    framework_type_name(file, callee, name, "Foundation").map(|(token, root)| (name, token, root))
+                }) else {
                     continue;
                 };
                 let span = &file.tokens[token];
                 reporter.report(
                     span.start(),
                     span.end(),
-                    "Reuse a `DateFormatter` from a stored property or helper instead of creating one while evaluating `View.body`.",
+                    format!(
+                        "Reuse a `{name}` from a stored property or helper instead of creating one while evaluating `View.body`."
+                    ),
                 );
                 reporter.unless(Query::Global(view_root.to_string()));
                 reporter.unless(Query::Global(root.to_string()));
@@ -409,10 +609,647 @@ impl Norm for ExpensiveInitInBody {
                 "import SwiftUI\n\nstruct Row: View {\n  static let formatter = DateFormatter()\n  var body: some View { Text(Self.formatter.string(from: Date())) }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Button(\"Format\") { _ = DateFormatter() }\n  }\n}",
                 "import Foundation\n\nlet formatter = DateFormatter()\n\nfunc format(_ date: Date) -> String {\n  formatter.string(from: date)\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  static let formatter = NumberFormatter()\n  var body: some View { Text(Self.formatter.string(from: 1) ?? \"\") }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Button(\"Format\") { _ = MeasurementFormatter() }\n  }\n}",
             ]),
             invalid: strings(&[
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(DateFormatter().string(from: Date()))\n         ^^^^^^^^^^^^^\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(Foundation.DateFormatter().string(from: Date()))\n                    ^^^^^^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(NumberFormatter().string(from: 1) ?? \"\")\n         ^^^^^^^^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(MeasurementFormatter().string(from: Measurement(value: 1, unit: UnitLength.meters)))\n         ^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+const SYNCHRONOUS_READS: [(&str, &str); 3] =
+    [("Data", "Foundation.Data"), ("NSData", "Foundation.NSData"), ("String", "Swift.String")];
+const MAIN_CALLBACKS: [&str; 3] = ["onAppear", "onChange", "onChanged"];
+const SYNCHRONOUS_ITERATORS: [&str; 10] =
+    ["map", "compactMap", "flatMap", "filter", "forEach", "reduce", "contains", "allSatisfy", "first", "sorted"];
+
+fn annotated_initializer_type(file: &SourceFile, call: usize) -> Option<String> {
+    let syntax = &file.syntax;
+    let mut node = call;
+    loop {
+        let parent = syntax.parent(node)?;
+        match syntax.kind(parent) {
+            NodeKind::TryExpr | NodeKind::AwaitExpr | NodeKind::TupleExpr => node = parent,
+            NodeKind::InitializerClause => break,
+            _ => return None,
+        }
+    }
+    let binding = syntax.parent(syntax.parent(node)?)?;
+    if syntax.kind(binding) != NodeKind::PatternBinding {
+        return None;
+    }
+    let annotation =
+        syntax.children(binding).into_iter().find(|&part| syntax.kind(part) == NodeKind::TypeAnnotation)?;
+    let written: String = node_text(file, annotation).chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
+    Some(written.trim_end_matches(['?', '!']).to_string())
+}
+
+fn synchronous_read(file: &SourceFile, call: usize) -> Option<(&'static str, &'static str)> {
+    let syntax = &file.syntax;
+    let callee = syntax.children(call).first()?;
+    if !matches!(syntax.kind(callee), NodeKind::DeclReferenceExpr | NodeKind::MemberAccessExpr) {
+        return None;
+    }
+    let first = syntax.children(call_arguments(file, call)?).first()?;
+    if argument_label(file, first) != Some("contentsOf") {
+        return None;
+    }
+    let text: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
+    let path = match text.rsplit_once('.') {
+        Some((head, "init")) => head.to_string(),
+        _ => text,
+    };
+    let written = if path.is_empty() { annotated_initializer_type(file, call)? } else { path };
+    SYNCHRONOUS_READS.into_iter().find_map(|(name, qualified)| {
+        if written == name {
+            Some((name, name))
+        } else if written == qualified {
+            qualified.split_once('.').map(|(module, _)| (name, module))
+        } else {
+            None
+        }
+    })
+}
+
+fn http_literal(file: &SourceFile, node: usize) -> bool {
+    let text = node_text(file, node).trim_start_matches(['#', '"']);
+    text.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || text.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn url_source(
+    file: &SourceFile,
+    expression: usize,
+    through_names: bool,
+    source: fn(&SourceFile, usize) -> bool,
+) -> bool {
+    let syntax = &file.syntax;
+    match syntax.kind(expression) {
+        NodeKind::ForceUnwrapExpr
+        | NodeKind::TryExpr
+        | NodeKind::AwaitExpr
+        | NodeKind::TupleExpr
+        | NodeKind::LabeledExpr => {
+            syntax.children(expression).exact().is_some_and(|[inner]| url_source(file, inner, through_names, source))
+        }
+        NodeKind::FunctionCallExpr => source(file, expression),
+        NodeKind::DeclReferenceExpr if through_names => {
+            let name = unquoted(node_text(file, expression).trim());
+            let Some(declared) = file.bindings().declared_by(name, syntax.nodes[expression].start as usize) else {
+                return false;
+            };
+            let decl = &file.decls[declared];
+            let constant = decl.kind == SourceDeclKind::Let
+                || decl.kind == SourceDeclKind::Var
+                    && decl.context == Context::CodeBody
+                    && !super::nodes::reassigned(file, declared, name);
+            constant
+                && file.bound_of(decl).iter().any(|bound| {
+                    unquoted(file.token_text(bound.token)) == name
+                        && bound.value.is_some_and(|value| url_source(file, value, false, source))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn first_argument_label(file: &SourceFile, call: usize) -> Option<&str> {
+    let first = file.syntax.children(call_arguments(file, call)?).first()?;
+    argument_label(file, first)
+}
+
+fn url_constructor(file: &SourceFile, call: usize, label: &str) -> bool {
+    let Some(callee) = file.syntax.children(call).first() else { return false };
+    let named: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(named.as_str(), "URL" | "Foundation.URL")
+        && !file.bindings().hides("URL", file.syntax.nodes[callee].start as usize)
+        && first_argument_label(file, call) == Some(label)
+}
+
+fn http_url_call(file: &SourceFile, call: usize) -> bool {
+    url_constructor(file, call, "string")
+        && call_arguments(file, call)
+            .and_then(|arguments| file.syntax.children(arguments).first())
+            .and_then(|argument| argument_value(file, argument))
+            .is_some_and(|value| file.syntax.kind(value) == NodeKind::StringLiteralExpr && http_literal(file, value))
+}
+
+fn bundle_path_call(file: &SourceFile, call: usize) -> bool {
+    file.syntax.children(call).first().and_then(|callee| super::nodes::accessed_member(file, callee)) == Some("path")
+        && first_argument_label(file, call) == Some("forResource")
+}
+
+fn bundle_url_call(file: &SourceFile, call: usize) -> bool {
+    if file.syntax.children(call).first().and_then(|callee| super::nodes::accessed_member(file, callee)) == Some("url")
+        && first_argument_label(file, call) == Some("forResource")
+    {
+        return true;
+    }
+    url_constructor(file, call, "fileURLWithPath")
+        && call_arguments(file, call)
+            .and_then(|arguments| file.syntax.children(arguments).first())
+            .and_then(|argument| argument_value(file, argument))
+            .is_some_and(|value| url_source(file, value, false, bundle_path_call))
+}
+
+fn enclosing_member(file: &SourceFile, node: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    syntax.ancestors(node).find_map(|ancestor| {
+        let NodeKind::Decl(kind) = syntax.kind(ancestor) else { return None };
+        if !matches!(
+            kind,
+            DeclKind::Func | DeclKind::Init | DeclKind::Deinit | DeclKind::Subscript | DeclKind::Var | DeclKind::Let
+        ) {
+            return None;
+        }
+        let span = syntax.nodes[ancestor];
+        let index = file.decls.iter().position(|decl| {
+            let at = file.tokens[decl.keyword].start();
+            span.start as usize <= at && at < span.end as usize
+        })?;
+        let decl = &file.decls[index];
+        (!(decl.kind.is_property() && decl.context == Context::CodeBody)).then_some(index)
+    })
+}
+
+fn main_actor_isolated(file: &SourceFile, member: usize) -> bool {
+    let mut current = Some(member);
+    while let Some(index) = current {
+        let decl = &file.decls[index];
+        if decl.kind == SourceDeclKind::Actor || decl.has_modifier("nonisolated") || decl.has_attribute("@concurrent") {
+            return false;
+        }
+        if decl.has_attribute("@MainActor") {
+            return true;
+        }
+        if decl.kind == SourceDeclKind::Extension
+            && file.decls.iter().any(|extended| {
+                matches!(extended.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum)
+                    && extended.name == decl.name
+                    && extended.has_attribute("@MainActor")
+                    && !extended.has_modifier("nonisolated")
+            })
+        {
+            return true;
+        }
+        current = decl.parent;
+    }
+    false
+}
+
+fn parameter_labels(file: &SourceFile, member: usize) -> Vec<&str> {
+    let syntax = &file.syntax;
+    let keyword = file.tokens[file.decls[member].keyword].start();
+    let Some(function) = syntax.of_kind(NodeKind::Decl(DeclKind::Func)).find(|&node| {
+        let span = syntax.nodes[node];
+        span.start as usize <= keyword && keyword < span.end as usize
+    }) else {
+        return Vec::new();
+    };
+    syntax
+        .of_kind_within(NodeKind::Parameter, function)
+        .filter(|&parameter| {
+            syntax.ancestors(parameter).find(|&ancestor| syntax.kind(ancestor) == NodeKind::Decl(DeclKind::Func))
+                == Some(function)
+        })
+        .filter_map(|parameter| file.code_of(parameter).first().map(|&token| unquoted(file.code_text(token))))
+        .collect()
+}
+
+fn main_thread_lifecycle(file: &SourceFile, member: usize) -> bool {
+    let decl = &file.decls[member];
+    if decl.kind != SourceDeclKind::Func || decl.context != Context::TypeBody {
+        return false;
+    }
+    match decl.name.as_deref() {
+        Some("viewDidLoad" | "viewWillAppear") => decl.has_modifier("override"),
+        Some("tableView") => parameter_labels(file, member) == ["_", "cellForRowAt"],
+        Some("collectionView") => parameter_labels(file, member) == ["_", "cellForItemAt"],
+        _ => false,
+    }
+}
+
+fn main_thread_context(file: &SourceFile, call: usize) -> Option<Vec<Query>> {
+    let syntax = &file.syntax;
+    for ancestor in syntax.ancestors(call) {
+        match syntax.kind(ancestor) {
+            NodeKind::ClosureExpr => {
+                let owner = closure_owner_call(file, ancestor)?;
+                let callee = syntax.children(owner).first()?;
+                if syntax.kind(callee) != NodeKind::MemberAccessExpr {
+                    return None;
+                }
+                let name = unquoted(file.code_text(*file.code_of(callee).last()?));
+                if let Some(callback) = MAIN_CALLBACKS.into_iter().find(|&callback| callback == name) {
+                    return Some(vec![Query::DeclaresMember(callback)]);
+                }
+                if !SYNCHRONOUS_ITERATORS.contains(&name) {
+                    return None;
+                }
+            }
+            NodeKind::Decl(DeclKind::Var | DeclKind::Let) => {}
+            NodeKind::Decl(_) => break,
+            _ => {}
+        }
+    }
+    let member = enclosing_member(file, call)?;
+    let decl = &file.decls[member];
+    if decl.kind == SourceDeclKind::Deinit {
+        return None;
+    }
+    if main_actor_isolated(file, member) {
+        return Some(Vec::new());
+    }
+    if main_thread_lifecycle(file, member) {
+        return Some(Vec::new());
+    }
+    let owner = decl.parent?;
+    let in_view_body =
+        decl.kind == SourceDeclKind::Var && decl.name.as_deref() == Some("body") && decl.computed && !decl.is_static();
+    if decl.context != Context::TypeBody || !(in_view_body || decl.kind == SourceDeclKind::Init) {
+        return None;
+    }
+    owner_view_root(file, owner).map(|root| vec![Query::Global(root.to_string())])
+}
+
+pub(super) struct SyncReadOnMain;
+
+impl Norm for SyncReadOnMain {
+    norm_meta! {
+        id: "sync-read-on-main",
+        group: Concurrency,
+        description: "Do not read with `Data(contentsOf:)`, `String(contentsOf:)` or `NSData(contentsOf:)` where the main thread runs it: a `View`'s `init` or `body`, an `.onAppear`, `.onChange` or `.onChanged` closure, a `@MainActor` type or function, `viewDidLoad`, `viewWillAppear`, `tableView(_:cellForRowAt:)` or `collectionView(_:cellForItemAt:)`; the call blocks until the read finishes, and the interface hangs. A read of a URL written as an `http` or `https` literal is reported everywhere. Test files are left out by default",
+        known_problems: &[
+            "A read in a closure that is not `.onAppear`, `.onChange`, `.onChanged` or a collection method such as `map`, a read in a helper method that a `View` or a `@MainActor` type's caller runs on the main thread, and a read through a type alias go unreported.",
+            "A URL that reaches the call through a property, a function result or an interpolated scheme is not followed to its `http` literal.",
+            "A read written inside a string interpolation goes unreported, and an extension of a `@MainActor` type is isolated only when the type is declared in the same file.",
+        ],
+        references: &[
+            "https://developer.apple.com/documentation/foundation/nsdata/init(contentsof:)",
+            "https://developer.apple.com/documentation/xcode/improving-performance-and-stability-when-accessing-the-file-system",
+        ],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn default_exclude(&self) -> Vec<String> {
+        strings(&["**/*Tests.swift", "**/Tests/**", "**/*Tests/**"])
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("contentsOf") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((name, root)) = synchronous_read(file, call) else { continue };
+            let Some(callee) = syntax.children(call).first() else { continue };
+            if file.bindings().hides(root, syntax.nodes[callee].start as usize) {
+                continue;
+            }
+            let value = call_arguments(file, call)
+                .and_then(|arguments| syntax.children(arguments).first())
+                .and_then(|argument| argument_value(file, argument));
+            let remote = value.is_some_and(|value| url_source(file, value, true, http_url_call));
+            if !remote && value.is_some_and(|value| url_source(file, value, true, bundle_url_call)) {
+                continue;
+            }
+            let (start, end) = (syntax.nodes[call].start as usize, syntax.nodes[call].end as usize);
+            if remote {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not read an `http` or `https` URL with `{name}(contentsOf:)`; the call blocks its thread on the network. Fetch it with `URLSession` and await the data."
+                    ),
+                );
+            } else if let Some(queries) = main_thread_context(file, call) {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not call `{name}(contentsOf:)` where the main thread runs it; the call blocks until the read finishes and the interface hangs. Read in a `Task` or on a background queue and hand the result back."
+                    ),
+                );
+                for query in queries {
+                    reporter.unless(query);
+                }
+            } else {
+                continue;
+            }
+            reporter.unless(Query::Global(root.to_string()));
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").task {\n      let data = try? Data(contentsOf: fileURL)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      Task { let data = try? Data(contentsOf: fileURL) }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      DispatchQueue.global().async { let data = try? Data(contentsOf: fileURL) }\n    }\n  }\n}",
+                "func load(_ fileURL: URL) -> Data? {\n  try? Data(contentsOf: fileURL)\n}",
+                "@MainActor\nfinal class Loader {\n  nonisolated func load(_ fileURL: URL) -> Data? {\n    try? Data(contentsOf: fileURL)\n  }\n}",
+                "actor Loader {\n  func load(_ fileURL: URL) -> Data? {\n    try? Data(contentsOf: fileURL)\n  }\n}",
+                "struct Data {\n  init(contentsOf location: String) {}\n}\n\n@MainActor\nfunc load() {\n  _ = Data(contentsOf: \"a\")\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    let data = try? Data(contentsOf: fileURL)\n                    ^^^^^^^^^^^^^^^^^^^^^^^^^\n    return Text(\"Row\")\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      let text = try? String(contentsOf: fileURL, encoding: .utf8)\n                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
+                "@MainActor\nfinal class Loader {\n  func load(_ fileURL: URL) -> Data? {\n    NSData(contentsOf: fileURL)\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "final class Controller: UIViewController {\n  override func viewDidLoad() {\n    super.viewDidLoad()\n    let data = try? Data(contentsOf: fileURL)\n                    ^^^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "func load() -> Data? {\n  try? Data(contentsOf: URL(string: \"https://example.com/a.json\")!)\n       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+const LAYOUT_CALLBACKS: [&str; 2] = ["onGeometryChange", "onPreferenceChange"];
+const COMPARISONS: [&str; 6] = ["==", "!=", "<", ">", "<=", ">="];
+const LAYOUT_WRAPPERS: [&str; 3] = ["DispatchQueue.main.async", "withAnimation", "SwiftUI.withAnimation"];
+
+fn layout_callback(file: &SourceFile, call: usize) -> Option<(&'static str, usize)> {
+    let syntax = &file.syntax;
+    let callee = syntax.children(call).first()?;
+    let member = super::nodes::accessed_member(file, callee)?;
+    let callback = LAYOUT_CALLBACKS.into_iter().find(|&callback| callback == member)?;
+    let action = if callback == "onGeometryChange" {
+        labeled_closure(file, call, "action", &["of"])
+    } else {
+        labeled_closure(file, call, "perform", &[])
+            .or_else(|| syntax.children(call).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureExpr))
+    }?;
+    Some((callback, action))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in Swift's grammar an operator that ends in `=` and is not a comparison is an assignment operator"
+)]
+fn is_assignment(file: &SourceFile, operator: usize) -> bool {
+    let syntax = &file.syntax;
+    syntax.kind(operator) == NodeKind::AssignmentExpr
+        || syntax.kind(operator) == NodeKind::BinaryOperatorExpr
+            && node_text(file, operator).trim().ends_with('=')
+            && !matches!(node_text(file, operator).trim(), "==" | "!=" | "<=" | ">=" | "===" | "!==")
+}
+
+fn compares(file: &SourceFile, node: usize) -> bool {
+    let syntax = &file.syntax;
+    syntax
+        .of_kind_within(NodeKind::BinaryOperatorExpr, node)
+        .any(|operator| COMPARISONS.contains(&node_text(file, operator).trim()))
+}
+
+fn exits_early(file: &SourceFile, statement: usize) -> bool {
+    let syntax = &file.syntax;
+    syntax.of_kind_within(NodeKind::ReturnStmt, statement).next().is_some()
+        || syntax.of_kind_within(NodeKind::ThrowStmt, statement).next().is_some()
+}
+
+fn guards_by_comparison(file: &SourceFile, statement: usize) -> bool {
+    let syntax = &file.syntax;
+    match syntax.kind(statement) {
+        NodeKind::GuardStmt => syntax
+            .children(statement)
+            .into_iter()
+            .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement)
+            .any(|condition| compares(file, condition)),
+        NodeKind::IfExpr => {
+            let conditions =
+                syntax.children(statement).into_iter().filter(|&part| syntax.kind(part) == NodeKind::ConditionElement);
+            let compared = conditions.into_iter().any(|condition| compares(file, condition));
+            let branches: Vec<usize> = syntax
+                .children(statement)
+                .into_iter()
+                .filter(|&part| matches!(syntax.kind(part), NodeKind::CodeBlock | NodeKind::IfExpr))
+                .collect();
+            compared && branches.len() == 1 && exits_early(file, branches[0])
+        }
+        _ => false,
+    }
+}
+
+fn guarded_by_comparison(file: &SourceFile, assignment: usize, action: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut below = assignment;
+    for ancestor in syntax.ancestors(assignment) {
+        match syntax.kind(ancestor) {
+            NodeKind::IfExpr | NodeKind::GuardStmt => {
+                let conditions = syntax
+                    .children(ancestor)
+                    .into_iter()
+                    .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement);
+                if conditions.into_iter().any(|condition| compares(file, condition)) {
+                    return true;
+                }
+            }
+            NodeKind::CodeBlock | NodeKind::ClosureExpr => {
+                let before = syntax
+                    .children(ancestor)
+                    .into_iter()
+                    .take_while(|&statement| statement != below)
+                    .any(|statement| guards_by_comparison(file, statement));
+                if before {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        if ancestor == action {
+            break;
+        }
+        below = ancestor;
+    }
+    false
+}
+
+fn within_action(file: &SourceFile, assignment: usize, action: usize) -> bool {
+    let syntax = &file.syntax;
+    for ancestor in syntax.ancestors(assignment).take_while(|&ancestor| ancestor != action) {
+        match syntax.kind(ancestor) {
+            NodeKind::ClosureExpr => {
+                let Some(owner) = closure_owner_call(file, ancestor) else { return false };
+                let Some(callee) = syntax.children(owner).first() else { return false };
+                let named: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
+                if !LAYOUT_WRAPPERS.contains(&named.as_str()) {
+                    return false;
+                }
+            }
+            NodeKind::Decl(_) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn written_path(file: &SourceFile, target: usize) -> Option<(Vec<String>, usize)> {
+    let syntax = &file.syntax;
+    let mut names = Vec::new();
+    let mut node = target;
+    while syntax.kind(node) == NodeKind::MemberAccessExpr {
+        names.push(unquoted(file.code_text(*file.code_of(node).last()?)).to_string());
+        node = syntax.children(node).first()?;
+    }
+    if syntax.kind(node) != NodeKind::DeclReferenceExpr {
+        return None;
+    }
+    names.push(unquoted(node_text(file, node).trim()).to_string());
+    names.reverse();
+    Some((names, node))
+}
+
+fn member_property(file: &SourceFile, at: usize, name: &str, through_self: bool) -> Option<usize> {
+    let property = if through_self {
+        let mut owner = super::lint::enclosing_decl(file, at)
+            .and_then(|decl| file.decls.iter().position(|d| std::ptr::eq(d, decl)));
+        while let Some(index) = owner {
+            if matches!(
+                file.decls[index].kind,
+                SourceDeclKind::Struct | SourceDeclKind::Class | SourceDeclKind::Actor | SourceDeclKind::Extension
+            ) {
+                break;
+            }
+            owner = file.decls[index].parent;
+        }
+        let owner = owner?;
+        let type_name = file.decls[owner].name.as_deref();
+        file.decls.iter().position(|decl| {
+            decl.name.as_deref() == Some(name)
+                && decl.context == Context::TypeBody
+                && decl.kind.is_property()
+                && decl.parent.is_some_and(|parent| {
+                    parent == owner || type_name.is_some() && file.decls[parent].name.as_deref() == type_name
+                })
+        })?
+    } else {
+        file.bindings().declared_by(name, at)?
+    };
+    let decl = &file.decls[property];
+    (decl.kind.is_property() && decl.context == Context::TypeBody).then_some(property)
+}
+
+fn property_type(file: &SourceFile, property: &crate::syntax::Decl) -> Option<String> {
+    if let Some(annotation) = &property.type_annotation {
+        return Some(annotation.trim_end_matches(['?', '!']).to_string());
+    }
+    let (first, last) = property.value?;
+    let tokens: Vec<&str> = file.code_between(first, last).map(|token| file.token_text(token)).collect();
+    match tokens[..] {
+        [name, "(", ..] if name.chars().next().is_some_and(char::is_uppercase) => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+fn layout_state_write(file: &SourceFile, target: usize) -> Option<Vec<Query>> {
+    let (names, root) = written_path(file, target)?;
+    let (head, rest) = names.split_first()?;
+    let (head, through_self, rest) = if head == "self" {
+        let (head, rest) = rest.split_first()?;
+        (head, true, rest)
+    } else {
+        (head, false, rest)
+    };
+    let at = file.syntax.nodes[root].start as usize;
+    let property = &file.decls[member_property(file, at, head, through_self)?];
+    if property.has_attribute("@State") || property.has_attribute("@Binding") {
+        return Some(Vec::new());
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let ty = property_type(file, property)?;
+    let own = file.decls.iter().any(|decl| {
+        decl.kind == SourceDeclKind::Class
+            && decl.name.as_deref() == Some(ty.as_str())
+            && decl.has_attribute("@Observable")
+    });
+    if own {
+        return Some(Vec::new());
+    }
+    Some(vec![Query::Not(Box::new(Query::Either(
+        Box::new(Query::Conforms(ty.clone(), "ObservableObject".to_string())),
+        Box::new(Query::MacroConforms(ty, "Observable".to_string())),
+    )))])
+}
+
+pub(super) struct GuardedLayoutWrite;
+
+impl Norm for GuardedLayoutWrite {
+    norm_meta! {
+        id: "guarded-layout-write",
+        group: Lint,
+        description: "Compare the new value with the current one, or with a threshold, before writing a `@State`, `@Binding` or observable property in the action of `onGeometryChange(for:of:action:)` or `onPreferenceChange(_:perform:)`; an unconditional write in a layout callback can start another layout pass that writes again, and the view never settles",
+        known_problems: &[
+            "Apple documents the threshold advice for `onGeometryChange(for:of:action:)` only; no Apple source names `onPreferenceChange`, which is covered because it is the same loop and the Stack Overflow answer on layout loops names it.",
+            "Only a write to a `@State` or `@Binding` property of the enclosing type, or to a property of an observable object held in such a property, is reported, and only where the type declares the property; a write through a function call, a key path or a type the run cannot see goes unreported.",
+            "A guard counts when an `if` or `guard` around the write, or an earlier `if` that leaves the closure, compares with `==`, `!=`, `<`, `>`, `<=` or `>=`; a flag that is not a comparison does not.",
+            "A property declared in the type and written from an `extension` of it goes unreported, and an `@Observable` class declared in another file is not recognised as observable.",
+        ],
+        references: &[
+            "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
+            "https://stackoverflow.com/questions/64310736",
+        ],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !LAYOUT_CALLBACKS.iter().any(|callback| file.text.contains(callback)) {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((callback, action)) = layout_callback(file, call) else { continue };
+            for sequence in syntax.of_kind_within(NodeKind::SequenceExpr, action) {
+                let parts = syntax.children(sequence);
+                let Some([target, operator]) = parts.first_chunk() else { continue };
+                if !is_assignment(file, operator) || !within_action(file, sequence, action) {
+                    continue;
+                }
+                let Some(queries) = layout_state_write(file, target) else { continue };
+                if guarded_by_comparison(file, sequence, action) {
+                    continue;
+                }
+                let written: String = node_text(file, target).chars().filter(|c| !c.is_whitespace()).collect();
+                let (start, end) = (syntax.nodes[sequence].start as usize, syntax.nodes[sequence].end as usize);
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Compare the new value with `{written}`, or with a threshold, before writing it from `{callback}`; an unconditional write in a layout callback can start another layout pass that writes again."
+                    ),
+                );
+                reporter.unless(Query::DeclaresMember(callback));
+                for query in queries {
+                    reporter.unless(query);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      if abs(newWidth - width) > 1 { width = newWidth }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      guard newWidth != width else { return }\n      width = newWidth\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      update(newWidth)\n    }\n  }\n  func update(_ value: CGFloat) {}\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      var latest: CGFloat = 0\n      latest = newWidth\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onTapGesture { width = 1 }\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      width = newWidth\n      ^^^^^^^^^^^^^^^^\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  @Binding var size: CGSize\n  var body: some View {\n    Color.clear.onPreferenceChange(SizeKey.self) { value in\n      self.size = value\n      ^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      DispatchQueue.main.async { width = newWidth }\n                                 ^^^^^^^^^^^^^^^^\n    }\n  }\n}",
             ]),
             ..Examples::default()
         }
@@ -1680,6 +2517,7 @@ impl Norm for PreferObservableMacro {
 
 #[cfg(test)]
 #[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+#[expect(clippy::disallowed_methods, reason = "tests assert on the text of messages and sources")]
 mod tests {
     use super::*;
     use crate::module::{Declared, Index, settled};
@@ -2812,5 +3650,1104 @@ extension Row {
         assert_eq!(&source[found[0][0].start..found[0][0].end], "DateFormatter");
         assert!(has_global_guard(found[0][0].unless.as_ref(), "Foundation"));
         assert!(has_global_guard(found[0][0].unless.as_ref(), "View"));
+    }
+
+    #[test]
+    fn expensiveInitInBody_WithNumberAndMeasurementFormatters_ReportsEachBodyUse() {
+        for name in ["NumberFormatter", "MeasurementFormatter", "DateFormatter"] {
+            let source = format!(
+                "import SwiftUI\nstruct Row: View {{\n  var body: some View {{\n    let formatter = {name}()\n    return Text(formatter.string(from: 1))\n  }}\n}}\n"
+            );
+            let qualified = source.replace(&format!("{name}()"), &format!("Foundation.{name}()"));
+
+            assert_eq!(ranges(ExpensiveInitInBody, &[&source]), [name], "{name}");
+            assert_eq!(ranges(ExpensiveInitInBody, &[&qualified]), [name], "{name}");
+            let found = settled(ExpensiveInitInBody, &[&source]);
+            assert_eq!(
+                found[0][0].message,
+                format!(
+                    "Reuse a `{name}` from a stored property or helper instead of creating one while evaluating `View.body`."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn expensiveInitInBody_WithTheNewFormattersOutsideTheBodyEvaluation_ReportsNothing() {
+        for name in ["NumberFormatter", "MeasurementFormatter"] {
+            for body in [
+                format!("static let formatter = {name}()\n  var body: some View {{ Text(\"a\") }}"),
+                format!("let formatter = {name}()\n  var body: some View {{ Text(\"a\") }}"),
+                format!("var body: some View {{ Button(\"a\") {{ _ = {name}() }} }}"),
+                format!("var body: some View {{ Text(\"a\").onAppear {{ _ = {name}() }} }}"),
+                format!("func make() -> {name} {{ {name}() }}\n  var body: some View {{ Text(\"a\") }}"),
+                format!("var body: some View {{ Text(\"{name}()\") }}"),
+                format!("var body: some View {{ Text(\"a\") }} // {name}()"),
+                format!("var body: some View {{ Text(Other.{name}().format()) }}"),
+                format!("var body: some View {{ Text(format.{name}().text) }}"),
+                format!("var body: some View {{ Text({name}.shared.text) }}"),
+                format!("var body: some View {{ Text({name}Style().text) }}"),
+                format!("var body: some View {{ Text({name}(locale: locale).text) }}"),
+            ] {
+                let source = format!("import SwiftUI\nstruct Row: View {{\n  {body}\n}}\n");
+                assert!(ranges(ExpensiveInitInBody, &[&source]).is_empty(), "{body}");
+            }
+            let outside =
+                format!("import SwiftUI\nstruct Row {{\n  var body: String {{ {name}().string(from: 1) }}\n}}\n");
+            assert!(ranges(ExpensiveInitInBody, &[&outside]).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn expensiveInitInBody_WithAFormatterTypeOfTheSameNameInAnotherFile_ReportsNothing() {
+        for name in ["NumberFormatter", "MeasurementFormatter"] {
+            let view =
+                format!("import SwiftUI\nstruct Row: View {{\n  var body: some View {{ Text({name}().text) }}\n}}\n");
+            for shadow in [
+                format!("struct {name} {{}}"),
+                format!("final class {name} {{}}"),
+                format!("typealias {name} = Custom"),
+            ] {
+                assert!(settled(ExpensiveInitInBody, &[&view, &shadow])[0].is_empty(), "{shadow}");
+            }
+            assert_eq!(settled(ExpensiveInitInBody, &[&view, "struct Unrelated {}"])[0].len(), 1);
+            let local = format!(
+                "import SwiftUI\nstruct {name} {{ var text: String {{ \"\" }} }}\nstruct Row: View {{\n  var body: some View {{ Text({name}().text) }}\n}}\n"
+            );
+            assert!(settled(ExpensiveInitInBody, &[&local])[0].is_empty(), "{name}");
+        }
+    }
+
+    fn ranges<N: Norm>(norm: N, sources: &[&str]) -> Vec<String> {
+        settled(norm, sources)[0].iter().map(|finding| sources[0][finding.start..finding.end].to_string()).collect()
+    }
+
+    fn rows_in(container: &str, content: &str) -> String {
+        format!(
+            "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    {container} {{\n      ForEach(items) {{ item in\n        {content}\n      }}\n    }}\n  }}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn foreachConstantViews_IsPending() {
+        assert!(ForEachConstantViews.pending());
+        assert!(SyncReadOnMain.pending());
+        assert!(GuardedLayoutWrite.pending());
+    }
+
+    #[test]
+    fn foreachConstantViews_WithALoneIfInEachLazyContainer_ReportsTheIfKeywordWithTheContainer() {
+        for (container, name) in [
+            ("List", "List"),
+            ("LazyVStack", "LazyVStack"),
+            ("LazyHStack", "LazyHStack"),
+            ("SwiftUI.List", "List"),
+            ("LazyVStack(spacing: 8)", "LazyVStack"),
+            ("List(selection: $picked)", "List"),
+        ] {
+            let source = rows_in(container, "if item.isVisible { Text(item.name) }");
+
+            let found = settled(ForEachConstantViews, &[&source]);
+
+            assert_eq!(found[0].len(), 1, "{container}");
+            assert_eq!(&source[found[0][0].start..found[0][0].end], "if", "{container}");
+            assert_eq!(
+                found[0][0].message,
+                format!(
+                    "Give each `ForEach` element in `{name}` a constant number of views: this `if` has no `else`, so a row can be empty. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
+                ),
+                "{container}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_WithATableRowsClosure_ReportsTheIf() {
+        let source = "import SwiftUI\nstruct Grid: View {\n  var body: some View {\n    Table(items) {\n      TableColumn(\"a\") { Text($0.a) }\n    } rows: {\n      ForEach(items) { item in\n        if item.isVisible { TableRow(item) }\n      }\n    }\n  }\n}\n";
+
+        assert_eq!(ranges(ForEachConstantViews, &[source]), ["if"]);
+        assert!(settled(ForEachConstantViews, &[source])[0][0].message.contains("in `Table`"));
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAnOpenIfChain_ReportsOnlyAConditionThatCanMakeNoRow() {
+        for content in [
+            "if a { A() }",
+            "if a { A() } else { }",
+            "if a { A() } else { /* nothing */ }",
+            "if a { A() } else if b { B() }",
+            "if a { A() } else if b { B() } else { }",
+            "if let value = item.value { A(value) }",
+            "if #available(iOS 17, *) { A() }",
+            "if a,\n          b { A() }",
+            "if\n          a\n        {\n          A()\n        }",
+        ] {
+            let source = rows_in("List", content);
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["if"], "{content}");
+        }
+        for content in [
+            "if a { A() } else { B() }",
+            "if a { A() } else if b { B() } else { C() }",
+            "if a { A() } else if b { B() } else if c { C() } else { D() }",
+        ] {
+            let source = rows_in("List", content);
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAnyViewContent_ReportsTheAnyViewName() {
+        for content in [
+            "AnyView(Text(\"a\"))",
+            "return AnyView(Text(\"a\"))",
+            "SwiftUI.AnyView(Text(\"a\"))",
+            "AnyView.init(Text(\"a\"))",
+            "AnyView(\n          Text(\"a\")\n        )",
+        ] {
+            let source = rows_in("LazyVStack", content);
+            let found = settled(ForEachConstantViews, &[&source]);
+            assert_eq!(found[0].len(), 1, "{content}");
+            assert_eq!(&source[found[0][0].start..found[0][0].end], "AnyView", "{content}");
+            assert_eq!(
+                found[0][0].message,
+                "Return a concrete view instead of `AnyView` from this `ForEach` in `LazyVStack`; SwiftUI cannot tell how many views each element makes and has to build the rows to find out.",
+                "{content}"
+            );
+        }
+        let two_returns = rows_in("List", "if a { return AnyView(A()) }\n        return AnyView(B())");
+        assert_eq!(ranges(ForEachConstantViews, &[&two_returns]), ["AnyView", "AnyView"]);
+        let both = rows_in("List", "if a { return AnyView(A()) }");
+        assert_eq!(ranges(ForEachConstantViews, &[&both]), ["if", "AnyView"]);
+    }
+
+    #[test]
+    fn foreachConstantViews_WithContentThatMakesAConstantNumberOfViews_ReportsNothing() {
+        for content in [
+            "VStack { if item.ok { Text(\"a\") } }",
+            "HStack { if item.ok { Text(\"a\") } }",
+            "ZStack { if item.ok { Text(\"a\") } }",
+            "Group { if item.ok { Text(\"a\") } }",
+            "VStack { AnyView(Text(\"a\")) }",
+            "Text(item.name)",
+            "Text(item.name)\n        if item.ok { Badge() }",
+            "let name = item.name\n        if name.isEmpty { Text(\"a\") }",
+            "switch item.kind {\n        case .a: Text(\"a\")\n        default: EmptyView()\n        }",
+            "if item.ok { Text(\"a\") }.padding()",
+            "AnyView(Text(\"a\")).id(1)",
+            "let erased = AnyView(Text(\"a\"))\n        Text(\"b\")",
+            "Text(\"a\").onTapGesture { _ = items.map { return AnyView(Text(\"b\")) } }",
+            "Row(item: item) { if item.ok { Text(\"a\") } }",
+        ] {
+            let source = rows_in("List", content);
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_OutsideALazyContainer_ReportsNothing() {
+        let content = "if item.isVisible { Text(item.name) }";
+        for container in [
+            "VStack",
+            "HStack",
+            "ZStack",
+            "ScrollView",
+            "Group",
+            "Form",
+            "TabView",
+            "NavigationStack",
+            "Picker(\"p\", selection: $picked)",
+            "Menu(\"m\")",
+            "ScrollView { VStack",
+        ] {
+            let closing = if container.starts_with("ScrollView {") { "}" } else { "" };
+            let source = format!("{}{closing}", rows_in(container, content));
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{container}");
+        }
+        for source in [
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  @ViewBuilder func rows() -> some View {\n    ForEach(items) { item in\n      if item.ok { Text(\"a\") }\n    }\n  }\n  var body: some View { List { rows() } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var rows: some View {\n    ForEach(items) { item in\n      AnyView(Text(\"a\"))\n    }\n  }\n  var body: some View { List { rows } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List {\n      VStack {\n        ForEach(items) { item in\n          if item.ok { Text(\"a\") }\n        }\n      }\n    }\n  }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    LazyVStack {\n      HStack {\n        ForEach(items) { item in\n          AnyView(Text(\"a\"))\n        }\n      }\n    }\n  }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    List(items) { item in\n      Text(item.name).background(ForEach(item.tags) { tag in if tag.ok { Text(\"a\") } })\n    }\n  }\n}\n",
+        ] {
+            assert!(ranges(ForEachConstantViews, &[source]).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_ThroughSectionsGroupsNestedForEachAndModifiers_FindsTheContainer() {
+        let content = "if item.isVisible { Text(item.name) }";
+        for source in [
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      Section(\"Items\") {{\n        ForEach(items) {{ item in\n          {content}\n        }}\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      Section {{\n        ForEach(items) {{ item in\n          {content}\n        }}\n      }} header: {{\n        Text(\"h\")\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      Group {{\n        ForEach(items) {{ item in\n          {content}\n        }}\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      ForEach(groups) {{ group in\n        ForEach(group.items) {{ item in\n          {content}\n        }}\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      ForEach(items) {{ item in\n        {content}\n      }}\n      .onDelete {{ _ in }}\n      .listRowSeparator(.hidden)\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      if showAll {{\n        ForEach(items) {{ item in\n          {content}\n        }}\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      switch mode {{\n      case .all:\n        ForEach(items) {{ item in\n          {content}\n        }}\n      default:\n        EmptyView()\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    ScrollView {{\n      LazyVStack(spacing: 8) {{\n        ForEach(items) {{ item in\n          {content}\n        }}\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\n@MainActor\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      ForEach(items) {{ item in\n        {content}\n      }}\n    }}\n  }}\n}}\n"
+            ),
+            format!(
+                "import SwiftUI\n#Preview {{\n  List {{\n    ForEach(items) {{ item in\n      {content}\n    }}\n  }}\n}}\n"
+            ),
+        ] {
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["if"], "{source}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_WithEachForEachForm_ReportsTheContentClosure() {
+        for call in [
+            "ForEach(items, id: \\.id) { item in\n        if item.ok { A() }\n      }",
+            "ForEach(items, content: { item in\n        if item.ok { A() }\n      })",
+            "ForEach(items, id: \\.id, content: { item in\n        if item.ok { A() }\n      })",
+            "ForEach($items) { $item in\n        if item.ok { A() }\n      }",
+            "ForEach(0..<3) { index in\n        if index > 0 { A() }\n      }",
+            "SwiftUI.ForEach(items) { item in\n        if item.ok { A() }\n      }",
+            "ForEach<[Item], Int, Text>(items, id: \\.id) { item in\n        if item.ok { A() }\n      }",
+            "ForEach(\n        items,\n        id: \\.id\n      ) { item in\n        if item.ok { A() }\n      }",
+            "ForEach(items) {\n        if $0.ok { A() }\n      }",
+        ] {
+            let source = format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      {call}\n    }}\n  }}\n}}\n"
+            );
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["if"], "{call}");
+        }
+        for call in [
+            "ForEach(items, content: makeRow)",
+            "ForEach(items) { item in\n        #if DEBUG\n        if item.ok { A() }\n        #endif\n      }",
+            "ForEach(items) { _ in }",
+            "ForEach(items)",
+            "Other.ForEach(items) { item in\n        if item.ok { A() }\n      }",
+            "forEach(items) { item in\n        if item.ok { A() }\n      }",
+            "ForEachRows(items) { item in\n        if item.ok { A() }\n      }",
+            "items.ForEach { item in\n        if item.ok { A() }\n      }",
+        ] {
+            let source = format!(
+                "import SwiftUI\nstruct Rows: View {{\n  var body: some View {{\n    List {{\n      {call}\n    }}\n  }}\n}}\n"
+            );
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{call}");
+        }
+    }
+
+    #[test]
+    fn foreachConstantViews_WithCommentsStringsAndNames_ReportsNothing() {
+        let source = "import SwiftUI\n// List { ForEach(items) { item in if item.ok { A() } } }\nlet text = \"List { ForEach(items) { item in AnyView(A()) } }\"\nstruct Rows: View {\n  var body: some View {\n    List {\n      Text(\"ForEach(items) { item in if item.ok { A() } }\")\n    }\n  }\n}\n";
+
+        assert!(ranges(ForEachConstantViews, &[source]).is_empty());
+    }
+
+    #[test]
+    fn foreachConstantViews_WithTypesOfTheSameNameInTheFileOrAnotherFile_ReportsOnlyTheSwiftUiOnes() {
+        let source = rows_in("List", "if item.ok { A() }");
+        let any_view = rows_in("List", "AnyView(A())");
+
+        for shadow in ["struct ForEach<T> {}", "struct List {}", "struct Section {}"] {
+            let declared_here = format!("{shadow}\n{source}");
+            let found_here = settled(ForEachConstantViews, &[&declared_here]);
+            let found_elsewhere = settled(ForEachConstantViews, &[&source, shadow]);
+            let group = shadow.contains("Section");
+            assert_eq!(found_here[0].len(), usize::from(group), "{shadow}");
+            assert_eq!(found_elsewhere[0].len(), usize::from(group), "{shadow}");
+        }
+        let found = settled(ForEachConstantViews, &[&any_view, "struct AnyView {}"]);
+        assert!(found[0].is_empty());
+        let found = settled(ForEachConstantViews, &[&any_view, "struct Other {}"]);
+        assert_eq!(found[0].len(), 1);
+        let declared_here = format!("struct AnyView {{}}\n{any_view}");
+        assert!(settled(ForEachConstantViews, &[&declared_here])[0].is_empty());
+        let qualified = rows_in("List", "SwiftUI.AnyView(A())");
+        assert!(settled(ForEachConstantViews, &[&qualified, "struct SwiftUI {}"])[0].is_empty());
+        let local = "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    let ForEach = Other.self\n    List {\n      ForEach(items) { item in\n        if item.ok { A() }\n      }\n    }\n  }\n}\n";
+        assert!(settled(ForEachConstantViews, &[local])[0].is_empty());
+    }
+
+    #[test]
+    fn foreachConstantViews_WhenEnabledOnlyForItsOwnQueries_AsksAboutTheNamesItReads() {
+        let source = rows_in("SwiftUI.List", "SwiftUI.AnyView(A())");
+
+        let found = settled_findings_unresolved(&source);
+
+        assert_eq!(found.len(), 1);
+        assert!(has_global_guard(found[0].unless.as_ref(), "SwiftUI"));
+        let plain = rows_in("List", "AnyView(A())");
+        let found = settled_findings_unresolved(&plain);
+        for name in ["ForEach", "List", "AnyView"] {
+            assert!(has_global_guard(found[0].unless.as_ref(), name), "{name}");
+        }
+    }
+
+    fn settled_findings_unresolved(source: &str) -> Vec<crate::norm::Finding> {
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(ForEachConstantViews.id(), ForEachConstantViews.default_severity());
+        assert_eq!(ForEachConstantViews.check(&file, &Options::default(), &mut reporter), Ok(()));
+        reporter.findings
+    }
+
+    fn view_with(body: &str) -> String {
+        format!("import SwiftUI\nstruct Row: View {{\n  var body: some View {{\n    {body}\n  }}\n}}\n")
+    }
+
+    fn read_ranges(source: &str) -> Vec<String> {
+        ranges(SyncReadOnMain, &[source])
+    }
+
+    const MAIN_READ_MESSAGE: &str = "Do not call `Data(contentsOf:)` where the main thread runs it; the call blocks until the read finishes and the interface hangs. Read in a `Task` or on a background queue and hand the result back.";
+
+    #[test]
+    fn syncReadOnMain_WithEachReadFormInAViewBody_ReportsTheWholeCall() {
+        for call in [
+            "Data(contentsOf: fileURL)",
+            "Data(contentsOf: fileURL, options: .mappedIfSafe)",
+            "String(contentsOf: fileURL)",
+            "String(contentsOf: fileURL, encoding: .utf8)",
+            "String(contentsOf: fileURL, usedEncoding: &encoding)",
+            "NSData(contentsOf: fileURL)",
+            "NSData(contentsOf: fileURL, options: [])",
+            "Foundation.Data(contentsOf: fileURL)",
+            "Swift.String(contentsOf: fileURL)",
+            "Foundation.NSData(contentsOf: fileURL)",
+            "Data.init(contentsOf: fileURL)",
+            "Foundation.Data.init(contentsOf: fileURL)",
+            "Data ( contentsOf : fileURL )",
+            "Data(\n      contentsOf: fileURL,\n      options: .mappedIfSafe\n    )",
+        ] {
+            for wrapper in ["{}", "try? {}", "try! {}", "try {}"] {
+                let source =
+                    view_with(&format!("let value = {}\n    return Text(\"Row\")", wrapper.replace("{}", call)));
+                assert_eq!(read_ranges(&source), [call], "{wrapper} {call}");
+            }
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithTheKindOfReadItReports_NamesTheReadInTheMessage() {
+        for (call, name) in [
+            ("Data(contentsOf: fileURL)", "Data"),
+            ("String(contentsOf: fileURL)", "String"),
+            ("NSData(contentsOf: fileURL)", "NSData"),
+            ("Foundation.Data(contentsOf: fileURL)", "Data"),
+            ("Swift.String(contentsOf: fileURL)", "String"),
+        ] {
+            let source = view_with(&format!("_ = try? {call}\n    return Text(\"Row\")"));
+
+            let found = settled(SyncReadOnMain, &[&source]);
+
+            assert_eq!(found[0].len(), 1, "{call}");
+            assert_eq!(
+                found[0][0].message,
+                MAIN_READ_MESSAGE.replace("`Data(contentsOf:)`", &format!("`{name}(contentsOf:)`")),
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAnImplicitInitializerAndAnAnnotation_ReportsOnlyAReadType() {
+        for (declaration, found) in [
+            ("let value: Data = try! .init(contentsOf: fileURL)", Some(".init(contentsOf: fileURL)")),
+            ("let value: Data? = try? .init(contentsOf: fileURL)", Some(".init(contentsOf: fileURL)")),
+            ("let value: Foundation.Data = try! .init(contentsOf: fileURL)", Some(".init(contentsOf: fileURL)")),
+            ("let value: NSData = .init(contentsOf: fileURL)!", None),
+            ("let value: NSData? = .init(contentsOf: fileURL)", Some(".init(contentsOf: fileURL)")),
+            (
+                "let value: String = try! .init(contentsOf: fileURL, encoding: .utf8)",
+                Some(".init(contentsOf: fileURL, encoding: .utf8)"),
+            ),
+            ("let value = try? .init(contentsOf: fileURL)", None),
+            ("let value: Reader = .init(contentsOf: fileURL)", None),
+            ("let value: [String] = .init(contentsOf: fileURL)", None),
+            ("let value: Data = .init(fileURL)", None),
+        ] {
+            let source = view_with(&format!("{declaration}\n    return Text(\"Row\")"));
+            let expected: Vec<&str> = found.into_iter().collect();
+            assert_eq!(read_ranges(&source), expected, "{declaration}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithOtherArgumentsOrCallees_ReportsNothing() {
+        for call in [
+            "Data(contentsOfFile: path)",
+            "Data(fileURL)",
+            "Data(url: fileURL)",
+            "Data(repeating: 0, count: 4)",
+            "String(contentsOf: fileURL, encoding: .utf8).count",
+            "Other.Data(contentsOf: fileURL)",
+            "reader.Data(contentsOf: fileURL)",
+            "data(contentsOf: fileURL)",
+            "Database(contentsOf: fileURL)",
+            "Data<Bytes>(contentsOf: fileURL)",
+            "Array(contentsOf: fileURL)",
+            "URLSession.shared.data(from: fileURL)",
+            "reader.read(contentsOf: fileURL)",
+            "NSString(contentsOf: fileURL, encoding: 4)",
+        ] {
+            let source = view_with(&format!("_ = {call}\n    return Text(\"Row\")"));
+            let expected: Vec<String> = if call == "String(contentsOf: fileURL, encoding: .utf8).count" {
+                vec!["String(contentsOf: fileURL, encoding: .utf8)".to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(read_ranges(&source), expected, "{call}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAViewInitializerBodyOrExtension_Reports() {
+        let init = "import SwiftUI\nstruct Row: View {\n  let data: Data?\n  init(fileURL: URL) {\n    data = try? Data(contentsOf: fileURL)\n  }\n  var body: some View { Text(\"Row\") }\n}\n";
+        let extension_body = "import SwiftUI\nstruct Row: View {}\nextension Row {\n  var body: some View {\n    let data = try? Data(contentsOf: fileURL)\n    return Text(\"Row\")\n  }\n}\n";
+        let qualified = "import SwiftUI\nstruct Row: SwiftUI.View {\n  var body: some View {\n    let data = try? Data(contentsOf: fileURL)\n    return Text(\"Row\")\n  }\n}\n";
+        let nested_control = view_with(
+            "if ready {\n      let data = try? Data(contentsOf: fileURL)\n    }\n    switch mode {\n    case .a: _ = try? Data(contentsOf: fileURL)\n    default: break\n    }\n    return Text(\"Row\")",
+        );
+        for source in [init, extension_body, qualified] {
+            assert_eq!(read_ranges(source), ["Data(contentsOf: fileURL)"], "{source}");
+        }
+        assert_eq!(read_ranges(&nested_control).len(), 2);
+        let found = settled(SyncReadOnMain, &[init]);
+        assert_eq!(found[0][0].message, MAIN_READ_MESSAGE);
+        assert!(has_global_guard(found[0][0].unless.as_ref(), "View"));
+        assert!(has_global_guard(found[0][0].unless.as_ref(), "Data"));
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAViewPropertyHelperOrStaticMember_ReportsNothing() {
+        for source in [
+            "import SwiftUI\nstruct Row: View {\n  let data = try? Data(contentsOf: fileURL)\n  var body: some View { Text(\"Row\") }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  func load() -> Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\") }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  static var body: Data? { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\") }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    func read() -> Data? { try? Data(contentsOf: fileURL) }\n    return Text(\"Row\")\n  }\n}\n",
+            "import SwiftUI\nstruct Row {\n  var body: Data? { try? Data(contentsOf: fileURL) }\n  init() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "import SwiftUI\nstruct Row: Equatable {\n  var body: Data? { try? Data(contentsOf: fileURL) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    Button(\"Load\") { _ = try? Data(contentsOf: fileURL) }\n  }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onTapGesture { _ = try? Data(contentsOf: fileURL) }\n  }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    ForEach(items) { _ in\n      Text(\"\\(String(describing: try? Data(contentsOf: fileURL)))\")\n    }\n  }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    let load = { try? Data(contentsOf: fileURL) }\n    return Text(\"Row\")\n  }\n}\n",
+        ] {
+            assert!(read_ranges(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithTheMainThreadCallbacks_ReportsTheReadInsideThem() {
+        for modifier in [
+            ".onAppear { _ = try? Data(contentsOf: fileURL) }",
+            ".onAppear(perform: { _ = try? Data(contentsOf: fileURL) })",
+            ".onChange(of: value) { _ = try? Data(contentsOf: fileURL) }",
+            ".onChange(of: value) { old, new in _ = try? Data(contentsOf: fileURL) }",
+            ".onChange(of: value, initial: true) { _ = try? Data(contentsOf: fileURL) }",
+            ".onChange(of: value, perform: { _ in _ = try? Data(contentsOf: fileURL) })",
+            ".onChanged { _ in _ = try? Data(contentsOf: fileURL) }",
+            ".onAppear { items.forEach { _ in _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { _ = items.map { try? Data(contentsOf: $0) } }",
+            ".onAppear { _ = items.compactMap { try? String(contentsOf: $0) } }",
+            ".onAppear {\n      if ready { _ = try? Data(contentsOf: fileURL) }\n    }",
+            ".onAppear {\n      do { _ = try Data(contentsOf: fileURL) } catch {}\n    }",
+        ] {
+            let source = view_with(&format!("Text(\"Row\")\n      {modifier}"));
+            assert_eq!(read_ranges(&source).len(), 1, "{modifier}");
+        }
+        let found = settled(SyncReadOnMain, &[&view_with(".onAppear { _ = try? Data(contentsOf: fileURL) }")]);
+        assert_eq!(found[0].len(), 1);
+        assert!(matches!(found[0][0].unless, Some(Query::Either(..))));
+    }
+
+    #[test]
+    fn syncReadOnMain_WithWorkThatLeavesTheMainThread_ReportsNothing() {
+        for modifier in [
+            ".task { _ = try? Data(contentsOf: fileURL) }",
+            ".task(id: value) { _ = try? Data(contentsOf: fileURL) }",
+            ".onAppear { Task { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { Task.detached { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { Task(priority: .background) { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { DispatchQueue.global(qos: .utility).async { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { DispatchQueue(label: \"io\").async { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { queue.async { _ = try? Data(contentsOf: fileURL) } }",
+            ".onAppear { DispatchQueue.main.async { _ = try? Data(contentsOf: fileURL) } }",
+            ".onDisappear { _ = try? Data(contentsOf: fileURL) }",
+            ".onReceive(publisher) { _ in _ = try? Data(contentsOf: fileURL) }",
+            ".refreshable { _ = try? Data(contentsOf: fileURL) }",
+            ".onTapGesture { _ = try? Data(contentsOf: fileURL) }",
+            ".onAppear { let load = { try? Data(contentsOf: fileURL) } }",
+            ".onAppear { Task { await load() }; _ = try? other() }",
+        ] {
+            let source = view_with(&format!("Text(\"Row\")\n      {modifier}"));
+            assert!(read_ranges(&source).is_empty(), "{modifier}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithMainActorIsolation_ReportsTheReadInTheIsolatedCode() {
+        for source in [
+            "@MainActor\nfinal class Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  func load() async { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  static func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  var data: Data? { try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  let data = try? Data(contentsOf: fileURL)\n}\n",
+            "@MainActor\nfinal class Loader {\n  init() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nstruct Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nenum Loader {\n  static func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "final class Loader {\n  @MainActor func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "final class Loader {\n  @MainActor\n  func load() {\n    func inner() { _ = try? Data(contentsOf: fileURL) }\n    inner()\n  }\n}\n",
+            "@MainActor\nfunc load() { _ = try? Data(contentsOf: fileURL) }\n",
+            "@MainActor\nfinal class Loader {}\nextension Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nextension Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\n@Observable\nfinal class Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@preconcurrency @MainActor\nfinal class Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+        ] {
+            assert_eq!(read_ranges(source), ["Data(contentsOf: fileURL)"], "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithCodeOffTheMainActor_ReportsNothing() {
+        for source in [
+            "final class Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "func load() { _ = try? Data(contentsOf: fileURL) }\n",
+            "func load() async { _ = try? Data(contentsOf: fileURL) }\n",
+            "@MainActor\nfinal class Loader {\n  nonisolated func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  nonisolated func load() { func inner() { _ = try? Data(contentsOf: fileURL) } }\n}\n",
+            "@MainActor\nfinal class Loader {\n  @concurrent func load() async { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  deinit { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nfinal class Loader {\n  func load() {\n    Task { _ = try? Data(contentsOf: fileURL) }\n    Task.detached { _ = try? Data(contentsOf: fileURL) }\n    DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) }\n  }\n}\n",
+            "@MainActor\nfinal class Loader {\n  func load() {\n    let read = { try? Data(contentsOf: fileURL) }\n    _ = read\n  }\n}\n",
+            "actor Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@MainActor\nactor Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "nonisolated final class Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "@CustomActor\nfinal class Loader {\n  func load() { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "final class Loader {\n  func load(@MainActor handler: () -> Void) { _ = try? Data(contentsOf: fileURL) }\n}\n",
+        ] {
+            assert!(read_ranges(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithUiKitLifecycleAndDataSourceMethods_ReportsTheReadInThem() {
+        for method in [
+            "override func viewDidLoad() {\n    super.viewDidLoad()\n    _ = try? Data(contentsOf: fileURL)\n  }",
+            "override func viewWillAppear(_ animated: Bool) {\n    _ = try? Data(contentsOf: fileURL)\n  }",
+            "func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {\n    _ = try? Data(contentsOf: fileURL)\n    return UITableViewCell()\n  }",
+            "func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {\n    _ = try? Data(contentsOf: fileURL)\n    return UICollectionViewCell()\n  }",
+            "override func viewDidLoad() {\n    items.forEach { _ = try? Data(contentsOf: $0) }\n  }",
+        ] {
+            let source = format!("final class Controller: UIViewController {{\n  {method}\n}}\n");
+            assert_eq!(read_ranges(&source).len(), 1, "{method}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithOtherControllerMethods_ReportsNothing() {
+        for method in [
+            "override func viewDidAppear(_ animated: Bool) { _ = try? Data(contentsOf: fileURL) }",
+            "override func viewWillDisappear(_ animated: Bool) { _ = try? Data(contentsOf: fileURL) }",
+            "func viewDidLoad() { _ = try? Data(contentsOf: fileURL) }",
+            "func viewWillAppear(_ animated: Bool) { _ = try? Data(contentsOf: fileURL) }",
+            "func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) { _ = try? Data(contentsOf: fileURL) }",
+            "func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { _ = try? Data(contentsOf: fileURL); return 0 }",
+            "func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) { _ = try? Data(contentsOf: fileURL) }",
+            "func tableView(cellForRowAt indexPath: IndexPath) { _ = try? Data(contentsOf: fileURL) }",
+            "func load() { _ = try? Data(contentsOf: fileURL) }",
+            "override func viewDidLoad() {\n    super.viewDidLoad()\n    Task { _ = try? Data(contentsOf: fileURL) }\n    DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) }\n  }",
+        ] {
+            let source = format!("final class Controller: UIViewController {{\n  {method}\n}}\n");
+            assert!(read_ranges(&source).is_empty(), "{method}");
+        }
+        let free = "func viewDidLoad() { _ = try? Data(contentsOf: fileURL) }\n";
+        assert!(read_ranges(free).is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAnHttpUrlLiteral_ReportsInEveryContext() {
+        let literal = "URL(string: \"https://example.com/a.json\")!";
+        for source in [
+            format!("func load() {{ _ = try? Data(contentsOf: {literal}) }}\n"),
+            "func load() { _ = try? Data(contentsOf: URL(string: \"http://example.com/a.json\")!) }\n".to_string(),
+            "func load() { _ = try? Data(contentsOf: URL(string: \"HTTPS://example.com/a.json\")!) }\n".to_string(),
+            "func load() { _ = try? Data(contentsOf: URL(string: \"https://\\(host)/a.json\")!) }\n".to_string(),
+            "func load() { _ = try? Data(contentsOf: Foundation.URL(string: \"https://example.com\")!) }\n".to_string(),
+            "func load() { _ = try? Data(contentsOf: (URL(string: \"https://example.com\"))!) }\n".to_string(),
+            "func load() { _ = try? Data(contentsOf: URL(string: \"https://example.com\", relativeTo: base)!) }\n"
+                .to_string(),
+            format!("func load() {{\n  let remote = {literal}\n  _ = try? Data(contentsOf: remote)\n}}\n"),
+            format!("func load() {{\n  var remote = {literal}\n  _ = try? Data(contentsOf: remote)\n}}\n"),
+            format!("let remote = {literal}\nfunc load() {{ _ = try? Data(contentsOf: remote) }}\n"),
+            format!(
+                "enum Source {{\n  static let remote = {literal}\n  static func load() {{ _ = try? Data(contentsOf: remote) }}\n}}\n"
+            ),
+            format!("func load() {{ Task {{ _ = try? Data(contentsOf: {literal}) }} }}\n"),
+            format!("func load() {{ DispatchQueue.global().async {{ _ = try? Data(contentsOf: {literal}) }} }}\n"),
+            format!("actor Loader {{\n  func load() {{ _ = try? Data(contentsOf: {literal}) }}\n}}\n"),
+            format!("func load() {{ _ = try? String(contentsOf: {literal}) }}\n"),
+            format!("func load() {{ _ = NSData(contentsOf: {literal}) }}\n"),
+            format!("func load() {{ let data: Data = try! .init(contentsOf: {literal}) }}\n"),
+        ] {
+            let found = settled(SyncReadOnMain, &[&source]);
+            assert_eq!(found[0].len(), 1, "{source}");
+            assert!(found[0][0].message.starts_with("Do not read an `http` or `https` URL with `"), "{source}");
+            assert!(found[0][0].message.ends_with("(contentsOf:)`; the call blocks its thread on the network. Fetch it with `URLSession` and await the data."), "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAnHttpUrlFromAnotherSource_ReportsNothingOffTheMainThread() {
+        for source in [
+            "func load() { _ = try? Data(contentsOf: URL(string: \"file:///tmp/a.json\")!) }\n",
+            "func load() { _ = try? Data(contentsOf: URL(string: \"ftp://example.com/a.json\")!) }\n",
+            "func load() { _ = try? Data(contentsOf: URL(string: \"ahttps://example.com\")!) }\n",
+            "func load() { _ = try? Data(contentsOf: URL(string: address)!) }\n",
+            "func load() { _ = try? Data(contentsOf: URL(string: \"\\(scheme)://example.com\")!) }\n",
+            "func load() { _ = try? Data(contentsOf: URL(fileURLWithPath: \"https://example.com\")) }\n",
+            "func load(remote: URL) { _ = try? Data(contentsOf: remote) }\n",
+            "func load() {\n  var remote = URL(string: \"https://example.com\")!\n  remote = other\n  _ = try? Data(contentsOf: remote)\n}\n",
+            "func load() {\n  let remote = URL(string: \"https://example.com\")!\n  func inner(remote: URL) { _ = try? Data(contentsOf: remote) }\n}\n",
+            "func load() {\n  let remote = make(URL(string: \"https://example.com\")!)\n  _ = try? Data(contentsOf: remote)\n}\n",
+            "func load() { _ = try? Data(contentsOf: cache.file(for: URL(string: \"https://example.com\")!)) }\n",
+            "struct URL { init?(string: String) {} }\nfunc load() { _ = try? Data(contentsOf: URL(string: \"https://example.com\")!) }\n",
+            "func load() { let text = \"Data(contentsOf: URL(string: \\\"https://example.com\\\")!)\" }\n",
+        ] {
+            assert!(read_ranges(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAnHttpUrlOnTheMainThread_ReportsTheNetworkMessageOnce() {
+        let source = view_with(
+            "_ = try? Data(contentsOf: URL(string: \"https://example.com/a.json\")!)\n    return Text(\"Row\")",
+        );
+
+        let found = settled(SyncReadOnMain, &[&source]);
+
+        assert_eq!(found[0].len(), 1);
+        assert!(found[0][0].message.starts_with("Do not read an `http` or `https` URL"));
+    }
+
+    #[test]
+    fn syncReadOnMain_WithABundleResource_LeavesTheReadAlone() {
+        for argument in [
+            "Bundle.main.url(forResource: \"a\", withExtension: \"json\")!",
+            "Bundle.module.url(forResource: \"a\", withExtension: \"json\")!",
+            "bundle.url(forResource: \"a\", withExtension: \"json\")!",
+            "Bundle(for: Row.self).url(forResource: \"a\", withExtension: nil)!",
+            "(Bundle.main.url(forResource: \"a\", withExtension: \"json\"))!",
+            "URL(fileURLWithPath: Bundle.main.path(forResource: \"a\", ofType: \"json\")!)",
+            "resource",
+        ] {
+            let source = view_with(&format!(
+                "let resource = Bundle.main.url(forResource: \"a\", withExtension: \"json\")!\n    _ = try? Data(contentsOf: {argument})\n    return Text(\"Row\")"
+            ));
+            assert!(read_ranges(&source).is_empty(), "{argument}");
+        }
+        let other = view_with("_ = try? Data(contentsOf: Bundle.main.bundleURL)\n    return Text(\"Row\")");
+        assert_eq!(read_ranges(&other).len(), 1);
+        let documents =
+            view_with("_ = try? Data(contentsOf: directory.appendingPathComponent(\"a\"))\n    return Text(\"Row\")");
+        assert_eq!(read_ranges(&documents).len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_InPreviews_ReportsNothing() {
+        for source in [
+            "import SwiftUI\n#Preview {\n  let data = try? Data(contentsOf: fileURL)\n  Text(\"Row\")\n}\n",
+            "import SwiftUI\n#Preview(\"Row\") {\n  Text(\"Row\").onAppear { _ = try? Data(contentsOf: fileURL) }\n}\n",
+            "import SwiftUI\nstruct Row_Previews: PreviewProvider {\n  static var previews: some View {\n    let data = try? Data(contentsOf: fileURL)\n    return Text(\"Row\")\n  }\n}\n",
+        ] {
+            let expected = usize::from(source.contains("onAppear"));
+            assert_eq!(read_ranges(source).len(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithTheNamesInTheFileOrAnotherFile_ReportsOnlyTheFoundationReads() {
+        let view = view_with("_ = try? Data(contentsOf: fileURL)\n    return Text(\"Row\")");
+        let own = format!("struct Data {{\n  init(contentsOf location: String) {{}}\n}}\n{view}");
+        assert!(settled(SyncReadOnMain, &[&own])[0].is_empty());
+        for shadow in ["struct Data {}", "class Data {}", "typealias Data = Blob", "enum Data {}"] {
+            assert!(settled(SyncReadOnMain, &[&view, shadow])[0].is_empty(), "{shadow}");
+        }
+        assert_eq!(settled(SyncReadOnMain, &[&view, "struct Other {}"])[0].len(), 1);
+        assert!(settled(SyncReadOnMain, &[&view, "protocol View {}"])[0].is_empty());
+        let qualified = "import SwiftUI\nstruct Row: SwiftUI.View {\n  var body: some View {\n    let data = try? Data(contentsOf: fileURL)\n    return Text(\"Row\")\n  }\n}\n";
+        assert!(settled(SyncReadOnMain, &[qualified, "struct SwiftUI {}"])[0].is_empty());
+        let qualified_read = "@MainActor\nfunc load() { _ = try? Foundation.Data(contentsOf: fileURL) }\n";
+        assert!(settled(SyncReadOnMain, &[qualified_read, "struct Foundation {}"])[0].is_empty());
+        let parameter = "@MainActor\nfunc load(Data: Reader) { _ = Data(contentsOf: fileURL) }\n";
+        assert!(read_ranges(parameter).is_empty());
+        let local = "@MainActor\nfunc load() {\n  struct String { init(contentsOf: URL) {} }\n  _ = String(contentsOf: fileURL)\n}\n";
+        assert!(read_ranges(local).is_empty());
+        let string_class = "@MainActor\nfunc load() { _ = try? String(contentsOf: fileURL) }\n";
+        assert!(settled(SyncReadOnMain, &[string_class, "struct String {}"])[0].is_empty());
+        let nsdata = "@MainActor\nfunc load() { _ = NSData(contentsOf: fileURL) }\n";
+        assert!(settled(SyncReadOnMain, &[nsdata, "class NSData {}"])[0].is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithACallbackNameTheRunDeclaresItself_ReportsNothingInsideIt() {
+        let source = view_with("Text(\"Row\").onAppear { _ = try? Data(contentsOf: fileURL) }");
+        let custom = "extension View {\n  func onAppear(_ action: () -> Void) -> some View { self }\n}\n";
+        let unrelated = "extension View {\n  func onDisappear(_ action: () -> Void) -> some View { self }\n}\n";
+
+        assert!(settled(SyncReadOnMain, &[&source, custom])[0].is_empty());
+        assert_eq!(settled(SyncReadOnMain, &[&source, unrelated])[0].len(), 1);
+        let body = view_with("let data = try? Data(contentsOf: fileURL)\n    return Text(\"Row\")");
+        assert_eq!(settled(SyncReadOnMain, &[&body, custom])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithCommentsStringsAndInterpolation_ReportsOnlyTheCall() {
+        let source = view_with(
+            "// Data(contentsOf: fileURL)\n    /* String(contentsOf: fileURL) */\n    let a = \"Data(contentsOf: fileURL)\"\n    let b = \"\"\"\n    NSData(contentsOf: fileURL)\n    \"\"\"\n    let c = \"read \\(name) with Data(contentsOf: \\(name))\"\n    let d = #\"Data(contentsOf: fileURL)\"#\n    return Text(a + b + c + d)",
+        );
+        assert!(read_ranges(&source).is_empty());
+        let interpolated = view_with("Text(\"size \\((try? Data(contentsOf: fileURL))?.count ?? 0)\")");
+        assert!(read_ranges(&interpolated).is_empty());
+        let outside =
+            view_with("let size = (try? Data(contentsOf: fileURL))?.count ?? 0\n    return Text(\"size \\(size)\")");
+        assert_eq!(read_ranges(&outside), ["Data(contentsOf: fileURL)"]);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithACollectionClosureInAMainActorFunction_ReportsTheRead() {
+        let source = "@MainActor\nfunc load() { items.forEach { _ = try? Data(contentsOf: $0) } }\n";
+
+        assert_eq!(read_ranges(source), ["Data(contentsOf: $0)"]);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithSeveralReadsAndMultiLineCalls_ReportsEachCallRange() {
+        let source = view_with(
+            "let a = try? Data(contentsOf: fileURL)\n    let b = try? String(\n      contentsOf: fileURL,\n      encoding: .utf8\n    )\n    let c = try? NSData(contentsOf: fileURL)\n    return Text(\"Row\")",
+        );
+
+        assert_eq!(
+            read_ranges(&source),
+            [
+                "Data(contentsOf: fileURL)",
+                "String(\n      contentsOf: fileURL,\n      encoding: .utf8\n    )",
+                "NSData(contentsOf: fileURL)",
+            ]
+        );
+    }
+
+    #[test]
+    fn syncReadOnMain_WithConditionalCompilationAndOptionalChaining_ReportsEveryClause() {
+        let source = view_with(
+            "#if os(iOS)\n    let a = try? Data(contentsOf: fileURL)\n    #else\n    let a = try? Data(contentsOf: macURL)\n    #endif\n    let size = (try? Data(contentsOf: fileURL))?.count\n    return Text(\"Row\")",
+        );
+        assert_eq!(read_ranges(&source).len(), 3);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithGenericsAndWrappers_ReportsNothing() {
+        for source in [
+            "@MainActor\nfunc load<Data>(_ value: Data) { _ = Wrapper<Data>(contentsOf: fileURL) }\n",
+            "@MainActor\nfunc load() { _ = Result { try Data(contentsOf: fileURL) } }\n",
+            "@MainActor\nfunc load() { _ = items.lazy.map { $0 }.first { _ in true } }\n",
+        ] {
+            assert!(read_ranges(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_LeavesTestFilesOutByDefault() {
+        let excluded = SyncReadOnMain.default_exclude();
+        assert_eq!(excluded, ["**/*Tests.swift", "**/Tests/**", "**/*Tests/**"]);
+        assert!(!SyncReadOnMain.on_by_default() || SyncReadOnMain.pending());
+    }
+
+    fn panel(properties: &str, modifier: &str) -> String {
+        format!(
+            "import SwiftUI\nstruct Panel: View {{\n  {properties}\n  var body: some View {{\n    Color.clear\n      {modifier}\n  }}\n}}\n"
+        )
+    }
+
+    fn geometry(action: &str) -> String {
+        format!(".onGeometryChange(for: CGFloat.self, of: {{ $0.size.width }}) {{ newWidth in\n{action}\n      }}")
+    }
+
+    fn preference(action: &str) -> String {
+        format!(".onPreferenceChange(SizeKey.self) {{ value in\n{action}\n      }}")
+    }
+
+    fn layout_ranges(source: &str) -> Vec<String> {
+        ranges(GuardedLayoutWrite, &[source])
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAnUnguardedWriteToState_ReportsTheAssignment() {
+        let state = "@State private var width: CGFloat = 0";
+        for (modifier, written) in [
+            (geometry("        width = newWidth"), "width = newWidth"),
+            (geometry("        self.width = newWidth"), "self.width = newWidth"),
+            (geometry("        width += newWidth"), "width += newWidth"),
+            (geometry("        width = max(width, newWidth)"), "width = max(width, newWidth)"),
+            (geometry("        width = newWidth * 2"), "width = newWidth * 2"),
+            (preference("        width = value"), "width = value"),
+            (preference("        self.width = value"), "self.width = value"),
+            (
+                ".onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { width = $0 })".to_string(),
+                "width = $0",
+            ),
+            (".onPreferenceChange(SizeKey.self, perform: { width = $0 })".to_string(), "width = $0"),
+            (".onPreferenceChange(SizeKey.self, perform: { value in width = value })".to_string(), "width = value"),
+            (geometry("        width\n          =\n          newWidth"), "width\n          =\n          newWidth"),
+        ] {
+            assert_eq!(layout_ranges(&panel(state, &modifier)), [written], "{modifier}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithABindingOrAStateProperty_ReportsEachKind() {
+        for properties in [
+            "@Binding var width: CGFloat",
+            "@State var width: CGFloat = 0",
+            "@State private var width = CGFloat(0)",
+            "@State\n  private var width: CGFloat = 0",
+        ] {
+            let source = panel(properties, &geometry("        width = newWidth"));
+            assert_eq!(layout_ranges(&source), ["width = newWidth"], "{properties}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithTheMessage_NamesTheWriteAndTheCallback() {
+        let source = panel("@State private var width: CGFloat = 0", &geometry("        self.width = newWidth"));
+        let preference_source = panel("@State private var width: CGFloat = 0", &preference("        width = value"));
+
+        let found = settled(GuardedLayoutWrite, &[&source]);
+        let other = settled(GuardedLayoutWrite, &[&preference_source]);
+
+        assert_eq!(
+            found[0][0].message,
+            "Compare the new value with `self.width`, or with a threshold, before writing it from `onGeometryChange`; an unconditional write in a layout callback can start another layout pass that writes again."
+        );
+        assert_eq!(
+            other[0][0].message,
+            "Compare the new value with `width`, or with a threshold, before writing it from `onPreferenceChange`; an unconditional write in a layout callback can start another layout pass that writes again."
+        );
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAComparisonThatGuardsTheWrite_ReportsNothing() {
+        let state = "@State private var width: CGFloat = 0";
+        for action in [
+            "        if abs(newWidth - width) > 1 { width = newWidth }",
+            "        if newWidth != width { width = newWidth }",
+            "        if width != newWidth {\n          width = newWidth\n        } else {\n          print(width)\n        }",
+            "        if newWidth > 100 { width = newWidth }",
+            "        if newWidth < 100 { width = newWidth }",
+            "        if newWidth >= 100 { width = newWidth }",
+            "        if newWidth <= 100 { width = newWidth }",
+            "        if width == 0 { width = newWidth }",
+            "        guard newWidth != width else { return }\n        width = newWidth",
+            "        guard abs(newWidth - width) > 1 else { return }\n        width = newWidth",
+            "        if newWidth == width { return }\n        width = newWidth",
+            "        if newWidth == width {\n          return\n        }\n        width = newWidth",
+            "        if ready && newWidth != width { width = newWidth }",
+            "        if ready {\n          if newWidth != width { width = newWidth }\n        }",
+            "        if newWidth != width {\n          withAnimation { width = newWidth }\n        }",
+            "        if newWidth != width {\n          DispatchQueue.main.async { width = newWidth }\n        }",
+            "        guard newWidth != width else { return }\n        withAnimation { width = newWidth }",
+            "        guard newWidth != width else { return }\n        DispatchQueue.main.async { width = newWidth }",
+        ] {
+            for modifier in [geometry(action), preference(action)] {
+                assert!(layout_ranges(&panel(state, &modifier)).is_empty(), "{modifier}");
+            }
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAFlagOrAGuardThatDoesNotCompare_StillReports() {
+        let state = "@State private var width: CGFloat = 0";
+        for action in [
+            "        if ready { width = newWidth }",
+            "        if let known { width = known }",
+            "        guard ready else { return }\n        width = newWidth",
+            "        if ready { return }\n        width = newWidth",
+            "        if newWidth != width { print(width) }\n        width = newWidth",
+            "        if newWidth != width {\n          print(width)\n        } else {\n          return\n        }\n        width = newWidth",
+            "        if newWidth != width { _ = 1 }\n        width = newWidth",
+        ] {
+            assert_eq!(layout_ranges(&panel(state, &geometry(action))).len(), 1, "{action}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAnUnguardedWriteInAWrapper_ReportsTheWrite() {
+        let state = "@State private var width: CGFloat = 0";
+        for action in [
+            "        DispatchQueue.main.async { width = newWidth }",
+            "        withAnimation { width = newWidth }",
+            "        SwiftUI.withAnimation { width = newWidth }",
+            "        withAnimation(.easeOut) { width = newWidth }",
+            "        DispatchQueue.main.async {\n          withAnimation { width = newWidth }\n        }",
+        ] {
+            assert_eq!(layout_ranges(&panel(state, &geometry(action))), ["width = newWidth"], "{action}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithAWriteInOtherNestedScopes_ReportsNothing() {
+        let state = "@State private var width: CGFloat = 0";
+        for action in [
+            "        Task { width = newWidth }",
+            "        items.forEach { _ in width = newWidth }",
+            "        func apply() { width = newWidth }\n        apply()",
+            "        let apply = { width = newWidth }\n        apply()",
+            "        DispatchQueue.global().async { width = newWidth }",
+            "        queue.async { width = newWidth }",
+        ] {
+            assert!(layout_ranges(&panel(state, &geometry(action))).is_empty(), "{action}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithMethodOnlyOrNonStateWrites_ReportsNothing() {
+        let state = "@State private var width: CGFloat = 0\n  var plain: CGFloat = 0\n  let flag = false\n  @State private var model = Model()";
+        for action in [
+            "        update(newWidth)",
+            "        self.update(newWidth)",
+            "        width.formRound()",
+            "        flags.toggle()",
+            "        var latest: CGFloat = 0\n        latest = newWidth",
+            "        plain = newWidth",
+            "        self.plain = newWidth",
+            "        unknown = newWidth",
+            "        other.width = newWidth",
+            "        values[0] = newWidth",
+            "        optional?.width = newWidth",
+            "        width == newWidth",
+            "        _ = newWidth",
+            "        print(\"width = newWidth\")",
+            "        // width = newWidth",
+            "        let text = \"width = newWidth\"",
+            "        let local = Local()\n        local.width = newWidth",
+        ] {
+            assert!(layout_ranges(&panel(state, &geometry(action))).is_empty(), "{action}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithWritesOutsideTheActionClosure_ReportsNothing() {
+        let state = "@State private var width: CGFloat = 0";
+        for modifier in [
+            ".onGeometryChange(for: CGFloat.self, of: { value in width = value.size.width }) { _ in }".to_string(),
+            ".onTapGesture { width = 1 }".to_string(),
+            ".onAppear { width = 1 }".to_string(),
+            ".onChange(of: width) { width = 2 }".to_string(),
+            ".onReceive(publisher) { width = $0 }".to_string(),
+            ".onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _ in }".to_string(),
+        ] {
+            assert!(layout_ranges(&panel(state, &modifier)).is_empty(), "{modifier}");
+        }
+        let outside = "import SwiftUI\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    width = 1\n    return Color.clear\n  }\n}\n";
+        assert!(layout_ranges(outside).is_empty());
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithObservableReceivers_ReportsOnlyKnownObservableTypes() {
+        let layout = geometry("        model.width = newWidth");
+        let own = "@Observable\nfinal class Model {\n  var width: CGFloat = 0\n}\n";
+        let state = "@State private var model = Model()";
+        let source = format!("{}{own}", panel(state, &layout));
+        assert_eq!(layout_ranges(&source), ["model.width = newWidth"]);
+        let annotated = format!("{}{own}", panel("@State private var model: Model = Model()", &layout));
+        assert_eq!(layout_ranges(&annotated), ["model.width = newWidth"]);
+        let object = panel("@StateObject private var model = Model()", &layout);
+        assert_eq!(settled(GuardedLayoutWrite, &[&object]).len(), 1);
+
+        let observable_object = "final class Model: ObservableObject {\n  @Published var width: CGFloat = 0\n}\n";
+        assert_eq!(settled(GuardedLayoutWrite, &[&object, observable_object])[0].len(), 1);
+        assert!(settled(GuardedLayoutWrite, &[&object, "final class Model {}"])[0].is_empty());
+        assert!(settled(GuardedLayoutWrite, &[&object])[0].is_empty());
+        let plain_head = panel("var model = Model()", &layout);
+        assert_eq!(settled(GuardedLayoutWrite, &[&plain_head, observable_object])[0].len(), 1);
+        assert!(settled(GuardedLayoutWrite, &[&plain_head, "final class Model {}"])[0].is_empty());
+        assert!(settled(GuardedLayoutWrite, &[&plain_head, "struct Model {}"])[0].is_empty());
+        let unknown_type = panel("var model = make()", &layout);
+        assert!(settled(GuardedLayoutWrite, &[&unknown_type, observable_object])[0].is_empty());
+        let unknown_property = panel("", &layout);
+        assert!(settled(GuardedLayoutWrite, &[&unknown_property, observable_object])[0].is_empty());
+        let guarded = geometry("        if model.width != newWidth { model.width = newWidth }");
+        let guarded_source = format!("{}{own}", panel(state, &guarded));
+        assert!(layout_ranges(&guarded_source).is_empty());
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WhenTheRunDeclaresTheCallback_ReportsNothing() {
+        let source = panel("@State private var width: CGFloat = 0", &geometry("        width = newWidth"));
+        let custom = "extension View {\n  func onGeometryChange(for type: CGFloat.Type, action: () -> Void) -> some View { self }\n}\n";
+        let other = "extension View {\n  func onPreferenceChange(_ key: Int) -> some View { self }\n}\n";
+
+        assert!(settled(GuardedLayoutWrite, &[&source, custom])[0].is_empty());
+        assert_eq!(settled(GuardedLayoutWrite, &[&source, other])[0].len(), 1);
+        assert!(has_global_guard_for_member(&settled(GuardedLayoutWrite, &[&source])[0][0], "onGeometryChange"));
+    }
+
+    fn has_global_guard_for_member(finding: &crate::norm::Finding, member: &str) -> bool {
+        fn contains(query: &Query, member: &str) -> bool {
+            match query {
+                Query::DeclaresMember(name) => *name == member,
+                Query::Either(first, second) => contains(first, member) || contains(second, member),
+                _ => false,
+            }
+        }
+        finding.unless.as_ref().is_some_and(|query| contains(query, member))
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithTheCallbackNamesInOtherPlaces_ReportsNothing() {
+        for modifier in [
+            ".onGeometryChangeX(for: CGFloat.self, of: { $0 }) { width = $0 }",
+            ".onPreferenceChanges(SizeKey.self) { width = $0 }",
+            ".onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width = $0 }.padding()",
+        ] {
+            let found = layout_ranges(&panel("@State private var width: CGFloat = 0", modifier));
+            assert_eq!(found.len(), usize::from(modifier.ends_with(".padding()")), "{modifier}");
+        }
+        let text = "import SwiftUI\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  // .onGeometryChange(for: CGFloat.self, of: { $0 }) { width = $0 }\n  let note = \".onPreferenceChange(Key.self) { width = $0 }\"\n  var body: some View { Color.clear }\n}\n";
+        assert!(layout_ranges(text).is_empty());
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithSeveralWritesAndCallbacks_ReportsEachWrite() {
+        let source = panel(
+            "@State private var width: CGFloat = 0\n  @State private var height: CGFloat = 0",
+            &format!(
+                "{}\n      {}",
+                geometry("        width = newWidth\n        height = newWidth"),
+                preference("        width = value")
+            ),
+        );
+
+        assert_eq!(layout_ranges(&source), ["width = newWidth", "height = newWidth", "width = value"]);
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithATypeInAnExtensionOrAnotherView_ResolvesTheWrittenProperty() {
+        let other_view = "import SwiftUI\nstruct Other: View {\n  @State private var width: CGFloat = 0\n  var body: some View { Color.clear }\n}\nstruct Panel: View {\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in\n      width = newWidth\n    }\n  }\n}\n";
+        assert!(layout_ranges(other_view).is_empty());
+        let shadowed = "import SwiftUI\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View {\n    Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in\n      width = 1\n    }\n  }\n}\n";
+        assert!(layout_ranges(shadowed).is_empty());
     }
 }

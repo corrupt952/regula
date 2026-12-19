@@ -1949,7 +1949,7 @@ mod tests {
     #[test]
     fn fileLocalNorms_OnTheirExamples_DoNotRequestIndexFacts() {
         let local: Vec<_> = crate::norms::all().into_iter().filter(|norm| norm.file_local()).collect();
-        assert_eq!(local.len(), 41);
+        assert_eq!(local.len(), 40);
         for norm in local {
             let check = |examples: Examples, options: &Options| {
                 let path = examples.path.as_deref().unwrap_or("Example.swift");
