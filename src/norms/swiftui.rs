@@ -988,8 +988,8 @@ fn url_source(
     file: &SourceFile,
     expression: usize,
     through_names: bool,
-    source: fn(&SourceFile, usize) -> bool,
-) -> bool {
+    source: fn(&SourceFile, usize) -> Option<&'static str>,
+) -> Option<&'static str> {
     let syntax = &file.syntax;
     match syntax.kind(expression) {
         NodeKind::ForceUnwrapExpr
@@ -997,26 +997,28 @@ fn url_source(
         | NodeKind::AwaitExpr
         | NodeKind::TupleExpr
         | NodeKind::LabeledExpr => {
-            syntax.children(expression).exact().is_some_and(|[inner]| url_source(file, inner, through_names, source))
+            syntax.children(expression).exact().and_then(|[inner]| url_source(file, inner, through_names, source))
         }
         NodeKind::FunctionCallExpr => source(file, expression),
         NodeKind::DeclReferenceExpr if through_names => {
             let name = unquoted(node_text(file, expression).trim());
-            let Some(declared) = file.bindings().declared_by(name, syntax.nodes[expression].start as usize) else {
-                return false;
-            };
+            let declared = file.bindings().declared_by(name, syntax.nodes[expression].start as usize)?;
             let decl = &file.decls[declared];
             let constant = decl.kind == SourceDeclKind::Let
                 || decl.kind == SourceDeclKind::Var
                     && decl.context == Context::CodeBody
                     && !super::nodes::reassigned(file, declared, name);
-            constant
-                && file.bound_of(decl).iter().any(|bound| {
-                    unquoted(file.token_text(bound.token)) == name
-                        && bound.value.is_some_and(|value| url_source(file, value, false, source))
-                })
+            if !constant {
+                return None;
+            }
+            file.bound_of(decl).iter().find_map(|bound| {
+                if unquoted(file.token_text(bound.token)) != name {
+                    return None;
+                }
+                bound.value.and_then(|value| url_source(file, value, false, source))
+            })
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -1025,38 +1027,45 @@ fn first_argument_label(file: &SourceFile, call: usize) -> Option<&str> {
     argument_label(file, first)
 }
 
-fn url_constructor(file: &SourceFile, call: usize, label: &str) -> bool {
-    let Some(callee) = file.syntax.children(call).first() else { return false };
+fn url_constructor(file: &SourceFile, call: usize, label: &str) -> Option<&'static str> {
+    let callee = file.syntax.children(call).first()?;
     let named: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
-    matches!(named.as_str(), "URL" | "Foundation.URL")
-        && !file.bindings().hides("URL", file.syntax.nodes[callee].start as usize)
-        && first_argument_label(file, call) == Some(label)
+    let root = match named.as_str() {
+        "URL" => "URL",
+        "Foundation.URL" => "Foundation",
+        _ => return None,
+    };
+    (!file.bindings().hides(root, file.syntax.nodes[callee].start as usize)
+        && first_argument_label(file, call) == Some(label))
+    .then_some(root)
 }
 
-fn http_url_call(file: &SourceFile, call: usize) -> bool {
-    url_constructor(file, call, "string")
-        && call_arguments(file, call)
-            .and_then(|arguments| file.syntax.children(arguments).first())
-            .and_then(|argument| argument_value(file, argument))
-            .is_some_and(|value| file.syntax.kind(value) == NodeKind::StringLiteralExpr && http_literal(file, value))
+fn http_url_call(file: &SourceFile, call: usize) -> Option<&'static str> {
+    let root = url_constructor(file, call, "string")?;
+    call_arguments(file, call)
+        .and_then(|arguments| file.syntax.children(arguments).first())
+        .and_then(|argument| argument_value(file, argument))
+        .is_some_and(|value| file.syntax.kind(value) == NodeKind::StringLiteralExpr && http_literal(file, value))
+        .then_some(root)
 }
 
-fn bundle_path_call(file: &SourceFile, call: usize) -> bool {
-    file.syntax.children(call).first().and_then(|callee| super::nodes::accessed_member(file, callee)) == Some("path")
-        && first_argument_label(file, call) == Some("forResource")
+fn bundle_path_call(file: &SourceFile, call: usize) -> Option<&'static str> {
+    (file.syntax.children(call).first().and_then(|callee| super::nodes::accessed_member(file, callee)) == Some("path")
+        && first_argument_label(file, call) == Some("forResource"))
+    .then_some("Bundle")
 }
 
-fn bundle_url_call(file: &SourceFile, call: usize) -> bool {
+fn bundle_url_call(file: &SourceFile, call: usize) -> Option<&'static str> {
     if file.syntax.children(call).first().and_then(|callee| super::nodes::accessed_member(file, callee)) == Some("url")
         && first_argument_label(file, call) == Some("forResource")
     {
-        return true;
+        return Some("Bundle");
     }
-    url_constructor(file, call, "fileURLWithPath")
-        && call_arguments(file, call)
-            .and_then(|arguments| file.syntax.children(arguments).first())
-            .and_then(|argument| argument_value(file, argument))
-            .is_some_and(|value| url_source(file, value, false, bundle_path_call))
+    url_constructor(file, call, "fileURLWithPath")?;
+    call_arguments(file, call)
+        .and_then(|arguments| file.syntax.children(arguments).first())
+        .and_then(|argument| argument_value(file, argument))
+        .and_then(|value| url_source(file, value, false, bundle_path_call))
 }
 
 fn enclosing_member(file: &SourceFile, node: usize) -> Option<usize> {
@@ -1558,8 +1567,9 @@ impl Norm for SyncReadOnMain {
             let value = call_arguments(file, call)
                 .and_then(|arguments| syntax.children(arguments).first())
                 .and_then(|argument| argument_value(file, argument));
-            let remote = value.is_some_and(|value| url_source(file, value, true, http_url_call));
-            if !remote && value.is_some_and(|value| url_source(file, value, true, bundle_url_call)) {
+            let remote_root = value.and_then(|value| url_source(file, value, true, http_url_call));
+            let remote = remote_root.is_some();
+            if !remote && value.is_some_and(|value| url_source(file, value, true, bundle_url_call).is_some()) {
                 continue;
             }
             let (start, end) = (syntax.nodes[call].start as usize, syntax.nodes[call].end as usize);
@@ -1571,7 +1581,7 @@ impl Norm for SyncReadOnMain {
                         "Do not read an `http` or `https` URL with `{name}({label}:)`; the call blocks its thread on the network. Fetch it with `URLSession` and await the data."
                     ),
                 );
-                reporter.unless(Query::Global("URL".to_string()));
+                reporter.unless(Query::Global(remote_root.unwrap_or("URL").to_string()));
             } else {
                 let (queries, helper) = match isolation_of(file, call) {
                     Isolation::Main(queries) => (queries, None),
@@ -6225,6 +6235,20 @@ extension Row {
         assert_eq!(settled(SyncReadOnMain, &[source])[0].len(), 1);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct URL { init?(string: String) {} }"])[0].len(), 0);
         assert_eq!(settled(SyncReadOnMain, &[source, "struct Unrelated {}"])[0].len(), 1);
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAQualifiedFoundationUrl_ChecksTheFoundationNameNotUrl() {
+        let qualified =
+            "func load() {\n  _ = try? Data(contentsOf: Foundation.URL(string: \"https://example.com\")!)\n}\n";
+        assert_eq!(settled(SyncReadOnMain, &[qualified])[0].len(), 1);
+        let module = "struct Foundation {\n  struct URL { init?(string: String) {} }\n}";
+        assert_eq!(settled(SyncReadOnMain, &[qualified, module])[0].len(), 0);
+        assert_eq!(settled(SyncReadOnMain, &[qualified, "struct URL { init?(string: String) {} }"])[0].len(), 1);
+        let own = format!("struct Foundation {{}}\n{qualified}");
+        assert_eq!(settled(SyncReadOnMain, &[&own])[0].len(), 0);
+        let local = format!("struct URL {{ init?(string: String) {{}} }}\n{qualified}");
+        assert_eq!(settled(SyncReadOnMain, &[&local])[0].len(), 1);
     }
 
     #[test]
