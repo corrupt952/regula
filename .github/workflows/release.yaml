@@ -168,30 +168,25 @@ jobs:
 
   docs:
     name: Build the documentation page
-    needs: [plan, publish]
+    needs: [plan, build]
     if: needs.plan.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
+    timeout-minutes: 10
+    permissions: {}
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The page comes from the linux-x64 binary the build job made for this release.
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-
-      - name: Set up mise
-        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
-        with:
-          cache: false
-          install_args: rust
+          name: regula-linux-x64
+          path: dist
 
       - name: Build the page
         env:
-          REGULA_VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          cargo build --locked --release
-          target/release/regula docs --out "$RUNNER_TEMP/site"
+          tar -C dist -xzf "dist/regula-v$VERSION-linux-x64.tar.gz"
+          "dist/regula-v$VERSION-linux-x64/regula" docs --out "$RUNNER_TEMP/site"
 
       - name: Upload the page
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
@@ -200,7 +195,7 @@ jobs:
 
   pages:
     name: Publish the documentation page
-    needs: docs
+    needs: [docs, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
