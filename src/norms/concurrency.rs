@@ -837,10 +837,12 @@ impl<'a> Scan<'a> {
     }
 
     fn contexts(&self, node: usize, mut each: impl FnMut(Branch)) {
+        self.walk(scope_of(self.file, node), Cond::Always, &mut each);
+    }
+
+    fn walk(&self, mut scope: Option<usize>, mut cond: Cond, each: &mut impl FnMut(Branch)) {
         let file = self.file;
         let syntax = &file.syntax;
-        let mut cond = Cond::Always;
-        let mut scope = scope_of(file, node);
         loop {
             let Some(current) = scope else {
                 let asynchronous = *self.top_level_awaits.get_or_init(|| top_level_awaits(file));
@@ -854,9 +856,15 @@ impl<'a> Scan<'a> {
                         each(Branch { scope, asynchronous: true, cond });
                         return;
                     }
-                    if runs_inline(file, current) {
-                        scope = scope_of(file, current);
-                        continue;
+                    if let Some(unless) = runs_inline(file, current) {
+                        let Some(shadowing) =
+                            unless.into_iter().reduce(|left, right| Query::Either(Box::new(left), Box::new(right)))
+                        else {
+                            scope = scope_of(file, current);
+                            continue;
+                        };
+                        self.walk(scope_of(file, current), cond.clone().and(Cond::not(shadowing.clone())), each);
+                        cond = cond.and(Cond::When(shadowing));
                     }
                     if let Some([asynchronous, inline]) = parameter_elsewhere(file, current) {
                         let not_async = Cond::not(asynchronous.clone());
@@ -983,8 +991,8 @@ fn async_closure(file: &SourceFile, closure: usize) -> Option<Vec<Query>> {
         {
             return Some(unless);
         }
-        if group_body(file, closure) || cancellation_operation(file, call, &argument) {
-            return Some(Vec::new());
+        if let Some(unless) = group_body(file, closure).or_else(|| cancellation_operation(file, call, &argument)) {
+            return Some(unless);
         }
         let parameter = parameter_for(file, call, &argument).and_then(|parameter| parameter_type(file, parameter));
         if parameter.and_then(|written| function_type(file, written)).is_some_and(|function| function.asynchronous) {
@@ -1014,106 +1022,115 @@ fn annotated_async(file: &SourceFile, closure: usize) -> bool {
     annotation.and_then(|written| function_type(file, written)).is_some_and(|function| function.asynchronous)
 }
 
-fn cancellation_operation(file: &SourceFile, call: usize, argument: &Argument<'_>) -> bool {
+fn cancellation_operation(file: &SourceFile, call: usize, argument: &Argument<'_>) -> Option<Vec<Query>> {
     let operation = match argument {
         Argument::Labeled(label) => *label == "operation",
         Argument::Trailing => labeled_closure(file, call, "operation").is_none(),
         _ => false,
     };
-    operation && named_function(file, call, "withTaskCancellationHandler")
+    if operation { named_function(file, call, "withTaskCancellationHandler") } else { None }
 }
 
 #[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
-fn named_function(file: &SourceFile, call: usize, name: &str) -> bool {
-    let Some(callee) = callee_of(file, call) else { return false };
+fn named_function(file: &SourceFile, call: usize, name: &str) -> Option<Vec<Query>> {
+    let callee = callee_of(file, call)?;
     let spelled = spelled(file, callee);
     match spelled.strip_prefix("_Concurrency.") {
-        Some(rest) => rest == name,
-        None => spelled == name && !shadowed(file, name, file.syntax.nodes[callee].start as usize),
+        Some(rest) => (rest == name).then(Vec::new),
+        None => (spelled == name && !shadowed(file, name, file.syntax.nodes[callee].start as usize))
+            .then(|| vec![Query::Global(name.to_string())]),
     }
 }
 
-fn runs_inline(file: &SourceFile, closure: usize) -> bool {
+fn runs_inline(file: &SourceFile, closure: usize) -> Option<Vec<Query>> {
     let syntax = &file.syntax;
-    let Some((call, argument)) = call_of_closure(file, closure) else { return false };
+    let (call, argument) = call_of_closure(file, closure)?;
     if matches!(argument, Argument::Invoked) {
-        return true;
+        return Some(Vec::new());
     }
-    let Some(callee) = callee_of(file, call) else { return false };
+    let callee = callee_of(file, call)?;
     let receiver = syntax.children(callee).first();
     if syntax.kind(callee) == NodeKind::MemberAccessExpr
         && member_name(file, callee).is_some_and(|member| INLINE_METHODS.contains(&member))
-        && receiver.is_some_and(|receiver| standard_receiver(file, receiver, DEPTH))
+        && let Some(unless) = receiver.and_then(|receiver| standard_receiver(file, receiver, DEPTH))
     {
-        return true;
+        return Some(unless);
     }
     if syntax.kind(callee) == NodeKind::DeclReferenceExpr {
         let name = bare(node_text(file, callee).trim());
         if INLINE_FUNCTIONS.contains(&name) && !shadowed(file, name, syntax.nodes[callee].start as usize) {
-            return true;
+            return Some(vec![Query::Global(name.to_string())]);
         }
     }
     parameter_for(file, call, &argument)
         .and_then(|parameter| parameter_type(file, parameter))
         .and_then(|written| function_type(file, written))
         .is_some_and(|function| !function.escaping)
+        .then(Vec::new)
 }
 
-fn standard_receiver(file: &SourceFile, receiver: usize, depth: usize) -> bool {
-    let Some(depth) = depth.checked_sub(1) else { return false };
+fn standard_receiver(file: &SourceFile, receiver: usize, depth: usize) -> Option<Vec<Query>> {
+    let depth = depth.checked_sub(1)?;
     let syntax = &file.syntax;
     let inner = syntax.children(receiver).first();
     match syntax.kind(receiver) {
         NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
-            inner.is_some_and(|inner| match source_of(file, inner, depth) {
-                Some(Source::Written(written)) => standard_type(file, unwrapped(file, written)),
-                Some(Source::Value(value)) => value != inner && standard_receiver(file, value, depth),
-                None => false,
-            })
-        }
-        NodeKind::CollectionExpr | NodeKind::StringLiteralExpr => true,
-        NodeKind::TupleExpr => {
-            syntax.children(receiver).len() == 1
-                && syntax
-                    .of_kind_within(NodeKind::BinaryOperatorExpr, receiver)
-                    .any(|operator| matches!(node_text(file, operator).trim(), "..<" | "..."))
-        }
-        NodeKind::FunctionCallExpr => callee_of(file, receiver).is_some_and(|callee| match syntax.kind(callee) {
-            NodeKind::DeclReferenceExpr => {
-                let name = bare(node_text(file, callee).trim());
-                matches!(name, "zip" | "stride") && !shadowed(file, name, syntax.nodes[callee].start as usize)
+            let inner = inner?;
+            match source_of(file, inner, depth)? {
+                Source::Written(written) => standard_type(file, unwrapped(file, written)),
+                Source::Value(value) if value != inner => standard_receiver(file, value, depth),
+                Source::Value(_) => None,
             }
-            NodeKind::MemberAccessExpr => {
-                member_name(file, callee).is_some_and(|member| EAGER_TRANSFORMS.contains(&member))
-                    && syntax.children(callee).first().is_some_and(|base| standard_receiver(file, base, depth))
+        }
+        NodeKind::CollectionExpr | NodeKind::StringLiteralExpr => Some(Vec::new()),
+        NodeKind::TupleExpr => (syntax.children(receiver).len() == 1
+            && syntax
+                .of_kind_within(NodeKind::BinaryOperatorExpr, receiver)
+                .any(|operator| matches!(node_text(file, operator).trim(), "..<" | "...")))
+        .then(Vec::new),
+        NodeKind::FunctionCallExpr => {
+            let callee = callee_of(file, receiver)?;
+            match syntax.kind(callee) {
+                NodeKind::DeclReferenceExpr => {
+                    let name = bare(node_text(file, callee).trim());
+                    (matches!(name, "zip" | "stride") && !shadowed(file, name, syntax.nodes[callee].start as usize))
+                        .then(|| vec![Query::Global(name.to_string())])
+                }
+                NodeKind::MemberAccessExpr => {
+                    if !member_name(file, callee).is_some_and(|member| EAGER_TRANSFORMS.contains(&member)) {
+                        return None;
+                    }
+                    standard_receiver(file, syntax.children(callee).first()?, depth)
+                }
+                _ => None,
             }
-            _ => false,
-        }),
+        }
         NodeKind::MemberAccessExpr
             if member_name(file, receiver).is_some_and(|member| matches!(member, "indices" | "keys" | "values")) =>
         {
-            inner.is_some_and(|inner| standard_receiver(file, inner, depth))
+            standard_receiver(file, inner?, depth)
         }
-        _ => match source_of(file, receiver, depth) {
-            Some(Source::Written(written)) => standard_type(file, written),
-            Some(Source::Value(value)) => value != receiver && standard_receiver(file, value, depth),
-            None => false,
+        _ => match source_of(file, receiver, depth)? {
+            Source::Written(written) => standard_type(file, written),
+            Source::Value(value) if value != receiver => standard_receiver(file, value, depth),
+            Source::Value(_) => None,
         },
     }
 }
 
-fn standard_type(file: &SourceFile, written: usize) -> bool {
+fn standard_type(file: &SourceFile, written: usize) -> Option<Vec<Query>> {
     match file.syntax.kind(written) {
         NodeKind::ArrayType
         | NodeKind::DictionaryType
         | NodeKind::OptionalType
-        | NodeKind::ImplicitlyUnwrappedOptionalType => true,
+        | NodeKind::ImplicitlyUnwrappedOptionalType => Some(Vec::new()),
         NodeKind::IdentifierType => {
             let name = spelled(file, written);
-            STANDARD_SEQUENCES.contains(&name.as_str())
-                && !shadowed(file, &name, file.syntax.nodes[written].start as usize)
+            (STANDARD_SEQUENCES.contains(&name.as_str())
+                && !shadowed(file, &name, file.syntax.nodes[written].start as usize))
+            .then(|| vec![Query::Global(name)])
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -1232,7 +1249,7 @@ fn task_group(file: &SourceFile, base: usize) -> Option<Vec<Query>> {
     if syntax.kind(base) == NodeKind::DeclReferenceExpr
         && let Some(closure) = binding_closure(file, base)
     {
-        return group_body(file, closure).then(Vec::new);
+        return group_body(file, closure);
     }
     let Source::Written(written) = source_of(file, base, DEPTH)? else { return None };
     let written = without_specifiers(file, written);
@@ -1253,19 +1270,18 @@ fn binding_closure(file: &SourceFile, reference: usize) -> Option<usize> {
 }
 
 #[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
-fn group_body(file: &SourceFile, closure: usize) -> bool {
-    let Some((call, argument)) = call_of_closure(file, closure) else { return false };
+fn group_body(file: &SourceFile, closure: usize) -> Option<Vec<Query>> {
+    let (call, argument) = call_of_closure(file, closure)?;
     if !matches!(argument, Argument::Trailing | Argument::Labeled("body")) {
-        return false;
+        return None;
     }
-    let Some(callee) = callee_of(file, call) else { return false };
+    let callee = callee_of(file, call)?;
     let spelled = spelled(file, callee);
     match spelled.strip_prefix("_Concurrency.") {
-        Some(rest) => TASK_GROUP_SCOPES.contains(&rest),
-        None => {
-            TASK_GROUP_SCOPES.contains(&spelled.as_str())
-                && !shadowed(file, &spelled, file.syntax.nodes[callee].start as usize)
-        }
+        Some(rest) => TASK_GROUP_SCOPES.contains(&rest).then(Vec::new),
+        None => (TASK_GROUP_SCOPES.contains(&spelled.as_str())
+            && !shadowed(file, &spelled, file.syntax.nodes[callee].start as usize))
+        .then(|| vec![Query::Global(spelled)]),
     }
 }
 
@@ -2999,6 +3015,53 @@ mod tests {
         let source = format!("{helper}{SCREEN}");
 
         assert_eq!(sync_in(&[&source]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithATaskGroupScopeDeclaredInAnotherFile_ReportsNothing() {
+        let source = "func read(_ queue: DispatchQueue) {\n  withTaskGroup(of: Int.self) { value in\n    queue.sync { print(value) }\n  }\n}\n";
+        let own = "func withTaskGroup(of type: Int.Type, body: (Int) -> Void) {\n  body(0)\n}\n";
+
+        assert_eq!(sync_in(&[source]), [sync_at(source, "queue.sync { print(value) }")]);
+        assert_eq!(sync_in(&[source, own]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithACancellationHandlerDeclaredInAnotherFile_ReportsNothing() {
+        let source = "func read(_ queue: DispatchQueue) {\n  withTaskCancellationHandler(operation: {\n    queue.sync { work() }\n  }, onCancel: {})\n}\n";
+        let own = "func withTaskCancellationHandler(operation: @escaping () -> Void, onCancel: () -> Void) {}\n";
+
+        assert_eq!(sync_in(&[source]), [sync_at(source, "queue.sync { work() }")]);
+        assert_eq!(sync_in(&[source, own]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAnInlineFunctionDeclaredInAnotherFile_FollowsTheDeclaration() {
+        let source =
+            "func read(_ queue: DispatchQueue) async {\n  autoreleasepool {\n    queue.sync { work() }\n  }\n}\n";
+        let own = "func autoreleasepool(_ body: @escaping () -> Void) {}\n";
+
+        assert_eq!(sync_in(&[source]), [sync_at(source, "queue.sync { work() }")]);
+        assert_eq!(sync_in(&[source, own]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAStandardTypeNameDeclaredInAnotherFile_FollowsTheDeclaration() {
+        let source = "func read(_ queue: DispatchQueue, _ result: Result<Int>) async {\n  result.map { _ in\n    queue.sync {}\n  }\n}\n";
+        let own = "final class Result<Value> {\n  var handlers: [(Value) -> Void] = []\n\n  func map(_ body: @escaping (Value) -> Void) {\n    handlers.append(body)\n  }\n}\n";
+
+        assert_eq!(sync_in(&[source]), [sync_at(source, "queue.sync {}")]);
+        assert_eq!(sync_in(&[source, own]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAZipDeclaredInAnotherFile_FollowsTheDeclaration() {
+        let source =
+            "func read(_ queue: DispatchQueue) async {\n  zip([1], [2]).map { _ in\n    queue.sync {}\n  }\n}\n";
+        let own = "struct Pairs {\n  func map(_ body: @escaping (Int) -> Void) {}\n}\nfunc zip(_ first: [Int], _ second: [Int]) -> Pairs { Pairs() }\n";
+
+        assert_eq!(sync_in(&[source]), [sync_at(source, "queue.sync {}")]);
+        assert_eq!(sync_in(&[source, own]), Found::new());
     }
 
     #[test]
