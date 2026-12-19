@@ -220,3 +220,22 @@ fn check_WithTheBridgeInTestFiles_LeavesThemOutByDefault() {
 
     assert_eq!(blocking(&lines), [BRIDGE_JSON]);
 }
+
+#[test]
+fn check_WithReportMainSyncOutsideAsync_ReportsMainAsyncAndWaitToo() {
+    let project = Project::temporary("main-async-and-wait");
+    project.write(
+        "regula.toml",
+        "[norms.no-dispatch-sync-in-async]\nenabled = true\nreport_main_sync_outside_async = true\n",
+    );
+    project.write(
+        "Sources/App/Main.swift",
+        "func f() {\n  DispatchQueue.main.sync { a() }\n  DispatchQueue.main.asyncAndWait { b() }\n}\n",
+    );
+
+    let lines = json(&project, &["--only", SYNC]);
+
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("`DispatchQueue.main.sync` deadlocks"), "{}", lines[0]);
+    assert!(lines[1].contains("`DispatchQueue.main.asyncAndWait` deadlocks"), "{}", lines[1]);
+}

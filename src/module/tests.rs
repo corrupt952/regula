@@ -1376,3 +1376,50 @@ fn scanNeeds_EachConstant_IsADistinctSingleBitAndAllIsTheirUnion() {
     assert_eq!(ScanNeeds::LAYOUT_WRITES.0, 1 << 11);
     assert_eq!(ScanNeeds::PLUS_OPERANDS.0, 1 << 12);
 }
+
+#[test]
+fn closureEffects_WithSendableEscapingOptionalAndAliases_MatchesSwiftSemantics() {
+    let index = index(&["func plainSendable(_ body: @Sendable () -> Void) {}\n\
+         func escapingSendable(_ body: @escaping @Sendable () -> Void) {}\n\
+         func sendableEscaping(_ body: @Sendable @escaping () -> Void) {}\n\
+         func optionalSendable(_ body: (@Sendable () -> Void)?) {}\n\
+         func genericOptional(_ body: Optional<@Sendable () -> Void>) {}\n\
+         func sendableAsync(_ body: @Sendable () async -> Void) async {}\n\
+         func optionalAsync(_ body: Optional<@Sendable () async -> Void>) {}\n\
+         typealias Action = @Sendable () -> Void\n\
+         typealias OptAction = (@Sendable () -> Void)?\n\
+         typealias AsyncAction = @Sendable () async -> Void\n\
+         func aliasInline(_ body: Action) {}\n\
+         func aliasEscaping(_ body: @escaping Action) {}\n\
+         func aliasOptional(_ body: OptAction) {}\n\
+         func aliasAsync(_ body: AsyncAction) async {}\n"]);
+    let effect = |function: &str, effect: ClosureEffect| {
+        index.answers(
+            &Query::ClosureParameter {
+                function: function.to_string(),
+                owner: ClosureOwner::Bare(None),
+                call: ClosureOf {
+                    arguments: vec![ClosureArgument { label: None, ty: None, is_closure: true }],
+                    target: 0,
+                },
+                effect,
+            },
+            0,
+        )
+    };
+
+    assert!(effect("plainSendable", ClosureEffect::Inline));
+    assert!(!effect("plainSendable", ClosureEffect::Async));
+    assert!(!effect("escapingSendable", ClosureEffect::Inline));
+    assert!(!effect("sendableEscaping", ClosureEffect::Inline));
+    assert!(!effect("optionalSendable", ClosureEffect::Inline));
+    assert!(!effect("genericOptional", ClosureEffect::Inline));
+    assert!(effect("sendableAsync", ClosureEffect::Inline));
+    assert!(effect("sendableAsync", ClosureEffect::Async));
+    assert!(!effect("optionalAsync", ClosureEffect::Inline));
+    assert!(effect("optionalAsync", ClosureEffect::Async));
+    assert!(effect("aliasInline", ClosureEffect::Inline));
+    assert!(!effect("aliasEscaping", ClosureEffect::Inline));
+    assert!(!effect("aliasOptional", ClosureEffect::Inline));
+    assert!(effect("aliasAsync", ClosureEffect::Async));
+}
