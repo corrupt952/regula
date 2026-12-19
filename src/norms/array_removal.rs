@@ -158,16 +158,44 @@ fn bounded_window(file: &SourceFile, call: usize, receiver: usize) -> bool {
                         NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt | NodeKind::ClosureExpr
                     )
                 })
-                .is_some_and(|outer| {
-                    let (start, end) = node_range(file, outer);
-                    code_in(file, start, end).windows(name.len() + 2).any(|window| {
-                        window
-                            .iter()
-                            .zip(name.iter().chain(&[".", "append"]))
-                            .all(|(&token, &want)| file.token_text(token) == want)
-                    })
-                })
+                .is_some_and(|outer| grows_by_a_bounded_step(file, node_range(file, outer), &name))
     })
+}
+
+fn grows_by_a_bounded_step(file: &SourceFile, (start, end): (usize, usize), name: &[&str]) -> bool {
+    let texts: Vec<&str> = code_in(file, start, end).iter().map(|&token| file.token_text(token)).collect();
+    let mut appends = false;
+    for at in (0..texts.len()).filter(|&at| texts[at..].starts_with(name)) {
+        match &texts[at + name.len()..] {
+            [".", "append", "(", "contentsOf", ":", "[", rest @ ..] => {
+                if !closes_a_literal_argument(rest) {
+                    return false;
+                }
+                appends = true;
+            }
+            [".", "append", "(", "contentsOf", ..] | ["+=", ..] => return false,
+            [".", "append", ..] => appends = true,
+            _ => {}
+        }
+    }
+    appends
+}
+
+fn closes_a_literal_argument(after_open: &[&str]) -> bool {
+    let mut depth = 1usize;
+    for (at, &text) in after_open.iter().enumerate() {
+        match text {
+            "[" => depth += 1,
+            "]" => {
+                depth -= 1;
+                if depth == 0 {
+                    return after_open.get(at + 1) == Some(&")");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn keeps_within_a_limit(file: &SourceFile, statement: usize, name: &[&str]) -> bool {
@@ -630,6 +658,33 @@ mod tests {
             ("let a = 1", "ready", "window.append(sample)"),
         ] {
             assert_eq!(count(&window(declaration, guard, append)), 1, "{declaration} {guard} {append}");
+        }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithABoundAndAnAppendOfAWholeSequence_ReportsTheRemoval() {
+        let wrap = |append: &str, bound: &str| {
+            format!(
+                "func drain(_ batches: [[Int]], _ limit: Int) {{\n  var queue: [Int] = []\n  for batch in batches {{\n    {append}\n    {bound}\n  }}\n}}\n"
+            )
+        };
+        let bounds = [
+            "while queue.count > 0 {\n      queue.removeFirst()\n    }",
+            "if queue.count > limit {\n      queue.removeFirst()\n    }",
+        ];
+        for append in [
+            "queue.append(contentsOf: batch)",
+            "queue.append(contentsOf: [batch[0]] + batch)",
+            "queue.append(batch[0])\n    queue += batch",
+        ] {
+            for bound in bounds {
+                assert_eq!(count(&wrap(append, bound)), 1, "{append} {bound}");
+            }
+        }
+        for append in ["queue.append(batch[0])", "queue.append(contentsOf: [batch[0], batch[1]])"] {
+            for bound in bounds {
+                assert_eq!(count(&wrap(append, bound)), 0, "{append} {bound}");
+            }
         }
     }
 
