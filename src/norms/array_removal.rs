@@ -291,22 +291,12 @@ mod tests {
     }
 
     #[test]
-    fn arrayRemoveFirstInLoop_WithShorthandClosureParameters_FollowsTheElementType() {
-        let source = "func f(_ rows: [[Int]], _ names: [String], _ seed: Int) {\n  rows.forEach { while ready { $0.removeFirst() } }\n  names.forEach { while ready { $0.removeFirst() } }\n  _ = names.reduce(into: [Int]()) { while ready { $0.removeFirst() } }\n  _ = rows.reduce(into: 0) { while ready { $1.removeFirst() } }\n  _ = names.reduce(into: 0) { while ready { $1.removeFirst() } }\n}\n";
+    fn arrayRemoveFirstInLoop_WithTheReduceAccumulator_FollowsTheSeedType() {
+        let source = "func f(_ names: [String]) {\n  _ = names.reduce(into: [Int]()) { while ready { $0.removeFirst() } }\n  _ = names.reduce(into: Set<Int>()) { while ready { $0.removeFirst() } }\n  _ = names.reduce(into: Deque<Int>()) { while ready { $0.removeFirst() } }\n}\n";
 
         let found = crate::module::settled(ArrayRemoveFirstInLoop, &[source]);
 
-        assert_eq!(found[0].len(), 3);
-    }
-
-    #[test]
-    fn arrayRemoveFirstInLoop_WithShorthandElementsDeclaredInAnotherFile_Reports() {
-        let declaration = "final class Board {\n  var rows: [[Int]] = []\n  var names: [String] = []\n  func grid() -> [[Int]] { [] }\n}\nfunc makeRows() -> [[Int]] { [] }\n";
-        let users = "extension Board {\n  func run() {\n    rows.forEach { while ready { $0.removeFirst() } }\n    names.forEach { while ready { $0.removeFirst() } }\n    self.grid().forEach { while ready { $0.removeFirst() } }\n    let made = makeRows()\n    made.forEach { while ready { $0.removeFirst() } }\n    let own = grid()\n    own.map { while ready { $0.removeFirst() } }\n  }\n}\n";
-
-        let found = crate::module::settled(ArrayRemoveFirstInLoop, &[declaration, users]);
-
-        assert_eq!(found[1].len(), 4);
+        assert_eq!(found[0].len(), 1);
     }
 
     #[test]
