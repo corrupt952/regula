@@ -2147,7 +2147,7 @@ impl Norm for SyncReadOnMain {
                 }
             }
             if read.root.is_some() && !remote && !value.is_some_and(|value| written_url_argument(file, value)) {
-                reporter.unless(Query::HasMember(name.clone(), "init".to_string()));
+                reporter.unless(Query::InitializerLabelled(name.clone(), label.to_string()));
             }
             match read.root {
                 Some(root) => reporter.unless(Query::Global(root.to_string())),
@@ -7210,6 +7210,24 @@ extension Row {
         assert!(task_message.ends_with(
             "Read in `Task.detached`, a `nonisolated` async function or on a background queue and hand the result back."
         ));
+    }
+
+    #[test]
+    fn syncReadOnMain_WithAProjectInitializerOfAnotherLabel_StillReportsTheRead() {
+        let view = |read: &str| {
+            format!(
+                "import SwiftUI\nstruct Row: View {{\n  let path: String\n  let names: [String]\n  let location = URL(fileURLWithPath: \"/tmp/a\")\n  var body: some View {{\n    Text(\"\\({read})\")\n  }}\n}}\n"
+            )
+        };
+        let lines = "extension String {\n  init(contentsOf lines: [String]) {\n    self = lines.joined(separator: \"\\n\")\n  }\n}\n";
+        let hex = "extension Data {\n  init(hex value: String) {\n    self.init()\n  }\n}\n";
+        let by_path = view("try? String(contentsOfFile: path)");
+        assert_eq!(settled(SyncReadOnMain, &[&by_path, lines])[0].len(), 1);
+        assert_eq!(settled(SyncReadOnMain, &[&format!("{lines}{by_path}")])[0].len(), 1);
+        let by_location = view("try? Data(contentsOf: location)");
+        assert_eq!(settled(SyncReadOnMain, &[&by_location, hex])[0].len(), 1);
+        let own = "extension String {\n  init(contentsOfFile names: [String]) {\n    self = names.joined()\n  }\n}\n";
+        assert!(settled(SyncReadOnMain, &[&view("String(contentsOfFile: names)"), own])[0].is_empty());
     }
 
     #[test]

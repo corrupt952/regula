@@ -3123,6 +3123,16 @@ impl Index {
         })
     }
 
+    fn initializer_labelled(&self, name: &str, label: &str) -> bool {
+        let names = &self.signatures.names;
+        self.closure_signatures(name).any(|signature| {
+            signature.initializer
+                && self.signatures.parameters[signature.parameters.clone()]
+                    .first()
+                    .is_some_and(|parameter| parameter.label(names) == label)
+        })
+    }
+
     fn synchronous_closure(&self, name: &str, label: Option<&str>) -> bool {
         let names = &self.signatures.names;
         self.closure_signatures(name).any(|signature| {
@@ -3772,6 +3782,7 @@ impl Index {
             | Query::ClosureReturnsVoid(..)
             | Query::ViewBuilderClosure(..)
             | Query::SynchronousClosure(..)
+            | Query::InitializerLabelled(..)
             | Query::HttpMember(..)
             | Query::SynchronousMember(..)
             | Query::KnownType(_)
@@ -4824,6 +4835,7 @@ impl Index {
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
             Query::ViewBuilderClosure(name, label) => self.view_builder_closure(name, label.as_deref()),
             Query::SynchronousClosure(name, label) => self.synchronous_closure(name, label.as_deref()),
+            Query::InitializerLabelled(name, label) => self.initializer_labelled(name, label),
             Query::HttpMember(owner, member) => {
                 self.http_members.binary_search(&member_key(qualified_key(owner), member)).is_ok()
             }
