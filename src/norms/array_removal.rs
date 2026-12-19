@@ -1,11 +1,11 @@
 use super::control_flow::{Diverging, statements};
-use super::nodes::{bare, code_in, node_range, node_text};
+use super::nodes::{bare, code_in, node_code, node_range, node_text};
 use super::references::{Resolved, declared_elsewhere, declared_elsewhere_any, owner_path, resolve};
 use super::safety::{catches_everything, inside_loop_in_same_scope};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
-use crate::syntax::{NodeKind, SourceFile};
+use crate::syntax::{DeclKind, NodeKind, SourceFile, TokenKind};
 
 const FRONT_REMOVALS: &[&str] = &["removeFirst", "remove", "insert"];
 const ARRAYS: &[&str] = &["Array", "ContiguousArray"];
@@ -46,6 +46,9 @@ impl Norm for ArrayRemoveFirstInLoop {
                 None => continue,
             };
             if !inside_loop_in_same_scope(file, call) || !loop_outlives(file, call, declared_at) {
+                continue;
+            }
+            if bounded_window(file, call, receiver) {
                 continue;
             }
             let exit = leaves_the_loop(file, &diverging, call);
@@ -91,6 +94,7 @@ impl Norm for ArrayRemoveFirstInLoop {
                 "func f(_ queue: inout [Int], _ index: Int) {\n  while ready {\n    queue.remove(at: index)\n  }\n}",
                 "func f(_ queue: inout [Int]?) {\n  while ready {\n    queue?.removeFirst()\n  }\n}",
                 "func f() {\n  let note = \"queue.removeFirst()\"\n  while ready {\n    use(note)\n  }\n}",
+                "func smooth(_ samples: [Double]) -> [Double] {\n  var window: [Double] = []\n  var result: [Double] = []\n  for sample in samples {\n    window.append(sample)\n    if window.count > 5 {\n      window.removeFirst()\n    }\n    result.append(window.reduce(0, +) / Double(window.count))\n  }\n  return result\n}",
             ]),
             invalid: strings(&[
                 "func f(_ queue: inout [Int]) {\n  while !queue.isEmpty {\n    let first = queue.removeFirst()\n    use(first)\n  }\n}",
@@ -138,6 +142,57 @@ fn at_front(file: &SourceFile, call: usize, method: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn bounded_window(file: &SourceFile, call: usize, receiver: usize) -> bool {
+    let syntax = &file.syntax;
+    let Some(enclosing) = syntax.ancestors(call).find(|&ancestor| {
+        matches!(
+            syntax.kind(ancestor),
+            NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt | NodeKind::ClosureExpr
+        )
+    }) else {
+        return false;
+    };
+    let name: Vec<&str> = node_code(file, receiver).iter().map(|&token| file.token_text(token)).collect();
+    let (start, end) = node_range(file, enclosing);
+    let appends = code_in(file, start, end).windows(name.len() + 2).any(|window| {
+        window.iter().zip(name.iter().chain(&[".", "append"])).all(|(&token, &want)| file.token_text(token) == want)
+    });
+    appends
+        && syntax
+            .ancestors(call)
+            .take_while(|&ancestor| ancestor != enclosing)
+            .any(|ancestor| syntax.kind(ancestor) == NodeKind::IfExpr && grows_past_a_limit(file, ancestor, &name))
+}
+
+fn grows_past_a_limit(file: &SourceFile, branch: usize, name: &[&str]) -> bool {
+    let syntax = &file.syntax;
+    let (start, _) = node_range(file, branch);
+    let Some(block) = syntax.children(branch).into_iter().find(|&part| syntax.kind(part) == NodeKind::CodeBlock) else {
+        return false;
+    };
+    let condition = code_in(file, start, node_range(file, block).0);
+    let texts: Vec<&str> = condition.iter().map(|&token| file.token_text(token)).collect();
+    let wanted = name.len() + 2;
+    (0..texts.len()).any(|at| {
+        texts[at..].starts_with(name)
+            && texts.get(at + name.len()) == Some(&".")
+            && texts.get(at + name.len() + 1) == Some(&"count")
+            && matches!(texts.get(at + wanted), Some(&(">" | ">=")))
+            && condition.get(at + wanted + 1).is_some_and(|&bound| fixed_limit(file, bound))
+    })
+}
+
+fn fixed_limit(file: &SourceFile, bound: usize) -> bool {
+    if file.tokens[bound].kind == TokenKind::Number {
+        return true;
+    }
+    let word = file.token_text(bound);
+    let at = file.tokens[bound].start();
+    let bindings = file.bindings();
+    bindings.parameter_of(word, at).is_some()
+        || bindings.declared_by(word, at).is_some_and(|declared| file.decls[declared].kind == DeclKind::Let)
 }
 
 fn loop_outlives(file: &SourceFile, call: usize, declared_at: usize) -> bool {
@@ -538,6 +593,33 @@ mod tests {
         assert_eq!(count(after_other), 1);
         let continued = "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    continue\n  }\n}\n";
         assert_eq!(count(continued), 1);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithABoundedWindow_ReportsOnlyTheUnbounded() {
+        let window = |declaration: &str, guard: &str, append: &str| {
+            format!(
+                "func smooth(_ samples: [Double], _ limit: Int) -> [Double] {{\n  {declaration}\n  var window: [Double] = []\n  var other: [Double] = []\n  for sample in samples {{\n    {append}\n    if {guard} {{\n      window.removeFirst()\n    }}\n  }}\n  return window\n}}\n"
+            )
+        };
+        for (declaration, guard, append) in [
+            ("let a = 1", "window.count > 5", "window.append(sample)"),
+            ("let a = 1", "window.count >= 5", "window.append(sample)"),
+            ("let a = 1", "window.count > limit", "window.append(sample)"),
+            ("let size = 5", "window.count > size", "window.append(sample)"),
+            ("let a = 1", "window.count > 5", "window.append(contentsOf: [sample])"),
+        ] {
+            assert_eq!(count(&window(declaration, guard, append)), 0, "{guard} {append}");
+        }
+        for (declaration, guard, append) in [
+            ("var size = 5", "window.count > size", "window.append(sample)"),
+            ("let a = 1", "other.count > 5", "window.append(sample)"),
+            ("let a = 1", "window.count > 5", "other.append(sample)"),
+            ("let a = 1", "window.count < 5", "window.append(sample)"),
+            ("let a = 1", "ready", "window.append(sample)"),
+        ] {
+            assert_eq!(count(&window(declaration, guard, append)), 1, "{declaration} {guard} {append}");
+        }
     }
 
     #[test]
