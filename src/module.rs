@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 
 mod query;
-pub(crate) use query::{ArgumentType, Check, ClosureArgument, ClosureOf, MemberTypeBatch, Query};
+pub(crate) use query::{
+    ArgumentType, Check, ClosureArgument, ClosureEffect, ClosureOf, ClosureOwner, MemberTypeBatch, Query,
+};
 
 #[derive(Default)]
 pub(crate) struct Keyed(u64);
@@ -70,7 +72,7 @@ pub(crate) struct Declared {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ScanNeeds(u8);
+pub(crate) struct ScanNeeds(u16);
 
 impl ScanNeeds {
     pub(crate) const NONE: Self = Self(0);
@@ -80,7 +82,14 @@ impl ScanNeeds {
     pub(crate) const CLOSURES: Self = Self(1 << 3);
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
-    pub(crate) const ALL: Self = Self((1 << 6) - 1);
+    pub(crate) const CLOSURE_EFFECTS: Self = Self(1 << 6);
+    pub(crate) const ALL: Self = Self::TEST_REFERENCES
+        .with(Self::DELEGATES)
+        .with(Self::ENVIRONMENT)
+        .with(Self::CLOSURES)
+        .with(Self::ORDERED)
+        .with(Self::TYPE_SHAPES)
+        .with(Self::CLOSURE_EFFECTS);
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -465,9 +474,67 @@ fn shape_of_result<'a, T>(returned: &[T], text: impl Fn(&T) -> &'a str) -> u64 {
 struct ClosureParameter {
     text: [usize; 3],
     shape: u64,
+    effects: u64,
     unqualified_void: bool,
     defaulted: bool,
     variadic: bool,
+}
+
+const INLINE_CLOSURE: u64 = 1;
+const ESCAPING_CLOSURE: u64 = 2;
+const ASYNC_CLOSURE: u64 = 4;
+const SYNC_CLOSURE: u64 = 8;
+
+fn closure_effects(file: &SourceFile, parameter: usize) -> u64 {
+    let syntax = &file.syntax;
+    let written = syntax
+        .children(parameter)
+        .into_iter()
+        .find(|&part| !matches!(syntax.kind(part), NodeKind::Attribute | NodeKind::InitializerClause));
+    let Some(mut node) = written else { return 0 };
+    let mut escaping = false;
+    loop {
+        let parts = syntax.children(node);
+        node = match syntax.kind(node) {
+            NodeKind::AttributedType => {
+                escaping |= parts.iter().any(|part| {
+                    syntax.kind(part) == NodeKind::Attribute
+                        && matches!(
+                            file.text[syntax.nodes[part].start as usize..syntax.nodes[part].end as usize].trim(),
+                            "@escaping" | "@Sendable"
+                        )
+                });
+                let Some(inner) = parts.last() else { return 0 };
+                inner
+            }
+            NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
+                escaping = true;
+                let Some(inner) = parts.first() else { return 0 };
+                inner
+            }
+            NodeKind::TupleType if parts.len() == 1 => {
+                let Some(inner) = parts.first().and_then(|element| syntax.children(element).last()) else { return 0 };
+                inner
+            }
+            NodeKind::FunctionType => {
+                let covered: Vec<(u32, u32)> =
+                    parts.iter().map(|part| (syntax.nodes[part].start, syntax.nodes[part].end)).collect();
+                let asynchronous = file
+                    .code_of(node)
+                    .iter()
+                    .filter(|&&token| {
+                        let start = file.code_token(token).start() as u32;
+                        !covered.iter().any(|&(from, to)| from <= start && start < to)
+                    })
+                    .map(|&token| file.code_text(token))
+                    .take_while(|&text| text != "->")
+                    .any(|text| text == "async");
+                return (if escaping { ESCAPING_CLOSURE } else { INLINE_CLOSURE })
+                    | if asynchronous { ASYNC_CLOSURE } else { SYNC_CLOSURE };
+            }
+            _ => return 0,
+        };
+    }
 }
 
 impl ClosureParameter {
@@ -482,8 +549,17 @@ impl ClosureParameter {
 
 struct ClosureSignature {
     name: u64,
+    owner: u64,
     initializer: bool,
     parameters: std::ops::Range<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SignatureSite {
+    name: u64,
+    owner: u64,
+    initializer: bool,
+    effects: bool,
 }
 
 #[derive(Default)]
@@ -494,12 +570,13 @@ struct Signatures {
 }
 
 impl Signatures {
-    fn push(&mut self, file: &SourceFile, clause: usize, name: u64, initializer: bool) {
+    fn push(&mut self, file: &SourceFile, clause: usize, site: SignatureSite) {
+        let SignatureSite { name, owner, initializer, effects } = site;
         let syntax = &file.syntax;
         let children = syntax.children(clause);
         let first = self.parameters.len();
         if children.is_empty() {
-            self.entries.push(ClosureSignature { name, initializer, parameters: first..first });
+            self.entries.push(ClosureSignature { name, owner, initializer, parameters: first..first });
             return;
         }
         let mut protocol = false;
@@ -550,6 +627,7 @@ impl Signatures {
             self.parameters.push(ClosureParameter {
                 text: [start, label_end, names.len()],
                 shape,
+                effects: if effects { closure_effects(file, node) } else { 0 },
                 unqualified_void,
                 defaulted,
                 variadic: tokens
@@ -559,7 +637,7 @@ impl Signatures {
                     .any(|token| matches!(token, "..." | "repeat")),
             });
         }
-        self.entries.push(ClosureSignature { name, initializer, parameters: first..self.parameters.len() });
+        self.entries.push(ClosureSignature { name, owner, initializer, parameters: first..self.parameters.len() });
     }
 
     fn extend(&mut self, other: Self) {
@@ -1652,6 +1730,7 @@ impl Declared {
         let mut declared = Self::default();
         let delegates = needs.has(ScanNeeds::DELEGATES);
         let closures = needs.has(ScanNeeds::CLOSURES);
+        let closure_effects = needs.has(ScanNeeds::CLOSURE_EFFECTS);
         let type_shapes = needs.has(ScanNeeds::TYPE_SHAPES);
         let references = needs.has(ScanNeeds::TEST_REFERENCES);
         if needs.has(ScanNeeds::ENVIRONMENT) {
@@ -1793,12 +1872,13 @@ impl Declared {
                     if let Some(&(at, clause)) = clauses[..after].last()
                         && at as usize == start
                     {
-                        texts.get_or_insert_default().signatures.push(
-                            file,
-                            clause,
-                            function.map_or_else(|| name_key(name), |(_, key)| key) & !SHAPE_FLAGS,
-                            decl.kind == DeclKind::Init,
-                        );
+                        let site = SignatureSite {
+                            name: function.map_or_else(|| name_key(name), |(_, key)| key) & !SHAPE_FLAGS,
+                            owner: if closure_effects && decl.kind == DeclKind::Func { outer.unwrap_or(0) } else { 0 },
+                            initializer: decl.kind == DeclKind::Init,
+                            effects: closure_effects,
+                        };
+                        texts.get_or_insert_default().signatures.push(file, clause, site);
                     }
                 }
                 if (matches!(decl.kind, DeclKind::Typealias | DeclKind::AssociatedType)
@@ -2861,7 +2941,7 @@ impl Index {
         let key = name_key(name) & !SHAPE_FLAGS;
         let mut shapes = 0;
         for signature in self.closure_signatures(name) {
-            shapes |= self.match_closure(signature, call);
+            shapes |= self.match_closure(signature, call, &|parameter| self.possible_closure_shape(parameter));
             if shapes & VALUE_CLOSURE != 0 {
                 return false;
             }
@@ -2892,7 +2972,61 @@ impl Index {
         shapes == VOID_CLOSURE
     }
 
-    fn match_closure(&self, signature: &ClosureSignature, call: &ClosureOf) -> u64 {
+    fn closure_parameter(
+        &self,
+        function: &str,
+        owner: &ClosureOwner,
+        call: &ClosureOf,
+        effect: ClosureEffect,
+        target: u32,
+    ) -> bool {
+        let owners: Vec<u64> = match owner {
+            ClosureOwner::Type(name) => self.type_and_supertypes(name, target),
+            ClosureOwner::Bare(within) => std::iter::once(0)
+                .chain(within.as_deref().into_iter().flat_map(|name| self.type_and_supertypes(name, target)))
+                .collect(),
+        };
+        let pick = |parameter: &ClosureParameter| match parameter.effects {
+            0 => ESCAPING_CLOSURE | SYNC_CLOSURE,
+            effects => effects,
+        };
+        let mut effects = 0;
+        for signature in self.closure_signatures(function).filter(|signature| owners.contains(&signature.owner)) {
+            effects |= self.match_closure(signature, call, &pick);
+        }
+        let (wanted, other) = match effect {
+            ClosureEffect::Inline => (INLINE_CLOSURE, ESCAPING_CLOSURE),
+            ClosureEffect::Async => (ASYNC_CLOSURE, SYNC_CLOSURE),
+        };
+        effects & wanted != 0 && effects & other == 0
+    }
+
+    fn type_and_supertypes(&self, name: &str, target: u32) -> Vec<u64> {
+        let graph = self.inheritance();
+        let mut owners = vec![qualified_key(name)];
+        let mut pending: Vec<NodeId> = self.roots(TypeRef::written(name), target).collect();
+        let mut seen = KeySet::default();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            owners.push(self.symbols.get(graph.node(node).symbol).path);
+            let parents =
+                graph.superclasses.at(node.0 as usize).iter().copied().chain(self.conformances_of(node, target));
+            pending.extend(parents.filter_map(|parent| match parent {
+                Parent::Local(parent) => Some(parent),
+                Parent::External(_) => None,
+            }));
+        }
+        owners
+    }
+
+    fn match_closure(
+        &self,
+        signature: &ClosureSignature,
+        call: &ClosureOf,
+        pick: &dyn Fn(&ClosureParameter) -> u64,
+    ) -> u64 {
         let parameters = &self.signatures.parameters[signature.parameters.clone()];
         let names = &self.signatures.names;
         if parameters.iter().any(|parameter| parameter.variadic) {
@@ -2912,12 +3046,12 @@ impl Index {
                     label.is_none_or(|label| label == parameter.label(names))
                         && parameter.written(names).and_then(|name| self.overload_type(name)).is_none()
                 })
-                .fold(0, |shapes, parameter| shapes | self.possible_closure_shape(parameter));
+                .fold(0, |shapes, parameter| shapes | pick(parameter));
         }
         if call.arguments.len() > parameters.len() {
             return 0;
         }
-        let mut shapes = self.match_arguments(parameters.iter(), names, &call.arguments, Some(call.target));
+        let mut shapes = self.match_arguments(parameters.iter(), names, &call.arguments, Some(call.target), pick);
         if let [arguments @ .., trailing] = call.arguments.as_slice()
             && trailing.label.is_none()
             && let [earlier @ .., last] = parameters
@@ -2932,9 +3066,10 @@ impl Index {
                         names,
                         arguments,
                         None,
+                        pick,
                     ) != 0
                 {
-                    shapes |= self.possible_closure_shape(parameter);
+                    shapes |= pick(parameter);
                 }
                 if !parameter.defaulted || shapes & VALUE_CLOSURE != 0 {
                     break;
@@ -2950,6 +3085,7 @@ impl Index {
         names: &str,
         arguments: &[ClosureArgument],
         target: Option<usize>,
+        pick: &dyn Fn(&ClosureParameter) -> u64,
     ) -> u64 {
         // Track every ordered argument mapping through defaulted parameters. The mask
         // records the target closure's possible shapes once it has been matched.
@@ -2970,8 +3106,7 @@ impl Index {
                 {
                     continue;
                 }
-                matched[position + 1] |=
-                    if Some(position) == target { self.possible_closure_shape(parameter) } else { previous };
+                matched[position + 1] |= if Some(position) == target { pick(parameter) } else { previous };
             }
         }
         matched[arguments.len()]
@@ -3496,6 +3631,7 @@ impl Index {
             Query::AliasOf(name, _) => self.aliases_named(name_key(name)).next().is_some(),
             Query::MacroConforms(..)
             | Query::ClosureReturnsVoid(..)
+            | Query::ClosureParameter { .. }
             | Query::KnownType(_)
             | Query::ReferenceType(_)
             | Query::DeclaresMember(_)
@@ -4479,6 +4615,9 @@ impl Index {
                     .any(|&(_, alias, _)| self.has_visible_member(alias, member, target))
             }
             Query::ClosureReturnsVoid(name, call) => self.closure_returns_void(name, call),
+            Query::ClosureParameter { function, owner, call, effect } => {
+                self.closure_parameter(function, owner, call, *effect, target)
+            }
             Query::GlobalActor(name) => self.global_actor(name_key(name)),
             Query::KnownAttribute(name) => {
                 let key = name_key(name);

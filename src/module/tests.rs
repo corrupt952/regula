@@ -15,6 +15,29 @@ fn index(sources: &[&str]) -> Index {
 }
 
 #[test]
+fn scanNeeds_EveryConstant_IsADistinctSingleBitAndAllIsTheirUnion() {
+    let single = [
+        ScanNeeds::TEST_REFERENCES,
+        ScanNeeds::DELEGATES,
+        ScanNeeds::ENVIRONMENT,
+        ScanNeeds::CLOSURES,
+        ScanNeeds::ORDERED,
+        ScanNeeds::TYPE_SHAPES,
+        ScanNeeds::CLOSURE_EFFECTS,
+    ];
+
+    for (position, constant) in single.iter().enumerate() {
+        assert_eq!(constant.0.count_ones(), 1, "constant {position}");
+        assert_eq!(constant.0, 1 << position, "constant {position}");
+    }
+    let union = single.iter().fold(ScanNeeds::NONE, |all, constant| all.with(*constant));
+    assert_eq!(ScanNeeds::ALL.0, union.0);
+    let bits: u16 = ScanNeeds::ALL.0;
+    assert_eq!(bits, (1 << single.len()) - 1);
+    assert_eq!(ScanNeeds::NONE.0, 0);
+}
+
+#[test]
 fn answers_StoredOfType_BatchesMissingSdkMembersAndPrefersProjectDeclarations() {
     let (facts, directory) = crate::sdk::member_facts(&[(
         "Foundation",
