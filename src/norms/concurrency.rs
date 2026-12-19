@@ -1564,7 +1564,8 @@ fn function_type(file: &SourceFile, written: usize) -> Option<FunctionType> {
             NodeKind::AttributedType => {
                 let parts = syntax.children(node);
                 escaping |= parts.iter().any(|part| {
-                    syntax.kind(part) == NodeKind::Attribute && node_text(file, part).trim() == "@escaping"
+                    syntax.kind(part) == NodeKind::Attribute
+                        && matches!(node_text(file, part).trim(), "@escaping" | "@Sendable")
                 });
                 node = parts.last()?;
             }
@@ -2316,6 +2317,16 @@ mod tests {
                 bridge_at(source, "done", "done.wait(timeout: .distantFuture)"),
             ]
         );
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithASendableClosureParameterInTheSameFile_AgreesWithAnotherFile() {
+        let source = "func f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n";
+        let declaration = "func run(_ body: @Sendable () -> Void) {}\n";
+        let together = format!("{source}{declaration}");
+
+        assert_eq!(sync_in(&[source, declaration]), Found::new());
+        assert_eq!(sync_in(&[&together]), Found::new());
     }
 
     #[test]
