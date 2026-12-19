@@ -923,7 +923,7 @@ fn parameter_annotation(file: &SourceFile, parameter: usize) -> Option<&str> {
     clippy::disallowed_methods,
     reason = "`[T]` and `[K: V]` are Swift's type syntax for Array and Dictionary, `?` and `!` close an optional type, `<` opens generic arguments, and `Swift.` qualifies a name with the standard library's module"
 )]
-fn written_nominal(written: &str) -> Option<&str> {
+pub(crate) fn written_nominal(written: &str) -> Option<&str> {
     let written = written.trim();
     if written.ends_with('?') || written.ends_with('!') {
         return None;
@@ -943,6 +943,76 @@ fn written_nominal(written: &str) -> Option<&str> {
     let base = written.split('<').next()?.trim();
     let base = base.strip_prefix("Swift.").unwrap_or(base);
     (!base.is_empty() && base.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(base)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`[T]` and `Name<T>` are Swift's type syntax for the element of a standard-library collection, and `?` and `!` close an optional type"
+)]
+pub(crate) fn element_written(written: &str) -> Option<&str> {
+    let written = written.trim();
+    if written.ends_with(['?', '!']) {
+        return None;
+    }
+    if let Some(inner) = written.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return (written_nominal(written) == Some("Array")).then_some(inner.trim());
+    }
+    let (base, rest) = written.split_once('<')?;
+    let base = base.trim();
+    let base = base.strip_prefix("Swift.").unwrap_or(base);
+    let inner = rest.strip_suffix('>')?;
+    matches!(base, "Array" | "ContiguousArray" | "ArraySlice" | "Set").then_some(inner.trim())
+}
+
+pub(crate) fn element_nominal(written: &str) -> Option<&str> {
+    element_written(written).and_then(written_nominal)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`[K: V]` and `Dictionary<K, V>` are Swift's spellings of a dictionary type"
+)]
+pub(crate) fn written_value(dictionary: &str) -> Option<&str> {
+    if let Some(inner) = dictionary.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        let mut depth = 0usize;
+        let colon = inner.char_indices().find(|&(_, c)| {
+            match c {
+                '[' | '(' | '<' => depth += 1,
+                ']' | ')' | '>' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && c == ':'
+        });
+        colon.map(|(at, _)| inner[at + 1..].trim())
+    } else if let Some(inner) = dictionary.strip_prefix("Dictionary<").and_then(|rest| rest.strip_suffix('>')) {
+        let mut depth = 0usize;
+        let comma = inner.char_indices().find(|&(_, c)| {
+            match c {
+                '[' | '(' | '<' => depth += 1,
+                ']' | ')' | '>' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && c == ','
+        });
+        comma.map(|(at, _)| inner[at + 1..].trim())
+    } else {
+        None
+    }
+}
+
+pub(crate) const ELEMENT: &str = "[]";
+pub(crate) const VALUE: &str = "[v]";
+
+pub(crate) fn shapes(written: &str) -> impl Iterator<Item = (&'static str, &str)> {
+    let element = element_written(written);
+    [
+        ("", written_nominal(written)),
+        (ELEMENT, element.and_then(written_nominal)),
+        (VALUE, written_value(written).and_then(written_nominal)),
+        ("[][v]", element.and_then(written_value).and_then(written_nominal)),
+    ]
+    .into_iter()
+    .filter_map(|(suffix, nominal)| nominal.map(|nominal| (suffix, nominal)))
 }
 
 fn annotation_of<'f>(file: &'f SourceFile, bound: &Bound) -> Option<&'f str> {

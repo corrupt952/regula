@@ -1,13 +1,16 @@
 mod architecture;
+mod array_removal;
 pub(crate) mod bindings;
 mod bugs;
 mod comments;
 mod composition;
+mod concatenation;
 mod concurrency;
 mod control_flow;
 mod declarations;
 mod declarations_unused;
 mod delegates;
+mod dictionary_default;
 mod files;
 mod idiom_norms;
 mod idioms;
@@ -18,7 +21,9 @@ mod naming;
 mod nodes;
 mod numbers;
 mod order;
+mod references;
 mod safety;
+mod string_count;
 mod style;
 mod suppression;
 mod swift_testing;
@@ -33,11 +38,16 @@ pub(crate) use declarations_unused::{is_inert_attribute, keeps_member};
 pub(crate) use delegates::{delegate_assignment, delegate_call, held_at, parameter_types};
 pub(crate) use metrics::ordered_operands;
 pub(crate) use nodes::bare;
+pub(crate) use references::{
+    Operand, RECEIVER_PROTOCOLS, plain_storage, plus_operand, property_nominal, property_written,
+};
+pub(crate) use string_count::{callee_name, changed_words};
 pub(crate) use swiftui::{
     BUILDER_MODIFIERS, INHERITING_MODIFIERS, held_type, helper_reference_names, holds_view_state, http_url_members,
     lazy_row_names, main_helper_calls, observable_macro,
 };
 pub(crate) use testing::{TestReferences, TestScopes};
+pub(crate) use types::shapes;
 
 use crate::norm::{Edit, Norm, Reporter};
 use crate::syntax::{Context, Decl, SourceFile};
@@ -90,10 +100,12 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(concurrency::NoDispatchSyncInAsync),
         Box::new(safety::NoForceCast),
         Box::new(safety::NoForceTry),
+        Box::new(concatenation::ConcatenationReassignment),
         Box::new(safety::FatalErrorMessage),
         Box::new(safety::ClassDelegateProtocol),
         Box::new(safety::WeakDelegate),
         Box::new(safety::DuplicateImports),
+        Box::new(string_count::StringCountInLoop),
         Box::new(safety::UnhandledThrowingTask),
         Box::new(safety::PrivateSwiftUiState),
         Box::new(safety::ObservedObjectInitialValue),
@@ -137,6 +149,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(lint::DuplicateDictionaryKey),
         Box::new(lint::AsyncWithoutAwait),
         Box::new(lint::UnneededThrows),
+        Box::new(array_removal::ArrayRemoveFirstInLoop),
+        Box::new(dictionary_default::DictionaryDefaultSubscript),
         Box::new(lint::NotificationCenterDetachment),
         Box::new(lint::DiscardedNotificationObserver),
         Box::new(idioms::DuplicateConditions),

@@ -83,13 +83,13 @@ impl ScanNeeds {
     pub(crate) const ORDERED: Self = Self(1 << 4);
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
     pub(crate) const CLOSURE_EFFECTS: Self = Self(1 << 6);
+    pub(crate) const CHANGES: Self = Self(1 << 7);
+    pub(crate) const NOMINALS: Self = Self(1 << 8);
     pub(crate) const LAZY_ROWS: Self = Self(1 << 9);
     pub(crate) const MAIN_HELPERS: Self = Self(1 << 10);
     pub(crate) const LAYOUT_WRITES: Self = Self(1 << 11);
-    pub(crate) const ALL: Self = Self(0b1110_0111_1111);
-
-    #[cfg(test)]
-    pub(crate) const DEFINED: [Self; 10] = [
+    pub(crate) const PLUS_OPERANDS: Self = Self(1 << 12);
+    pub(crate) const EACH: [Self; 13] = [
         Self::TEST_REFERENCES,
         Self::DELEGATES,
         Self::ENVIRONMENT,
@@ -97,10 +97,22 @@ impl ScanNeeds {
         Self::ORDERED,
         Self::TYPE_SHAPES,
         Self::CLOSURE_EFFECTS,
+        Self::CHANGES,
+        Self::NOMINALS,
         Self::LAZY_ROWS,
         Self::MAIN_HELPERS,
         Self::LAYOUT_WRITES,
+        Self::PLUS_OPERANDS,
     ];
+    pub(crate) const ALL: Self = {
+        let mut union = 0;
+        let mut at = 0;
+        while at < Self::EACH.len() {
+            union |= Self::EACH[at].0;
+            at += 1;
+        }
+        Self(union)
+    };
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -792,6 +804,10 @@ struct Scratch {
     http_members: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
+    plus_operands: Vec<u64>,
+    changed: Vec<(u64, u64)>,
+    called: Vec<(u64, u64)>,
+    calls: Vec<(usize, u64)>,
     refs: Vec<ShapeRef>,
     shape_words: Vec<u64>,
     aliases: Vec<(u64, u64, u64)>,
@@ -1012,6 +1028,10 @@ fn written_as(pairs: &[(u64, u64)], key: u64, written: &[String]) -> Option<bool
 }
 
 fn return_type<'a>(file: &'a SourceFile, decl: &crate::syntax::Decl, buffer: &'a mut String) -> Option<&'a str> {
+    type_name(return_written(file, decl, buffer))
+}
+
+fn return_written<'a>(file: &'a SourceFile, decl: &crate::syntax::Decl, buffer: &'a mut String) -> &'a str {
     let end = decl.body.map_or(decl.last + 1, |(open, _)| open);
     let mut depth = 0usize;
     let mut returning = false;
@@ -1040,10 +1060,10 @@ fn return_type<'a>(file: &'a SourceFile, decl: &crate::syntax::Decl, buffer: &'a
     }
     let last = &file.text[span];
     if buffer.is_empty() {
-        type_name(last)
+        last
     } else {
         buffer.push_str(last);
-        type_name(buffer)
+        buffer
     }
 }
 
@@ -1108,7 +1128,7 @@ enum TypeKind {
 
 struct Shapes {
     words: Box<[u64]>,
-    cuts: [u32; 13],
+    cuts: [u32; 16],
     texts: Option<Box<Texts>>,
     flow: Option<FlowSource>,
 }
@@ -1135,6 +1155,9 @@ impl Shapes {
             scratch.ordered_calls.len(),
             scratch.returns.len() * 2,
             scratch.stored_types.len() * 2,
+            scratch.plus_operands.len(),
+            scratch.changed.len() * 2,
+            scratch.called.len() * 2,
             scratch.main_calls.len(),
             scratch.helper_calls.len() * 2,
             scratch.http_members.len(),
@@ -1144,7 +1167,7 @@ impl Shapes {
             return None;
         }
         let mut words = Vec::with_capacity(total);
-        let mut cuts = [0u32; 13];
+        let mut cuts = [0u32; 16];
         let mut cut = |words: &Vec<u64>, at: usize| cuts[at] = u32::try_from(words.len()).unwrap_or(u32::MAX);
         for shape in &scratch.refs {
             words.extend([
@@ -1174,10 +1197,16 @@ impl Shapes {
         cut(&words, 9);
         words.extend(scratch.stored_types.iter().flat_map(|&(member, written)| [member, written]));
         cut(&words, 10);
-        words.extend_from_slice(&scratch.main_calls);
+        words.extend_from_slice(&scratch.plus_operands);
         cut(&words, 11);
-        words.extend(scratch.helper_calls.iter().flat_map(|&(called, caller)| [called, caller]));
+        words.extend(scratch.changed.iter().flat_map(|&(callable, word)| [callable, word]));
         cut(&words, 12);
+        words.extend(scratch.called.iter().flat_map(|&(caller, callee)| [caller, callee]));
+        cut(&words, 13);
+        words.extend_from_slice(&scratch.main_calls);
+        cut(&words, 14);
+        words.extend(scratch.helper_calls.iter().flat_map(|&(called, caller)| [called, caller]));
+        cut(&words, 15);
         words.extend_from_slice(&scratch.http_members);
         Some(Box::new(Self { words: words.into_boxed_slice(), cuts, texts, flow }))
     }
@@ -1317,6 +1346,8 @@ fn watched_member(name: &str) -> bool {
 }
 
 const ANY_OWNER: u64 = 0;
+
+const ANY_OPERAND: u64 = 0;
 
 #[cfg(debug_assertions)]
 static SEEN_KEYS: std::sync::LazyLock<std::sync::Mutex<KeyMap<String>>> = std::sync::LazyLock::new(Default::default);
@@ -1537,6 +1568,50 @@ pub(crate) fn member_name(decl: &crate::syntax::Decl) -> Option<&str> {
 
 fn member_key(owner: u64, member: &str) -> u64 {
     record(fold(fold(owner, "\0"), member), || format!("{}\0{member}", text_of(owner)))
+}
+
+fn nominal_member_key(owner: u64, member: &str) -> u64 {
+    member_key(owner, &format!("{member}:nominal"))
+}
+
+const PARENT: &str = "super";
+
+const ACCESSED: &str = ":accessed";
+
+const MUTATING: &str = ":mutating";
+
+const STRING_PROTOCOLS: &[&str] = &[
+    "StringProtocol",
+    "RangeReplaceableCollection",
+    "BidirectionalCollection",
+    "Collection",
+    "Sequence",
+    "TextOutputStream",
+    "TextOutputStreamable",
+    "Hashable",
+    "Equatable",
+    "Comparable",
+    "CustomStringConvertible",
+    "CustomDebugStringConvertible",
+    "LosslessStringConvertible",
+    "CustomReflectable",
+    "ExpressibleByStringLiteral",
+    "ExpressibleByExtendedGraphemeClusterLiteral",
+    "ExpressibleByUnicodeScalarLiteral",
+    "ExpressibleByStringInterpolation",
+    "Encodable",
+    "Decodable",
+    "CodingKeyRepresentable",
+    "MirrorPath",
+    "Sendable",
+];
+
+fn mutating_method_key(method: &str) -> u64 {
+    nominal_member_key(0, &format!("{method}{MUTATING}"))
+}
+
+fn nominal_returns_key(function: &str) -> u64 {
+    name_key(&format!("{function}():nominal"))
 }
 
 pub(crate) fn static_member_key(owner: &str, member: &str) -> u64 {
@@ -1857,6 +1932,8 @@ impl Declared {
         let closures = needs.has(ScanNeeds::CLOSURES);
         let closure_effects = needs.has(ScanNeeds::CLOSURE_EFFECTS);
         let type_shapes = needs.has(ScanNeeds::TYPE_SHAPES);
+        let nominals = needs.has(ScanNeeds::NOMINALS);
+        let plus_operands = needs.has(ScanNeeds::PLUS_OPERANDS);
         let references = needs.has(ScanNeeds::TEST_REFERENCES);
         if needs.has(ScanNeeds::ENVIRONMENT) {
             collect_environment_providers(file, &mut declared);
@@ -1876,6 +1953,10 @@ impl Declared {
         scratch.http_members.clear();
         scratch.returns.clear();
         scratch.stored_types.clear();
+        scratch.plus_operands.clear();
+        scratch.changed.clear();
+        scratch.called.clear();
+        scratch.calls.clear();
         scratch.refs.clear();
         scratch.shape_words.clear();
         scratch.aliases.clear();
@@ -1894,6 +1975,14 @@ impl Declared {
                     .then_some((syntax.nodes[declaration].start, clause))
             }));
             scratch.clauses.sort_unstable();
+        }
+        let changes = needs.has(ScanNeeds::CHANGES);
+        if changes {
+            scratch.calls.extend(syntax.of_kind(NodeKind::FunctionCallExpr).filter_map(|call| {
+                let callee = crate::norms::callee_name(file, syntax.children(call).first()?, true)?;
+                Some((syntax.nodes[call].start as usize, name_key(callee)))
+            }));
+            scratch.calls.sort_unstable();
         }
         let clauses = scratch.clauses.as_slice();
         let mut return_buffer = String::new();
@@ -2116,6 +2205,32 @@ impl Declared {
             {
                 scratch.stored_types.push((member_key(owner, name), name_key(written)));
             }
+            if plus_operands && let Some(operand) = crate::norms::plus_operand(file, index) {
+                scratch.plus_operands.push(match operand {
+                    crate::norms::Operand::Any => ANY_OPERAND,
+                    crate::norms::Operand::Named(name) => name_key(name),
+                });
+            }
+            if changes
+                && matches!(decl.context, Context::File | Context::TypeBody)
+                && let Some(name) = decl.name.as_deref()
+                && let Some((open, close)) = match decl.kind {
+                    DeclKind::Func => decl.body,
+                    DeclKind::Var | DeclKind::Let => decl.value,
+                    _ => None,
+                }
+            {
+                let key = name_key(name);
+                let (start, end) = (file.tokens[open].start(), file.tokens[close].end());
+                let first = scratch.calls.partition_point(|&(at, _)| at < start);
+                scratch.called.extend(
+                    scratch.calls[first..].iter().take_while(|&&(at, _)| at < end).map(|&(_, callee)| (key, callee)),
+                );
+                crate::norms::changed_words(file, (start, end), |word, _| {
+                    scratch.changed.push((key, name_key(word)));
+                    false
+                });
+            }
             if decl.kind.is_property()
                 && decl.context == Context::TypeBody
                 && let Some(owner) = outer
@@ -2124,6 +2239,68 @@ impl Declared {
                 let ty = name_key(written);
                 for name in decl.names.iter().chain(decl.name.as_ref()) {
                     scratch.stored_types.push((member_key(owner, name), ty));
+                }
+            }
+            if nominals
+                && (decl.kind.is_type() || decl.kind == DeclKind::Extension)
+                && let Some(owner) = owner_keys[index]
+                && let Some(clause) = decl.inherits.as_deref()
+            {
+                for parent in inherited(clause) {
+                    scratch.stored_types.push((nominal_member_key(owner, PARENT), name_key(parent)));
+                }
+            }
+            if nominals
+                && decl.kind.is_property()
+                && decl.context == Context::TypeBody
+                && let Some(owner) = outer
+            {
+                let plain = crate::norms::plain_storage(file, index);
+                for name in decl.names.iter().chain(decl.name.as_ref()) {
+                    if !plain {
+                        scratch
+                            .stored_types
+                            .push((nominal_member_key(owner, &format!("{name}{ACCESSED}")), name_key("accessed")));
+                    }
+                    if let Some(nominal) = crate::norms::property_nominal(file, index, name) {
+                        scratch.stored_types.push((nominal_member_key(owner, name), name_key(nominal)));
+                    }
+                    if let Some(written) = crate::norms::property_written(file, index, name) {
+                        for (suffix, nominal) in crate::norms::shapes(written).filter(|(suffix, _)| !suffix.is_empty())
+                        {
+                            scratch
+                                .stored_types
+                                .push((nominal_member_key(owner, &format!("{name}{suffix}")), name_key(nominal)));
+                        }
+                    }
+                }
+            }
+            if nominals
+                && decl.kind == DeclKind::Func
+                && decl.context == Context::TypeBody
+                && decl.has_modifier("mutating")
+                && !decl.is_static()
+                && let Some(name) = decl.name.as_deref()
+                && let Some(declared_in) = decl.parent.and_then(|parent| file.decls[parent].name.as_deref())
+            {
+                scratch.stored_types.push((mutating_method_key(name), name_key(declared_in)));
+            }
+            if nominals
+                && decl.kind == DeclKind::Func
+                && let Some((name, _)) = function
+            {
+                let written = return_written(file, decl, &mut return_buffer);
+                for (suffix, nominal) in crate::norms::shapes(written) {
+                    let ty = name_key(nominal);
+                    match (decl.context, outer) {
+                        (Context::TypeBody, Some(owner)) => {
+                            scratch.stored_types.push((nominal_member_key(owner, &format!("{name}(){suffix}")), ty));
+                        }
+                        (Context::File, _) => {
+                            scratch.returns.push((nominal_returns_key(&format!("{name}{suffix}")), ty));
+                        }
+                        _ => {}
+                    }
                 }
             }
             if needs.has(ScanNeeds::LAYOUT_WRITES)
@@ -2754,6 +2931,9 @@ pub(crate) struct Index {
     http_members: Vec<u64>,
     returns: Vec<(u64, u64)>,
     stored_types: Vec<(u64, u64)>,
+    plus_operands: Vec<u64>,
+    changed: Vec<(u64, u64)>,
+    called: Vec<(u64, u64)>,
     tested_references: Vec<u64>,
     untested_references: Vec<u64>,
     outside_tests: Vec<usize>,
@@ -3154,6 +3334,69 @@ impl Index {
         }
     }
 
+    fn member_nominal(&self, owner: &str, steps: &[String], written: &[String]) -> bool {
+        let Some((last, through)) = steps.split_last() else { return false };
+        let mut owner = qualified_key(owner);
+        for step in through {
+            let Some(next) = self.nominal_of(owner, step, &mut KeySet::default()) else { return false };
+            owner = next;
+        }
+        self.nominal_of(owner, last, &mut KeySet::default())
+            .is_some_and(|ty| written.iter().any(|name| name_key(name) == ty))
+    }
+
+    fn mutating_string_method(&self, owner: &str, method: &str) -> bool {
+        let key = mutating_method_key(method);
+        let first = self.stored_types.partition_point(|&(other, _)| other < key);
+        self.stored_types[first..].iter().take_while(|&&(other, _)| other == key).any(|&(_, declared_in)| {
+            declared_in == name_key(owner)
+                || STRING_PROTOCOLS.iter().any(|&protocol| name_key(protocol) == declared_in)
+                || self.declares_protocol(&declared_in)
+        })
+    }
+
+    fn accessed_member(&self, owner: &str, steps: &[String]) -> bool {
+        let Some((last, through)) = steps.split_last() else { return false };
+        let mut owner = qualified_key(owner);
+        for step in through {
+            let Some(next) = self.nominal_of(owner, step, &mut KeySet::default()) else { return false };
+            owner = next;
+        }
+        self.accessed_of(owner, last, &mut KeySet::default())
+    }
+
+    fn accessed_of(&self, owner: u64, member: &str, seen: &mut KeySet) -> bool {
+        if !seen.insert(owner) {
+            return false;
+        }
+        let entries = |key: u64| {
+            let first = self.stored_types.partition_point(|&(other, _)| other < key);
+            self.stored_types[first..].iter().take_while(move |&&(other, _)| other == key).map(|&(_, ty)| ty)
+        };
+        if entries(nominal_member_key(owner, &format!("{member}{ACCESSED}"))).next().is_some() {
+            return true;
+        }
+        if entries(nominal_member_key(owner, member)).next().is_some() {
+            return false;
+        }
+        entries(nominal_member_key(owner, PARENT)).any(|parent| self.accessed_of(parent, member, seen))
+    }
+
+    fn nominal_of(&self, owner: u64, member: &str, seen: &mut KeySet) -> Option<u64> {
+        if !seen.insert(owner) {
+            return None;
+        }
+        let entries = |key: u64| {
+            let first = self.stored_types.partition_point(|&(other, _)| other < key);
+            self.stored_types[first..].iter().take_while(move |&&(other, _)| other == key).map(|&(_, ty)| ty)
+        };
+        let mut own = entries(nominal_member_key(owner, member));
+        if let Some(ty) = own.next() {
+            return own.all(|other| other == ty).then_some(ty);
+        }
+        entries(nominal_member_key(owner, PARENT)).find_map(|parent| self.nominal_of(parent, member, seen))
+    }
+
     fn closure_returns_void(&self, name: &str, call: &ClosureOf) -> bool {
         let key = name_key(name) & !SHAPE_FLAGS;
         let mut shapes = 0;
@@ -3533,9 +3776,12 @@ impl Index {
                 index.ordered_calls.extend_from_slice(shapes.section(8));
                 index.returns.extend(pairs(9));
                 index.stored_types.extend(pairs(10));
-                index.main_calls.extend_from_slice(shapes.section(11));
-                index.helper_calls.extend(pairs(12));
-                index.http_members.extend_from_slice(shapes.section(13));
+                index.plus_operands.extend_from_slice(shapes.section(11));
+                index.changed.extend(pairs(12));
+                index.called.extend(pairs(13));
+                index.main_calls.extend_from_slice(shapes.section(14));
+                index.helper_calls.extend(pairs(15));
+                index.http_members.extend_from_slice(shapes.section(16));
                 flow.extend(shapes.flow);
                 if let Some(texts) = shapes.texts {
                     index.signatures.extend(texts.signatures);
@@ -3679,6 +3925,13 @@ impl Index {
         index.obtained.dedup();
         index.stored_types.sort_unstable();
         index.stored_types.dedup();
+        index.plus_operands.sort_unstable();
+        index.plus_operands.dedup();
+        for pairs in [&mut index.changed, &mut index.called] {
+            pairs.sort_unstable();
+            pairs.dedup();
+            pairs.shrink_to_fit();
+        }
         index.accepts.sort_unstable();
         index.accepts.dedup();
         if index.accepts.is_empty() {
@@ -3896,6 +4149,8 @@ impl Index {
                 self.subclasses.contains_key(&name_key(simple_name(name)))
             }
             Query::NotReturningBool(key) => self.kinds.contains_key(key),
+            Query::PlusOverloaded(_) => !self.plus_operands.is_empty(),
+            Query::ChangesThrough(..) => false,
             Query::Either(first, second) => self.asks_for_modules(first) || self.asks_for_modules(second),
             Query::Not(inner) | Query::WithMemberTypes(_, inner) => self.asks_for_modules(inner),
             Query::StoredOfType { if_unknown, .. } => {
@@ -3936,6 +4191,10 @@ impl Index {
             | Query::ComparesStored(..)
             | Query::CasesWithoutPayload(..)
             | Query::ReturnsType(..)
+            | Query::MemberNominal(..)
+            | Query::AccessedMember(..)
+            | Query::MutatingStringMethod(..)
+            | Query::ReturnNominal(..)
             | Query::AliasMember(..)
             | Query::GlobalActor(_)
             | Query::KnownAttribute(_)
@@ -4802,6 +5061,34 @@ impl Index {
             Query::Global(name) => self.global_in(name_key(name), target),
             Query::HasMember(owner, member) => self.has_visible_member(qualified_key(owner), member, target),
             Query::DeclaresMember(member) => self.watched_members.binary_search(&member_key(ANY_OWNER, member)).is_ok(),
+            Query::ChangesThrough(callees, word) => {
+                let word = name_key(word);
+                let mut pending: Vec<u64> = callees.iter().map(|callee| name_key(callee)).collect();
+                let mut seen = KeySet::default();
+                while let Some(callee) = pending.pop() {
+                    if !seen.insert(callee) {
+                        continue;
+                    }
+                    if self.changed.binary_search(&(callee, word)).is_ok() {
+                        return true;
+                    }
+                    let first = self.called.partition_point(|&(caller, _)| caller < callee);
+                    pending.extend(
+                        self.called[first..].iter().take_while(|&&(caller, _)| caller == callee).map(|&(_, next)| next),
+                    );
+                }
+                false
+            }
+            Query::PlusOverloaded(ty) => {
+                let wanted = ty.as_deref().map(name_key);
+                self.plus_operands.iter().any(|&operand| {
+                    operand == ANY_OPERAND
+                        || wanted.is_none_or(|wanted| wanted == operand)
+                        || crate::norms::RECEIVER_PROTOCOLS.iter().any(|&protocol| name_key(protocol) == operand)
+                        || self.kinds_in(TypeRef::simple(operand), target) & PROTOCOL != 0
+                        || self.external().is_some_and(|ext| ext.kinds_of(operand) & PROTOCOL != 0)
+                })
+            }
             Query::OverriddenBelow(class, member) => self.overridden_below(TypeRef::written(class), member, target),
             Query::NotTestCase(class) => !self.is_test_case(class, module),
             Query::WitnessesOutsideTheRun(name, member, first) => {
@@ -4953,6 +5240,12 @@ impl Index {
             }
             Query::ReturnsType(function, written) => {
                 written_as(&self.returns, name_key(function), written) == Some(true)
+            }
+            Query::MemberNominal(owner, steps, written) => self.member_nominal(owner, steps, written),
+            Query::AccessedMember(owner, steps) => self.accessed_member(owner, steps),
+            Query::MutatingStringMethod(owner, method) => self.mutating_string_method(owner, method),
+            Query::ReturnNominal(function, written) => {
+                written_as(&self.returns, nominal_returns_key(function), written) == Some(true)
             }
             Query::CasesWithoutPayload(name, cases) => {
                 let mut shapes = self.shapes_of(qualified_key(name)).peekable();

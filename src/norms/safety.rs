@@ -549,7 +549,7 @@ fn leaks_error(file: &SourceFile, closure: usize) -> bool {
         })
 }
 
-fn catches_everything(file: &SourceFile, statement: usize) -> bool {
+pub(super) fn catches_everything(file: &SourceFile, statement: usize) -> bool {
     let syntax = &file.syntax;
     syntax.children(statement).into_iter().filter(|&part| syntax.kind(part) == NodeKind::CatchClause).any(|clause| {
         let Some(body) = syntax.children(clause).last().filter(|&part| syntax.kind(part) == NodeKind::CodeBlock) else {
@@ -1926,7 +1926,7 @@ fn is_start_index_expr(file: &SourceFile, node: usize) -> bool {
         && node_text(file, node).rsplit('.').next().is_some_and(|member| member.trim() == "startIndex")
 }
 
-fn inside_loop_in_same_scope(file: &SourceFile, node: usize) -> bool {
+pub(super) fn inside_loop_in_same_scope(file: &SourceFile, node: usize) -> bool {
     let syntax = &file.syntax;
     let mut below = node;
     for ancestor in syntax.ancestors(node) {
@@ -1948,7 +1948,7 @@ fn inside_loop_in_same_scope(file: &SourceFile, node: usize) -> bool {
     false
 }
 
-fn is_iterated_sequence(file: &SourceFile, statement: usize, child: usize) -> bool {
+pub(super) fn is_iterated_sequence(file: &SourceFile, statement: usize, child: usize) -> bool {
     let syntax = &file.syntax;
     let Some(&keyword) = file.code_of(statement).iter().find(|&&token| file.code_text(token) == "in") else {
         return false;
@@ -2202,7 +2202,7 @@ impl Norm for FormatterInLoop {
             let Some((root, message)) = formatter_use(file, call, callee) else { continue };
             if !inside_loop_in_same_scope(file, call)
                 || file.bindings().hides(root, node_range(file, callee).0)
-                || super::swiftui::generic_shadows(file, call, root)
+                || super::nodes::generic_shadows(file, call, root)
             {
                 continue;
             }

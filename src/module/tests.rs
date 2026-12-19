@@ -1344,17 +1344,35 @@ fn scanNeeds_IndividualFlags_GateOnlyRequestedFacts() {
 }
 
 #[test]
-fn scan_needs_EveryConstant_IsDistinctSingleBitAndAllIsTheirUnion() {
-    let mut union = ScanNeeds::NONE;
-    for (position, constant) in ScanNeeds::DEFINED.iter().enumerate() {
-        assert_eq!(constant.0.count_ones(), 1, "constant {position} is not a single bit");
-        assert!(!union.has(*constant), "constant {position} repeats an earlier bit");
-        union = union.with(*constant);
+fn scanNeeds_PlusOperands_AreCollectedOnlyWhenAsked() {
+    let source = "struct Money {}\nfunc + (left: Money, right: Money) -> Money { left }\n";
+    let file = SourceFile::parse("Money.swift", source.to_string());
+    let query = Query::PlusOverloaded(None);
+
+    let nominals = Declared::scan_with(&file, false, ScanNeeds::NOMINALS);
+    let asked = Declared::scan_with(&file, false, ScanNeeds::PLUS_OPERANDS);
+    let nothing = Declared::scan_with(&file, false, ScanNeeds::NONE);
+
+    assert!(!Index::build([nominals]).answers(&query, 0));
+    assert!(!Index::build([nothing]).answers(&query, 0));
+    assert!(Index::build([asked]).answers(&query, 0));
+}
+
+#[test]
+fn scanNeeds_EachConstant_IsADistinctSingleBitAndAllIsTheirUnion() {
+    let mut seen = 0u16;
+    for needs in ScanNeeds::EACH {
+        assert_eq!(needs.0.count_ones(), 1, "{:#b}", needs.0);
+        assert_eq!(seen & needs.0, 0, "{:#b} repeats a bit", needs.0);
+        seen |= needs.0;
     }
-    assert!(ScanNeeds::ALL == union);
+    assert_eq!(ScanNeeds::ALL.0, seen);
     assert_eq!(ScanNeeds::NONE.0, 0);
     assert_eq!(ScanNeeds::CLOSURE_EFFECTS.0, 1 << 6);
+    assert_eq!(ScanNeeds::CHANGES.0, 1 << 7);
+    assert_eq!(ScanNeeds::NOMINALS.0, 1 << 8);
     assert_eq!(ScanNeeds::LAZY_ROWS.0, 1 << 9);
     assert_eq!(ScanNeeds::MAIN_HELPERS.0, 1 << 10);
     assert_eq!(ScanNeeds::LAYOUT_WRITES.0, 1 << 11);
+    assert_eq!(ScanNeeds::PLUS_OPERANDS.0, 1 << 12);
 }

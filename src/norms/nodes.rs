@@ -359,6 +359,25 @@ pub(super) fn closure_parameters(file: &SourceFile, clause: usize) -> Vec<usize>
     names
 }
 
+pub(super) fn generic_shadows(file: &SourceFile, node: usize, name: &str) -> bool {
+    let syntax = &file.syntax;
+    std::iter::once(node)
+        .chain(syntax.ancestors(node))
+        .filter_map(|owner| {
+            syntax.children(owner).into_iter().find(|&part| syntax.kind(part) == NodeKind::GenericParameterClause)
+        })
+        .flat_map(|clause| syntax.children(clause))
+        .filter(|&parameter| syntax.kind(parameter) == NodeKind::GenericParameter)
+        .any(|parameter| {
+            code_slice(file, parameter)
+                .iter()
+                .map(|&token| file.code_text(token))
+                .take_while(|&text| text != ":")
+                .last()
+                .is_some_and(|text| unquoted(text) == name)
+        })
+}
+
 pub(super) fn unquoted(name: &str) -> &str {
     name.trim_matches('`')
 }
