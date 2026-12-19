@@ -82,10 +82,11 @@ impl ScanNeeds {
     pub(crate) const TYPE_SHAPES: Self = Self(1 << 5);
     pub(crate) const LAZY_ROWS: Self = Self(1 << 9);
     pub(crate) const MAIN_HELPERS: Self = Self(1 << 10);
-    pub(crate) const ALL: Self = Self(0b110_0011_1111);
+    pub(crate) const LAYOUT_WRITES: Self = Self(1 << 11);
+    pub(crate) const ALL: Self = Self(0b1110_0011_1111);
 
     #[cfg(test)]
-    pub(crate) const DEFINED: [Self; 8] = [
+    pub(crate) const DEFINED: [Self; 9] = [
         Self::TEST_REFERENCES,
         Self::DELEGATES,
         Self::ENVIRONMENT,
@@ -94,6 +95,7 @@ impl ScanNeeds {
         Self::TYPE_SHAPES,
         Self::LAZY_ROWS,
         Self::MAIN_HELPERS,
+        Self::LAYOUT_WRITES,
     ];
 
     pub(crate) const fn with(self, other: Self) -> Self {
@@ -2043,7 +2045,8 @@ impl Declared {
                     scratch.stored_types.push((member_key(owner, name), ty));
                 }
             }
-            if decl.kind.is_property()
+            if needs.has(ScanNeeds::LAYOUT_WRITES)
+                && decl.kind.is_property()
                 && decl.context == Context::TypeBody
                 && !decl.is_static()
                 && let Some(owner) = outer
@@ -2177,7 +2180,7 @@ impl Declared {
                                     facts.types.push((owner, text.into()));
                                 }
                             }
-                            if crate::norms::observable_macro(file, decl) {
+                            if needs.has(ScanNeeds::LAYOUT_WRITES) && crate::norms::observable_macro(file, decl) {
                                 facts.observable_types.push(owner);
                             }
                             if decl.has_attribute("@MainActor") && !decl.has_modifier("nonisolated") {

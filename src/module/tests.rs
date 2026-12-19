@@ -1312,6 +1312,21 @@ fn flowSource_WithInMemoryFile_KeepsOwnedTextEvenWhenDiskDiffers() {
 }
 
 #[test]
+fn scanNeeds_LayoutWrites_GatesViewMembersAndObservableTypes() {
+    let source = "import SwiftUI\n@Observable final class Model { var width = 0 }\nstruct Panel: View {\n  @State private var width: CGFloat = 0\n  var body: some View { Color.clear }\n}\n";
+    let file = SourceFile::parse("Panel.swift", source.to_string());
+    let counts = |needs| {
+        let declared = Declared::scan_with(&file, false, needs);
+        declared.attributes.as_deref().map_or((0, 0), |facts| (facts.view_members.len(), facts.observable_types.len()))
+    };
+
+    assert_eq!(counts(ScanNeeds::NONE), (0, 0));
+    assert_eq!(counts(ScanNeeds::ALL.without(ScanNeeds::LAYOUT_WRITES)), (0, 0));
+    assert_eq!(counts(ScanNeeds::LAYOUT_WRITES), (2, 1));
+    assert_eq!(counts(ScanNeeds::ALL), (2, 1));
+}
+
+#[test]
 fn scanNeeds_IndividualFlags_GateOnlyRequestedFacts() {
     let source = "import SwiftUI\nstruct EnvView: View {\n  @EnvironmentObject var store: Store\n  var delegate: AnyObject?\n  var body: some View { Text(\"hi\").environmentObject(Store()) }\n  func set(_ d: AnyObject) { delegate = d }\n  func run(_ work: () -> Void) { work() }\n}\n";
     let file = SourceFile::parse("EnvView.swift", source.to_string());
@@ -1339,4 +1354,5 @@ fn scan_needs_EveryConstant_IsDistinctSingleBitAndAllIsTheirUnion() {
     assert!(ScanNeeds::ALL == union);
     assert_eq!(ScanNeeds::LAZY_ROWS.0, 1 << 9);
     assert_eq!(ScanNeeds::MAIN_HELPERS.0, 1 << 10);
+    assert_eq!(ScanNeeds::LAYOUT_WRITES.0, 1 << 11);
 }

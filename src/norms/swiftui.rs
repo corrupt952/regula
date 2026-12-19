@@ -2548,6 +2548,7 @@ impl Norm for GuardedLayoutWrite {
     norm_meta! {
         id: "guarded-layout-write",
         group: Lint,
+        scan_needs: crate::module::ScanNeeds::LAYOUT_WRITES,
         description: "In the action of `onGeometryChange(for:of:action:)`, test whether the change is bigger than a threshold before writing a `@State`, `@Binding` or observable property; a view's geometry can change often, and Apple advises this test to reduce how often the write updates the views that depend on it",
         known_problems: &[
             "A write is reported when the action assigns to a `@State` or `@Binding` property, or to a property of an observable object held in a property, directly, through a key path, or in a function of the same type that the action calls; a function, closure or mutating method of a type the run has no declaration for is not followed.",
