@@ -261,33 +261,75 @@ fn closure_label(file: &SourceFile, closure: usize) -> Option<&str> {
         .flatten()
 }
 
-fn returned_views(file: &SourceFile, statement: usize, found: &mut Vec<usize>) {
+fn modified_view(file: &SourceFile, mut node: usize) -> usize {
     let syntax = &file.syntax;
-    let block = |node: usize, found: &mut Vec<usize>| {
-        let parts: Vec<usize> = syntax
-            .children(node)
-            .into_iter()
-            .filter(|&part| !matches!(syntax.kind(part), NodeKind::ConditionElement | NodeKind::SwitchCaseLabel))
-            .collect();
-        if let [only] = parts[..] {
-            returned_views(file, only, found);
-        }
-    };
-    match syntax.kind(statement) {
-        NodeKind::FunctionCallExpr => found.push(statement),
-        NodeKind::IfExpr | NodeKind::ElseClause => {
-            for part in syntax.children(statement) {
-                match syntax.kind(part) {
-                    NodeKind::CodeBlock => block(part, found),
-                    NodeKind::IfExpr | NodeKind::ElseClause => returned_views(file, part, found),
-                    _ => {}
+    while syntax.kind(node) == NodeKind::FunctionCallExpr
+        && let Some(callee) = syntax.children(node).first()
+        && syntax.kind(callee) == NodeKind::MemberAccessExpr
+        && let Some(base) = syntax.children(callee).first()
+        && syntax.kind(base) == NodeKind::FunctionCallExpr
+    {
+        node = base;
+    }
+    node
+}
+
+#[derive(Default)]
+struct Rows {
+    conditions: Vec<(usize, Vec<&'static str>)>,
+    erased: Vec<(usize, &'static str, Vec<&'static str>)>,
+}
+
+fn block_statements(file: &SourceFile, block: usize) -> impl Iterator<Item = usize> + '_ {
+    file.syntax.children(block).into_iter().filter(|&part| {
+        !matches!(
+            file.syntax.kind(part),
+            NodeKind::ClosureSignature | NodeKind::ConditionElement | NodeKind::SwitchCaseLabel
+        )
+    })
+}
+
+fn branch_rows(file: &SourceFile, statement: usize, passed: &[&'static str], rows: &mut Rows) {
+    let syntax = &file.syntax;
+    for part in syntax.children(statement) {
+        match syntax.kind(part) {
+            NodeKind::CodeBlock | NodeKind::SwitchCase => {
+                for inner in block_statements(file, part) {
+                    row_views(file, inner, passed, rows);
                 }
             }
+            NodeKind::IfExpr | NodeKind::ElseClause => branch_rows(file, part, passed, rows),
+            _ => {}
         }
-        NodeKind::SwitchExpr => {
-            for part in syntax.children(statement) {
-                if syntax.kind(part) == NodeKind::SwitchCase {
-                    block(part, found);
+    }
+}
+
+fn row_views(file: &SourceFile, statement: usize, passed: &[&'static str], rows: &mut Rows) {
+    let syntax = &file.syntax;
+    match syntax.kind(statement) {
+        NodeKind::IfExpr => {
+            if lacks_else(file, statement) && !only_availability(file, statement) {
+                rows.conditions.push((statement, passed.to_vec()));
+            }
+            branch_rows(file, statement, passed, rows);
+        }
+        NodeKind::SwitchExpr => branch_rows(file, statement, passed, rows),
+        NodeKind::ReturnStmt => {
+            if let Some(value) = syntax.children(statement).first() {
+                row_views(file, value, passed, rows);
+            }
+        }
+        NodeKind::FunctionCallExpr => {
+            let view = modified_view(file, statement);
+            if let Some((token, root)) = view_call(file, view, "AnyView") {
+                rows.erased.push((token, root, passed.to_vec()));
+            } else if let Some((_, root)) = view_call(file, view, "Group")
+                && let Some(content) = foreach_content(file, view)
+            {
+                let mut through = passed.to_vec();
+                through.push(root);
+                for inner in block_statements(file, content) {
+                    row_views(file, inner, &through, rows);
                 }
             }
         }
@@ -336,10 +378,9 @@ impl Norm for ForEachConstantViews {
     norm_meta! {
         id: "foreach-constant-views",
         group: Idioms,
-        description: "Make each `ForEach` element in a `List`, `LazyVStack`, `LazyHStack` or `Table` produce a constant number of views: do not make its content a lone `if` without `else`, and do not return `AnyView`; wrap the condition in a `VStack`, `HStack` or `ZStack`",
+        description: "Make each `ForEach` element in a `List`, `LazyVStack`, `LazyHStack` or `Table` produce a constant number of views: do not put an `if` without `else` or an `AnyView`, with or without modifiers, among the views its content makes, alone or beside other views or inside a `Group`; wrap the condition in a `VStack`, `HStack` or `ZStack`",
         known_problems: &[
             "Only a `ForEach` written inside the container's own closure, through `Section`, `Group` or another `ForEach`, is followed; one in a helper `@ViewBuilder` or in a property goes unreported.",
-            "Only a content closure that is one `if` statement, or that returns `AnyView(...)`, is reported; a condition beside other views is not.",
         ],
         references: &[
             "https://developer.apple.com/documentation/swiftui/foreach",
@@ -360,17 +401,27 @@ impl Norm for ForEachConstantViews {
             let Some((_, foreach_root)) = view_call(file, call, "ForEach") else { continue };
             let Some(content) = foreach_content(file, call) else { continue };
             let Some((container, container_root, passed)) = lazy_container(file, call) else { continue };
-            let statements: Vec<usize> = syntax
-                .children(content)
-                .into_iter()
-                .filter(|&part| !matches!(syntax.kind(part), NodeKind::ClosureSignature))
-                .collect();
-            if let [statement] = statements[..]
-                && syntax.kind(statement) == NodeKind::IfExpr
-                && lacks_else(file, statement)
-                && !only_availability(file, statement)
-                && let Some(&keyword) = file.code_of(statement).first()
-            {
+            let mut rows = Rows::default();
+            for statement in block_statements(file, content) {
+                row_views(file, statement, &passed, &mut rows);
+            }
+            let mut returns = syntax
+                .of_kind_within(NodeKind::ReturnStmt, content)
+                .filter(|&statement| owner(file, statement) == Some(content))
+                .peekable();
+            if returns.peek().is_some() {
+                rows.conditions.clear();
+            }
+            for statement in returns {
+                row_views(file, statement, &passed, &mut rows);
+            }
+            rows.conditions.retain(|&(statement, _)| {
+                syntax.of_kind_within(NodeKind::ReturnStmt, statement).all(|exit| owner(file, exit) != Some(content))
+            });
+            rows.conditions.sort_unstable_by_key(|&(statement, _)| statement);
+            rows.conditions.dedup_by_key(|&mut (statement, _)| statement);
+            for (statement, through) in rows.conditions {
+                let Some(&keyword) = file.code_of(statement).first() else { continue };
                 let token = file.code_token(keyword);
                 reporter.report(
                     token.start(),
@@ -381,22 +432,13 @@ impl Norm for ForEachConstantViews {
                 );
                 reporter.unless(Query::Global(foreach_root.to_string()));
                 reporter.unless(Query::Global(container_root.to_string()));
-                for root in &passed {
+                for root in &through {
                     reporter.unless(Query::Global((*root).to_string()));
                 }
             }
-            let mut returned: Vec<usize> = Vec::new();
-            if let [statement] = statements[..] {
-                returned_views(file, statement, &mut returned);
-            }
-            returned.extend(
-                syntax
-                    .of_kind_within(NodeKind::ReturnStmt, content)
-                    .filter(|&statement| owner(file, statement) == Some(content))
-                    .filter_map(|statement| syntax.children(statement).first()),
-            );
-            for value in returned {
-                let Some((token, any_root)) = view_call(file, value, "AnyView") else { continue };
+            rows.erased.sort_unstable_by_key(|&(token, ..)| token);
+            rows.erased.dedup_by_key(|&mut (token, ..)| token);
+            for (token, any_root, through) in rows.erased {
                 let span = &file.tokens[token];
                 reporter.report(
                     span.start(),
@@ -408,7 +450,7 @@ impl Norm for ForEachConstantViews {
                 reporter.unless(Query::Global(foreach_root.to_string()));
                 reporter.unless(Query::Global(container_root.to_string()));
                 reporter.unless(Query::Global(any_root.to_string()));
-                for root in &passed {
+                for root in &through {
                     reporter.unless(Query::Global((*root).to_string()));
                 }
             }
@@ -426,6 +468,8 @@ impl Norm for ForEachConstantViews {
             invalid: strings(&[
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) }\n        ^^\n      }\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    LazyVStack {\n      ForEach(items) { item in\n        AnyView(Text(item.name))\n        ^^^^^^^\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        Text(item.name)\n        if item.isNew { Text(\"New\") }\n        ^^\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        AnyView(Text(item.name)).padding()\n        ^^^^^^^\n      }\n    }\n  }\n}",
             ]),
             ..Examples::default()
         }
@@ -3988,7 +4032,41 @@ extension Row {
         let two_returns = rows_in("List", "if a { return AnyView(A()) }\n        return AnyView(B())");
         assert_eq!(ranges(ForEachConstantViews, &[&two_returns]), ["AnyView", "AnyView"]);
         let both = rows_in("List", "if a { return AnyView(A()) }");
-        assert_eq!(ranges(ForEachConstantViews, &[&both]), ["if", "AnyView"]);
+        assert_eq!(ranges(ForEachConstantViews, &[&both]), ["AnyView"]);
+    }
+
+    #[test]
+    fn foreachConstantViews_WithAConditionOrAnyViewBesideOtherViews_ReportsIt() {
+        for (content, found) in [
+            ("Text(item.name)\n        if item.ok { Badge() }", vec!["if"]),
+            ("let name = item.name\n        if name.isEmpty { Text(\"a\") }", vec!["if"]),
+            ("if item.ok { Badge() }\n        Text(item.name)", vec!["if"]),
+            ("Text(item.name)\n        AnyView(Badge())", vec!["AnyView"]),
+            ("AnyView(Text(\"a\")).id(1)", vec!["AnyView"]),
+            ("AnyView(Text(\"a\"))\n          .padding()\n          .background(Color.red)", vec!["AnyView"]),
+            ("SwiftUI.AnyView(Text(\"a\")).padding()", vec!["AnyView"]),
+            ("Group { if item.ok { Text(\"a\") } }", vec!["if"]),
+            ("Group {\n          Text(\"a\")\n          AnyView(Badge())\n        }", vec!["AnyView"]),
+            (
+                "if item.a {\n          Text(\"x\")\n          AnyView(A())\n        } else {\n          Text(\"y\")\n        }",
+                vec!["AnyView"],
+            ),
+            ("Text(\"a\")\n        if item.a { A() }\n        if item.b { B() }", vec!["if", "if"]),
+        ] {
+            let source = rows_in("List", content);
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), found, "{content}");
+        }
+        for content in [
+            "Text(item.name)\n        if #available(iOS 17, *) { Badge() }",
+            "Text(item.name)\n        VStack { AnyView(Badge()) }",
+            "Text(item.name)\n        Row(item: item) { if item.ok { Text(\"a\") } }",
+            "Text(item.name)\n        if item.ok { A() } else { B() }",
+        ] {
+            let source = rows_in("List", content);
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{content}");
+        }
+        let group = rows_in("List", "Group { if item.ok { Text(\"a\") } }");
+        assert!(settled(ForEachConstantViews, &[&group, "struct Group {}"])[0].is_empty());
     }
 
     #[test]
@@ -3997,14 +4075,10 @@ extension Row {
             "VStack { if item.ok { Text(\"a\") } }",
             "HStack { if item.ok { Text(\"a\") } }",
             "ZStack { if item.ok { Text(\"a\") } }",
-            "Group { if item.ok { Text(\"a\") } }",
             "VStack { AnyView(Text(\"a\")) }",
             "Text(item.name)",
-            "Text(item.name)\n        if item.ok { Badge() }",
-            "let name = item.name\n        if name.isEmpty { Text(\"a\") }",
             "switch item.kind {\n        case .a: Text(\"a\")\n        default: EmptyView()\n        }",
             "if item.ok { Text(\"a\") }.padding()",
-            "AnyView(Text(\"a\")).id(1)",
             "let erased = AnyView(Text(\"a\"))\n        Text(\"b\")",
             "Text(\"a\").onTapGesture { _ = items.map { return AnyView(Text(\"b\")) } }",
             "Row(item: item) { if item.ok { Text(\"a\") } }",
@@ -5167,11 +5241,6 @@ extension Row {
             "switch item.kind {\n        case .a: AnyView(A())\n        default: Text(\"x\")\n        }",
         );
         assert_eq!(ranges(ForEachConstantViews, &[&switch]), ["AnyView"]);
-        let several = rows_in(
-            "List",
-            "if item.a {\n          Text(\"x\")\n          AnyView(A())\n        } else {\n          Text(\"y\")\n        }",
-        );
-        assert!(ranges(ForEachConstantViews, &[&several]).is_empty());
         let plain = rows_in("List", "if item.a { Text(\"a\") } else { Text(\"b\") }");
         assert!(ranges(ForEachConstantViews, &[&plain]).is_empty());
     }
