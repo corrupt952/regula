@@ -18,7 +18,7 @@ defaults:
 jobs:
   plan:
     name: Plan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -52,7 +52,7 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             platform: macos-arm64
-            runner: macos-latest
+            runner: macos-26
             build: build
             tools: rust
           - target: x86_64-unknown-linux-gnu
@@ -120,7 +120,7 @@ jobs:
   publish:
     name: Publish
     needs: [plan, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -168,8 +168,8 @@ jobs:
   docs:
     name: Build the documentation page
     needs: [plan, build]
-    if: needs.plan.outputs.prerelease == 'false'
-    runs-on: ubuntu-latest
+    if: ${{ needs.plan.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions: {}
     steps:
@@ -194,7 +194,7 @@ jobs:
   pages:
     name: Publish the documentation page
     needs: [docs, publish]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       pages: write
