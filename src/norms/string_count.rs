@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use super::nodes::{bare, code_in, node_range, node_text};
@@ -43,6 +44,7 @@ impl Norm for StringCountInLoop {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
+        let call_index = CallIndex::of(file);
         let mut changed: HashMap<(usize, &str), bool> = HashMap::new();
         let mut reached: HashMap<usize, Vec<String>> = HashMap::new();
         let mut called: HashMap<(usize, &str), Vec<&str>> = HashMap::new();
@@ -75,7 +77,8 @@ impl Norm for StringCountInLoop {
             let shared = shared_state(file, receiver);
             let aliased = shared && aliasable(file, receiver);
             let changed_here = *changed.entry((inner, name)).or_insert_with(|| {
-                changes(file, loop_range, name, aliased) || changed_by_calls(file, loop_range, name, shared, aliased)
+                changes(file, loop_range, name, aliased)
+                    || call_index.changed_by_calls(loop_range, name, shared, aliased)
             });
             if changed_here {
                 continue;
@@ -86,7 +89,8 @@ impl Norm for StringCountInLoop {
                 end,
                 "`String.count` walks every character; reading it on each pass is O(n) each time. Read it once before the loop.",
             );
-            let methods = called.entry((inner, name)).or_insert_with(|| methods_called_on(file, loop_range, name));
+            let methods =
+                called.entry((inner, name)).or_insert_with(|| methods_called_on(file, loop_range, name, aliased));
             for method in methods.iter() {
                 for owner in
                     nominal.map_or(STRINGS, |nominal| if nominal == "String" { &STRINGS[..1] } else { &STRINGS[1..] })
@@ -103,7 +107,7 @@ impl Norm for StringCountInLoop {
                 (None, None) => {}
             }
             if shared {
-                let callees = reached.entry(inner).or_insert_with(|| reachable_calls(file, loop_range));
+                let callees = reached.entry(inner).or_insert_with(|| call_index.reachable_calls(loop_range));
                 if !callees.is_empty() {
                     let word = name.rsplit('.').next().unwrap_or(name).trim();
                     reporter.unless(Query::ChangesThrough(callees.clone(), word.to_string()));
@@ -184,6 +188,37 @@ fn compared_with_zero(file: &SourceFile, count: usize) -> bool {
     syntax.kind(other) == NodeKind::IntegerLiteralExpr && node_text(file, other).trim() == "0"
 }
 
+fn lvalue_start(code: &[usize], file: &SourceFile, at: usize) -> usize {
+    let text = |index: usize| file.token_text(code[index]);
+    let mut first = at;
+    while first >= 2 && text(first - 1) == "." {
+        first -= 2;
+        loop {
+            if first > 0 && matches!(text(first), "!" | "?") {
+                first -= 1;
+            } else if first > 0 && text(first) == "]" {
+                let mut depth = 1usize;
+                while first > 0 && depth > 0 {
+                    first -= 1;
+                    match text(first) {
+                        "]" => depth += 1,
+                        "[" => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if depth == 0 && first > 0 {
+                    first -= 1;
+                } else {
+                    return first;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    first
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "a token ending in `=` is Swift's assignment operator, which the comparison operators are excluded from by name"
@@ -198,7 +233,7 @@ pub(crate) fn changed_words<'a>(
     (0..code.len()).any(|at| {
         let Some(word) = text(at) else { return false };
         let dotted = at >= 2 && text(at - 1) == Some(".");
-        let first = if dotted { at - 2 } else { at };
+        let first = lvalue_start(&code, file, at);
         let operator = text(at + 1).unwrap_or_default();
         let assigned = operator.ends_with('=') && !matches!(operator, "==" | "!=" | "<=" | ">=" | "===" | "!==");
         let mutated = operator == "." && text(at + 2).is_some_and(|method| MUTATING.contains(&method));
@@ -222,14 +257,47 @@ fn changes(file: &SourceFile, region: (usize, usize), name: &str, any_receiver: 
     })
 }
 
-fn methods_called_on<'a>(file: &'a SourceFile, (start, end): (usize, usize), name: &str) -> Vec<&'a str> {
+fn receiver_tokens(name: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    for (index, part) in name.split('.').map(str::trim).filter(|part| !part.is_empty()).enumerate() {
+        if index > 0 {
+            tokens.push(".");
+        }
+        tokens.push(part);
+    }
+    tokens
+}
+
+fn methods_called_on<'a>(
+    file: &'a SourceFile,
+    (start, end): (usize, usize),
+    name: &str,
+    aliased: bool,
+) -> Vec<&'a str> {
     let code = code_in(file, start, end);
     let texts: Vec<&str> = code.iter().map(|&token| file.token_text(token)).collect();
-    let receiver: Vec<&str> = name.split('.').map(str::trim).collect();
+    let receiver = receiver_tokens(name);
+    let unqualified = match receiver.as_slice() {
+        ["self", ".", rest @ ..] if !rest.is_empty() => Some(rest),
+        _ => None,
+    };
     let mut methods: Vec<&str> = (0..texts.len())
-        .filter(|&at| texts[at..].starts_with(&receiver))
         .filter_map(|at| {
-            let after = at + receiver.len();
+            let preceded_by_dot = at > 0 && texts[at - 1] == ".";
+            let preceded_by_self_dot = at >= 2 && texts[at - 1] == "." && texts[at - 2] == "self";
+            let matched_len = if texts[at..].starts_with(&receiver)
+                && (!preceded_by_dot || (unqualified.is_none() && (preceded_by_self_dot || aliased)))
+            {
+                Some(receiver.len())
+            } else if let Some(bare_receiver) = unqualified
+                && texts[at..].starts_with(bare_receiver)
+                && (!preceded_by_dot || aliased)
+            {
+                Some(bare_receiver.len())
+            } else {
+                None
+            }?;
+            let after = at + matched_len;
             (texts.get(after) == Some(&".") && matches!(texts.get(after + 2), Some(&("(" | "{"))))
                 .then(|| texts[after + 1])
         })
@@ -240,33 +308,108 @@ fn methods_called_on<'a>(file: &'a SourceFile, (start, end): (usize, usize), nam
     methods
 }
 
-fn bodies_named<'a>(file: &'a SourceFile, name: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
-    file.decls.iter().filter(move |decl| decl.name.as_deref() == Some(name)).filter_map(|decl| {
-        let (open, close) = match decl.kind {
-            DeclKind::Func => decl.body,
-            DeclKind::Var | DeclKind::Let => decl.value,
-            _ => None,
-        }?;
-        Some((file.tokens[open].start(), file.tokens[close].end()))
-    })
+struct CallIndex<'a> {
+    file: &'a SourceFile,
+    calls: OnceCell<Vec<(usize, &'a str, bool)>>,
+    bodies: OnceCell<HashMap<&'a str, Vec<(usize, usize)>>>,
 }
 
-fn changed_by_calls(file: &SourceFile, region: (usize, usize), name: &str, members: bool, any_receiver: bool) -> bool {
-    let word = name.rsplit('.').next().unwrap_or(name).trim();
-    let mut pending = called_in(file, region, members);
-    let mut seen: HashSet<&str> = HashSet::new();
-    while let Some(callee) = pending.pop() {
-        if !seen.insert(callee) {
-            continue;
-        }
-        for body in bodies_named(file, callee) {
-            if changes(file, body, word, any_receiver) {
-                return true;
-            }
-            pending.extend(called_in(file, body, members));
-        }
+impl<'a> CallIndex<'a> {
+    fn of(file: &'a SourceFile) -> Self {
+        Self { file, calls: OnceCell::new(), bodies: OnceCell::new() }
     }
-    false
+
+    fn all_calls(&self) -> &[(usize, &'a str, bool)] {
+        self.calls.get_or_init(|| {
+            let file = self.file;
+            let syntax = &file.syntax;
+            let mut calls: Vec<(usize, &'a str, bool)> = syntax
+                .of_kind(NodeKind::FunctionCallExpr)
+                .filter_map(|call| {
+                    let callee = syntax.children(call).first()?;
+                    let start = syntax.nodes[call].start as usize;
+                    match syntax.kind(callee) {
+                        NodeKind::DeclReferenceExpr => Some((start, bare(node_text(file, callee).trim()), false)),
+                        NodeKind::MemberAccessExpr => {
+                            let base = syntax.children(callee).first()?;
+                            let own = syntax.kind(base) == NodeKind::DeclReferenceExpr
+                                && node_text(file, base).trim() == "self";
+                            let name = node_text(file, callee).rsplit('.').next().map(|name| bare(name.trim()))?;
+                            Some((start, name, !own))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            calls.sort_unstable_by_key(|&(start, _, _)| start);
+            calls
+        })
+    }
+
+    fn called_in(&self, (start, end): (usize, usize), members: bool) -> Vec<&'a str> {
+        let calls = self.all_calls();
+        let first = calls.partition_point(|&(at, _, _)| at < start);
+        calls[first..]
+            .iter()
+            .take_while(|&&(at, _, _)| at < end)
+            .filter(|&&(_, _, member_only)| !member_only || members)
+            .map(|&(_, name, _)| name)
+            .collect()
+    }
+
+    fn bodies_named(&self, name: &str) -> &[(usize, usize)] {
+        let bodies = self.bodies.get_or_init(|| {
+            let file = self.file;
+            let mut map: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::new();
+            for decl in &file.decls {
+                let Some(decl_name) = decl.name.as_deref() else { continue };
+                let Some((open, close)) = (match decl.kind {
+                    DeclKind::Func => decl.body,
+                    DeclKind::Var | DeclKind::Let => decl.value,
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                map.entry(decl_name).or_default().push((file.tokens[open].start(), file.tokens[close].end()));
+            }
+            map
+        });
+        bodies.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    fn changed_by_calls(&self, region: (usize, usize), name: &str, members: bool, any_receiver: bool) -> bool {
+        let word = name.rsplit('.').next().unwrap_or(name).trim();
+        let mut pending = self.called_in(region, members);
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(callee) = pending.pop() {
+            if !seen.insert(callee) {
+                continue;
+            }
+            for &body in self.bodies_named(callee) {
+                if changes(self.file, body, word, any_receiver) {
+                    return true;
+                }
+                pending.extend(self.called_in(body, members));
+            }
+        }
+        false
+    }
+
+    fn reachable_calls(&self, region: (usize, usize)) -> Vec<String> {
+        let mut pending = self.called_in(region, true);
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(callee) = pending.pop() {
+            if !seen.insert(callee) {
+                continue;
+            }
+            for &body in self.bodies_named(callee) {
+                pending.extend(self.called_in(body, true));
+            }
+        }
+        let mut reached: Vec<String> = seen.into_iter().map(str::to_string).collect();
+        reached.sort_unstable();
+        reached
+    }
 }
 
 fn aliasable(file: &SourceFile, receiver: usize) -> bool {
@@ -301,31 +444,6 @@ fn shared_state(file: &SourceFile, receiver: usize) -> bool {
     file.bindings()
         .declared_by(name, node_range(file, receiver).0)
         .is_none_or(|declared| matches!(file.decls[declared].context, Context::TypeBody | Context::File))
-}
-
-fn reachable_calls(file: &SourceFile, region: (usize, usize)) -> Vec<String> {
-    let mut pending = called_in(file, region, true);
-    let mut seen: HashSet<&str> = HashSet::new();
-    while let Some(callee) = pending.pop() {
-        if !seen.insert(callee) {
-            continue;
-        }
-        for body in bodies_named(file, callee) {
-            pending.extend(called_in(file, body, true));
-        }
-    }
-    let mut reached: Vec<String> = seen.into_iter().map(str::to_string).collect();
-    reached.sort_unstable();
-    reached
-}
-
-fn called_in(file: &SourceFile, (start, end): (usize, usize), members: bool) -> Vec<&str> {
-    let syntax = &file.syntax;
-    syntax
-        .of_kind(NodeKind::FunctionCallExpr)
-        .filter(|&call| (start..end).contains(&(syntax.nodes[call].start as usize)))
-        .filter_map(|call| callee_name(file, syntax.children(call).first()?, members))
-        .collect()
 }
 
 pub(crate) fn callee_name(file: &SourceFile, callee: usize, members: bool) -> Option<&str> {
@@ -943,5 +1061,72 @@ mod tests {
         assert_eq!(count("func f(_ t: String, _ xs: [Int]) {\n  xs.forEach { use(t.count + $0) }\n}\n"), 1);
         assert_eq!(count("func f(_ t: String) {\n  while ready {\n#if DEBUG\n    use(t.count)\n#endif\n  }\n}\n"), 1);
         assert_eq!(count("func f(_ t: String) {\n  while ready {\n    // t.count\n    use(\"t.count\")\n  }\n}\n"), 0);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAMutatingMethodOnADottedReceiver_ReportsNothing() {
+        let ext = "extension String {\n  mutating func dropLastWord() {\n    removeLast()\n  }\n}\n";
+        let self_both = "final class Box {\n  var text = \"\"\n  func run() {\n    while self.text.count > 20 {\n      self.text.dropLastWord()\n    }\n  }\n}\n";
+        let self_count_bare_call = "final class Box {\n  var text = \"\"\n  func run() {\n    while self.text.count > 20 {\n      text.dropLastWord()\n    }\n  }\n}\n";
+        let bare_count_self_call = "final class Box {\n  var text = \"\"\n  func run() {\n    while text.count > 20 {\n      self.text.dropLastWord()\n    }\n  }\n}\n";
+        let member_chain = "final class Leaf {\n  var text = \"\"\n}\nfinal class Box {\n  var leaf = Leaf()\n  func run() {\n    while self.leaf.text.count > 20 {\n      self.leaf.text.dropLastWord()\n    }\n  }\n}\n";
+        let param_member = "final class Box {\n  var text = \"\"\n}\nfunc run(_ box: Box) {\n  while box.text.count > 20 {\n    box.text.dropLastWord()\n  }\n}\n";
+
+        for caller in [self_both, self_count_bare_call, bare_count_self_call, member_chain, param_member] {
+            assert_eq!(crate::module::settled(StringCountInLoop, &[caller, ext])[0].len(), 0, "{caller}");
+        }
+
+        let non_mutating = "extension String {\n  func peek() -> Int { 0 }\n}\n";
+        let reads = "final class Box {\n  var text = \"\"\n  func run() {\n    var i = 0\n    while i < self.text.count {\n      _ = self.text.peek()\n      i += 1\n    }\n  }\n}\n";
+        assert_eq!(crate::module::settled(StringCountInLoop, &[reads, non_mutating])[0].len(), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAChainedInoutBorrow_ReportsNothing() {
+        let leaf = "final class Leaf {\n  var text = \"\"\n}\nfinal class Mid {\n  var leaf = Leaf()\n  var optLeaf: Leaf? = Leaf()\n  var leaves: [Leaf] = [Leaf()]\n}\n";
+        let direct_chain = format!(
+            "{leaf}final class Root {{\n  var mid = Mid()\n  func run() {{\n    while self.mid.leaf.text.count < 10 {{\n      mutate(&self.mid.leaf.text)\n    }}\n  }}\n}}\n"
+        );
+        let helper_same_file = format!(
+            "{leaf}final class Root {{\n  var mid = Mid()\n  var text = \"\"\n  func fill() {{ mutate(&self.mid.leaf.text) }}\n  func run() {{\n    while text.count < 10 {{\n      fill()\n    }}\n  }}\n}}\n"
+        );
+        let subscript_borrow = format!(
+            "{leaf}final class Root {{\n  var mid = Mid()\n  var text = \"\"\n  func fill() {{ mutate(&mid.leaves[0].text) }}\n  func run() {{\n    while text.count < 10 {{\n      fill()\n    }}\n  }}\n}}\n"
+        );
+        let unwrap_borrow = format!(
+            "{leaf}final class Root {{\n  var mid = Mid()\n  var text = \"\"\n  func fill() {{ mutate(&mid.optLeaf!.text) }}\n  func run() {{\n    while text.count < 10 {{\n      fill()\n    }}\n  }}\n}}\n"
+        );
+        for source in [direct_chain, helper_same_file, subscript_borrow, unwrap_borrow] {
+            assert_eq!(count(&source), 0, "{source}");
+        }
+
+        let caller = "final class Buffer {\n  var text = \"\"\n  func run() {\n    while text.count < 10 {\n      fill()\n    }\n  }\n}\n";
+        let other = "extension Buffer {\n  func fill() { mutate(&self.mid.leaf.text) }\n}\n";
+        assert_eq!(crate::module::settled(StringCountInLoop, &[caller, other])[0].len(), 0);
+
+        let local_unrelated = format!(
+            "{leaf}func run(_ text: String, _ a: Mid) {{\n  var i = 0\n  while i < text.count {{\n    mutate(&a.leaf.text)\n    i += 1\n  }}\n}}\n"
+        );
+        assert_eq!(count(&local_unrelated), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithManyFunctionsAndCalls_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("final class Worker {\n  var text = \"\"\n");
+        for i in 0..300 {
+            let _ = writeln!(source, "  func step{i}() {{ step{}() }}", i + 1);
+        }
+        source.push_str("  func step300() { print(1) }\n");
+        for i in 0..200 {
+            let _ = writeln!(
+                source,
+                "  func run{i}() {{\n    var i = 0\n    while i < text.count {{\n      step0()\n      i += 1\n    }}\n  }}"
+            );
+        }
+        source.push_str("}\n");
+        let started = std::time::Instant::now();
+        assert_eq!(count(&source), 200);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
     }
 }
