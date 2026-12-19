@@ -1109,7 +1109,7 @@ const HEADER_TYPE_START: u32 = u32::MAX;
 
 const RECORDED_MODIFIERS: [&str; 2] = ["final", "nonisolated"];
 
-const WATCHED_MEMBERS: [&str; 6] = ["addObserver", "removeObserver", "nan", "aspectRatio", "enumerated", "!"];
+const WATCHED_MEMBERS: [&str; 7] = ["addObserver", "removeObserver", "nan", "aspectRatio", "enumerated", "!", "+"];
 
 const WATCHED_FUNCTIONS: [&str; 5] = ["addObserver", "removeObserver", "aspectRatio", "enumerated", "!"];
 

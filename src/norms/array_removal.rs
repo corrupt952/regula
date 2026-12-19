@@ -1,9 +1,8 @@
 use super::control_flow::statements;
 use super::nodes::{node_range, node_text};
-use super::references::reference;
+use super::references::{declared_elsewhere, reference};
 use super::safety::inside_loop_in_same_scope;
 use super::strings;
-use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
 
@@ -55,7 +54,7 @@ impl Norm for ArrayRemoveFirstInLoop {
                     "`{method}` at the front of an `Array` moves every element; inside a loop it makes the loop O(n^2). Walk an index, reverse the array once and take from the end, or use a `Deque`."
                 ),
             );
-            reporter.unless(Query::DeclaresType(nominal.to_string()));
+            reporter.unless(declared_elsewhere(nominal));
         }
         Ok(())
     }
@@ -134,10 +133,33 @@ fn loop_outlives(file: &SourceFile, call: usize, declared_at: usize) -> bool {
     })
 }
 
+fn exits_the_loop(file: &SourceFile, exit: usize) -> bool {
+    let syntax = &file.syntax;
+    let kind = syntax.kind(exit);
+    if kind == NodeKind::ThrowStmt {
+        return true;
+    }
+    if kind == NodeKind::BreakStmt && file.code_of(exit).len() > 1 {
+        return true;
+    }
+    for ancestor in syntax.ancestors(exit) {
+        match syntax.kind(ancestor) {
+            NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt => return true,
+            NodeKind::SwitchExpr if kind == NodeKind::BreakStmt => return false,
+            NodeKind::ClosureExpr => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn leaves_the_loop(file: &SourceFile, call: usize) -> bool {
     let syntax = &file.syntax;
     let mut statement = call;
     while let Some(parent) = syntax.parent(statement) {
+        if matches!(syntax.kind(parent), NodeKind::ReturnStmt | NodeKind::ThrowStmt) {
+            return exits_the_loop(file, parent);
+        }
         if matches!(syntax.kind(parent), NodeKind::CodeBlock | NodeKind::SwitchCase | NodeKind::ClosureExpr) {
             let siblings = statements(file, parent);
             return siblings
@@ -146,6 +168,7 @@ fn leaves_the_loop(file: &SourceFile, call: usize) -> bool {
                 .and_then(|at| siblings.get(at + 1))
                 .is_some_and(|&next| {
                     matches!(syntax.kind(next), NodeKind::BreakStmt | NodeKind::ReturnStmt | NodeKind::ThrowStmt)
+                        && exits_the_loop(file, next)
                 });
         }
         statement = parent;
@@ -286,6 +309,18 @@ mod tests {
     }
 
     #[test]
+    fn arrayRemoveFirstInLoop_WithAnOptionalInoutParameter_ReportsNothing() {
+        for annotation in ["Array<Int>?", "Array<Int>!", "ContiguousArray<Int>?", "[Int]?"] {
+            let source =
+                format!("func f(_ q: inout {annotation}) {{\n  while ready {{\n    q.removeFirst()\n  }}\n}}\n");
+
+            assert_eq!(count(&source), 0, "{annotation}");
+        }
+        let plain = "func f(_ q: inout Array<Int>) {\n  while ready {\n    q.removeFirst()\n  }\n}\n";
+        assert_eq!(count(plain), 1);
+    }
+
+    #[test]
     fn arrayRemoveFirstInLoop_WithAnExitDirectlyAfter_ReportsNothing() {
         for exit in ["break", "return", "return nil", "throw Failure()", "break outer"] {
             let source = format!(
@@ -296,7 +331,26 @@ mod tests {
         let guarded = "func f(_ q: inout [Int]) {\n  while ready {\n    if done {\n      q.removeFirst()\n      return\n    }\n  }\n}\n";
         assert_eq!(count(guarded), 0);
         let switched = "func f(_ q: inout [Int]) {\n  while ready {\n    switch n {\n    case 1:\n      q.removeFirst()\n      break\n    default: break\n    }\n  }\n}\n";
-        assert_eq!(count(switched), 0);
+        assert_eq!(count(switched), 1);
+        let labeled_switch = "func f(_ q: inout [Int]) {\n  outer: while ready {\n    switch n {\n    case 1:\n      q.removeFirst()\n      break outer\n    default: break\n    }\n  }\n}\n";
+        assert_eq!(count(labeled_switch), 0);
+        let returned_from_switch = "func f(_ q: inout [Int]) {\n  while ready {\n    switch n {\n    case 1:\n      q.removeFirst()\n      return\n    default: break\n    }\n  }\n}\n";
+        assert_eq!(count(returned_from_switch), 0);
+        let in_closure_loop =
+            "func f(_ q: inout [Int], _ xs: [Int]) {\n  xs.forEach { _ in\n    q.removeFirst()\n    return\n  }\n}\n";
+        assert_eq!(count(in_closure_loop), 1);
+        let closure_in_loop_with_throw = "func f(_ q: inout [Int], _ xs: [Int]) throws {\n  xs.forEach { _ in\n    q.removeFirst()\n    throw Failure()\n  }\n}\n";
+        assert_eq!(count(closure_in_loop_with_throw), 0);
+        let loop_inside_closure = "func f(_ q: inout [Int]) {\n  run {\n    while ready {\n      q.removeFirst()\n      return\n    }\n  }\n}\n";
+        assert_eq!(count(loop_inside_closure), 0);
+        let in_return_value = "func f(_ queue: inout [Int]) -> Int? {\n  while !queue.isEmpty {\n    return queue.removeFirst()\n  }\n  return nil\n}\n";
+        assert_eq!(count(in_return_value), 0);
+        let in_throw_value =
+            "func f(_ q: inout [Int]) throws {\n  while ready {\n    throw Failure(q.removeFirst())\n  }\n}\n";
+        assert_eq!(count(in_throw_value), 0);
+        let in_closure_return_value =
+            "func f(_ q: inout [Int], _ xs: [Int]) {\n  xs.forEach { _ in\n    return q.removeFirst()\n  }\n}\n";
+        assert_eq!(count(in_closure_return_value), 1);
         let after_other =
             "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    use(q)\n    return\n  }\n}\n";
         assert_eq!(count(after_other), 1);

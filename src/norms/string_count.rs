@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::nodes::{code_in, node_range, node_text};
-use super::references::reference;
+use super::references::{declared_elsewhere, reference};
 use super::safety::{inside_loop_in_same_scope, is_iterated_sequence};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
-use crate::syntax::{DeclKind, NodeKind, SourceFile};
+use crate::syntax::{Context, DeclKind, NodeKind, SourceFile};
 
 const MUTATING: &[&str] = &[
     "append",
@@ -20,6 +20,9 @@ const MUTATING: &[&str] = &[
     "reserveCapacity",
     "write",
     "popLast",
+    "popFirst",
+    "trimPrefix",
+    "replace",
     "makeContiguousUTF8",
 ];
 
@@ -38,6 +41,7 @@ impl Norm for StringCountInLoop {
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
         let mut changed: HashMap<(usize, &str), bool> = HashMap::new();
+        let mut unseen: HashMap<usize, Vec<&str>> = HashMap::new();
         for access in syntax.of_kind(NodeKind::MemberAccessExpr) {
             let parts = syntax.children(access);
             let Some(receiver) = parts.first().filter(|_| parts.len() == 1) else { continue };
@@ -69,7 +73,16 @@ impl Norm for StringCountInLoop {
                 end,
                 "`String.count` walks every character; reading it on each pass is O(n) each time. Read it once before the loop.",
             );
-            reporter.unless(Query::DeclaresType(nominal.to_string()));
+            reporter.unless(declared_elsewhere(nominal));
+            if shared_state(file, receiver) {
+                let owner = owning_type(file, start);
+                for &callee in unseen.entry(inner).or_insert_with(|| unseen_calls(file, loop_range)).iter() {
+                    reporter.unless(Query::Global(callee.to_string()));
+                    if let Some(owner) = owner {
+                        reporter.unless(Query::HasMember(owner.to_string(), callee.to_string()));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -148,18 +161,27 @@ fn compared_with_zero(file: &SourceFile, count: usize) -> bool {
 fn changes(file: &SourceFile, (start, end): (usize, usize), name: &str) -> bool {
     let code = code_in(file, start, end);
     let text = |at: usize| code.get(at).map(|&token| file.token_text(token));
-    let words: Vec<&str> = name.rsplit('.').take(1).collect();
+    let mut parts = name.rsplit('.').map(str::trim);
+    let word = parts.next().unwrap_or(name);
+    let qualifier = parts.next();
     (0..code.len()).any(|at| {
-        if !words.iter().enumerate().all(|(offset, word)| {
-            text(at + 2 * offset) == Some(word) && (offset == 0 || text(at + 2 * offset - 1) == Some("."))
-        }) {
+        if text(at) != Some(word) {
             return false;
         }
-        let after = at + 2 * (words.len() - 1);
-        let operator = text(after + 1).unwrap_or_default();
+        let dotted = at >= 2 && text(at - 1) == Some(".");
+        let first = if dotted { at - 2 } else { at };
+        let same = if dotted {
+            text(at - 2) == qualifier || (qualifier.is_none() && text(at - 2) == Some("self"))
+        } else {
+            qualifier.is_none() || qualifier == Some("self")
+        };
+        if !same {
+            return false;
+        }
+        let operator = text(at + 1).unwrap_or_default();
         let assigned = operator.ends_with('=') && !matches!(operator, "==" | "!=" | "<=" | ">=" | "===" | "!==");
-        let mutated = operator == "." && text(after + 2).is_some_and(|method| MUTATING.contains(&method));
-        let borrowed = at > 0 && text(at - 1) == Some("&");
+        let mutated = operator == "." && text(at + 2).is_some_and(|method| MUTATING.contains(&method));
+        let borrowed = first > 0 && text(first - 1) == Some("&");
         assigned || mutated || borrowed
     })
 }
@@ -187,6 +209,63 @@ fn changed_by_calls(file: &SourceFile, region: (usize, usize), name: &str) -> bo
         }
     }
     false
+}
+
+fn shared_state(file: &SourceFile, receiver: usize) -> bool {
+    let syntax = &file.syntax;
+    if syntax.kind(receiver) != NodeKind::DeclReferenceExpr {
+        return true;
+    }
+    let name = node_text(file, receiver).trim();
+    if file.bindings().parameter_of(name, node_range(file, receiver).0).is_some() {
+        return false;
+    }
+    file.bindings()
+        .declared_by(name, node_range(file, receiver).0)
+        .is_none_or(|declared| matches!(file.decls[declared].context, Context::TypeBody | Context::File))
+}
+
+fn owning_type(file: &SourceFile, at: usize) -> Option<&str> {
+    let mut current =
+        super::lint::enclosing_decl(file, at).and_then(|decl| file.decls.iter().position(|d| std::ptr::eq(d, decl)));
+    while let Some(index) = current {
+        let decl = &file.decls[index];
+        if matches!(
+            decl.kind,
+            DeclKind::Class | DeclKind::Struct | DeclKind::Enum | DeclKind::Actor | DeclKind::Extension
+        ) {
+            return decl.name.as_deref();
+        }
+        current = decl.parent;
+    }
+    None
+}
+
+fn unseen_calls(file: &SourceFile, region: (usize, usize)) -> Vec<&str> {
+    let mut pending = called_in(file, region);
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut unseen = Vec::new();
+    while let Some(callee) = pending.pop() {
+        if !seen.insert(callee) {
+            continue;
+        }
+        let mut declared = false;
+        for decl in file.decls.iter().filter(|decl| decl.name.as_deref() == Some(callee)) {
+            declared = true;
+            let source = match decl.kind {
+                DeclKind::Func => decl.body,
+                DeclKind::Var | DeclKind::Let => decl.value,
+                _ => None,
+            };
+            if let Some((open, close)) = source {
+                pending.extend(called_in(file, (file.tokens[open].start(), file.tokens[close].end())));
+            }
+        }
+        if !declared {
+            unseen.push(callee);
+        }
+    }
+    unseen
 }
 
 fn called_in(file: &SourceFile, (start, end): (usize, usize)) -> Vec<&str> {
@@ -304,6 +383,55 @@ mod tests {
             "final class A {\n  var buffer = \"\"\n  func run() { while buffer.count < 10 { unknown() } }\n}",
         ] {
             assert_eq!(count(source), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithTheSubstringChangedByAPop_ReportsNothing() {
+        for body in [
+            "_ = s.popFirst()",
+            "_ = s.popLast()",
+            "s.trimPrefix(\"a\")",
+            "s.removeFirst()",
+            "s.replace(\"a\", with: \"b\")",
+        ] {
+            let source = format!("func f(_ s: inout Substring) {{\n  while s.count > 1 {{\n    {body}\n  }}\n}}\n");
+
+            assert_eq!(count(&source), 0, "{body}");
+        }
+        let untouched = "func f(_ s: inout Substring) {\n  while s.count > 1 {\n    use(s.first)\n  }\n}\n";
+        assert_eq!(count(untouched), 1);
+    }
+
+    #[test]
+    fn stringCountInLoop_WithAnotherReceiverChangedUnderTheSameName_StillReports() {
+        for body in [
+            "other.text.append(\"x\")",
+            "other.text += \"x\"",
+            "other.text = \"x\"",
+            "use(&other.text)",
+            "a.b.text.removeAll()",
+        ] {
+            let source = format!(
+                "func f(_ text: String, _ other: Box, _ a: Box) {{\n  var i = 0\n  while i < text.count {{\n    {body}\n    i += 1\n  }}\n}}\n"
+            );
+
+            assert_eq!(reported(&source).len(), 1, "{body}");
+        }
+    }
+
+    #[test]
+    fn stringCountInLoop_WithTheQualifiedReceiverChanged_ReportsNothing() {
+        for (receiver, body) in [
+            ("self.text", "text.append(\"x\")"),
+            ("text", "self.text.append(\"x\")"),
+            ("self.text", "self.text += \"x\""),
+        ] {
+            let source = format!(
+                "final class A {{\n  var text = \"\"\n  func f(_ other: Box) {{\n    var i = 0\n    while i < {receiver}.count {{\n      {body}\n      i += 1\n    }}\n  }}\n}}\n"
+            );
+
+            assert_eq!(count(&source), 0, "{receiver}: {body}");
         }
     }
 

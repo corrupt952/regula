@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::control_flow::statements;
 use super::nodes::{code_slice, node_code, node_range, node_text};
-use super::references::{annotation, reference};
+use super::references::{annotation, constructed_collection, declared_elsewhere, reference};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Examples, Norm, Options, Reporter};
@@ -139,12 +139,16 @@ struct Found {
     start: usize,
     end: usize,
     message: String,
+    concatenates: bool,
 }
 
 fn report(file: &SourceFile, reporter: &mut Reporter, found: &Found) {
     let _ = file;
     reporter.report(found.start, found.end, found.message.clone());
-    reporter.unless(Query::DeclaresType("Dictionary".to_string()));
+    reporter.unless(declared_elsewhere("Dictionary"));
+    if found.concatenates {
+        reporter.unless(Query::Either(Box::new(Query::Global("+".to_string())), Box::new(Query::DeclaresMember("+"))));
+    }
 }
 
 fn subscript(file: &SourceFile, node: usize) -> Option<(usize, usize)> {
@@ -219,7 +223,7 @@ fn known_dictionary(file: &SourceFile, base: usize, need_value_type: bool) -> bo
     reference(file, base).is_some_and(|(nominal, _)| nominal == "Dictionary")
         && match annotation(file, base) {
             Some(declared) => value_semantic_value(declared),
-            None => !need_value_type,
+            None => constructed_collection(file, base).map_or(!need_value_type, value_semantic_value),
         }
 }
 
@@ -366,6 +370,7 @@ fn binding<'a>(
         message: format!(
             "Mutate `{name}` in place through `{suggestion}`; reading the value into a variable and writing it back copies the whole value on every update."
         ),
+        concatenates: false,
     })
 }
 
@@ -392,6 +397,7 @@ fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
             node_text(file, key).trim(),
             node_text(file, default).trim()
         ),
+        concatenates: true,
     })
 }
 
@@ -480,6 +486,40 @@ mod tests {
                 assert_eq!(reported, 0, "{header} {shape}");
             }
         }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAConstructedDictionaryOfValues_ReportsEachBangShape() {
+        for (declaration, expected) in [
+            ("var d = [String: [Int]]()", 1),
+            ("var d = [String: String]()", 1),
+            ("var d = Dictionary<String, [Int]>()", 0),
+            ("var d = [String: Box]()", 0),
+            ("var d = [String: [Int]?]()", 0),
+            ("var d = [String: Int]()", 0),
+        ] {
+            for shape in [
+                "  var v = d[k]!\n  v.append(1)\n  d[k] = v",
+                "  if var v = d[k] {\n    v.append(1)\n    d[k] = v\n  }",
+            ] {
+                let source = format!("func f(_ k: String) {{\n  {declaration}\n{shape}\n}}\n");
+
+                assert_eq!(findings(&source).len(), expected, "{declaration} {shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithAConstructedDictionaryReassigned_ReportsExactMessage() {
+        let source =
+            "func f(_ k: String) {\n  var d = [String: [Int]]()\n  var v = d[k]!\n  v.append(1)\n  d[k] = v\n}\n";
+
+        assert_eq!(
+            findings(source),
+            [
+                "Mutate `v` in place through `d[k]!`; reading the value into a variable and writing it back copies the whole value on every update."
+            ]
+        );
     }
 
     #[test]

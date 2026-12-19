@@ -16,6 +16,11 @@ pub(super) fn reference(file: &SourceFile, node: usize) -> Option<(&str, usize)>
     (!declares_type(file, nominal)).then_some((nominal, declared_at))
 }
 
+pub(super) fn declared_elsewhere(name: &str) -> crate::module::Query {
+    use crate::module::Query;
+    Query::Either(Box::new(Query::DeclaresType(name.to_string())), Box::new(Query::Global(name.to_string())))
+}
+
 pub(super) fn annotation(file: &SourceFile, node: usize) -> Option<&str> {
     match origin(file, node)?.0 {
         Origin::Parameter(parameter) => Some(parameter_annotation(file, parameter)?.1),
@@ -24,6 +29,16 @@ pub(super) fn annotation(file: &SourceFile, node: usize) -> Option<&str> {
             Some(node_text(file, annotation).trim())
         }
     }
+}
+
+pub(super) fn constructed_collection(file: &SourceFile, node: usize) -> Option<&str> {
+    let Origin::Declared(declared, name) = origin(file, node)?.0 else { return None };
+    let bound = Types::bound_named(file, declared, name)?;
+    let call = bound.value.filter(|_| bound.annotation.is_none())?;
+    let syntax = &file.syntax;
+    (syntax.kind(call) == NodeKind::FunctionCallExpr).then_some(())?;
+    let callee = syntax.children(call).first()?;
+    (syntax.kind(callee) == NodeKind::CollectionExpr).then(|| node_text(file, callee).trim())
 }
 
 fn origin(file: &SourceFile, node: usize) -> Option<(Origin<'_>, usize)> {
@@ -43,12 +58,33 @@ fn origin(file: &SourceFile, node: usize) -> Option<(Origin<'_>, usize)> {
         NodeKind::MemberAccessExpr => {
             #[expect(clippy::disallowed_methods, reason = "`self.` is Swift's member access on self")]
             let name = node_text(file, node).trim().strip_prefix("self.")?.trim();
-            let declared = bindings.declared_by(name, at)?;
-            (file.decls[declared].context == Context::TypeBody).then_some(())?;
+            let declared = match bindings.declared_by(name, at) {
+                Some(declared) if file.decls[declared].context == Context::TypeBody => declared,
+                _ => property_of_enclosing_type(file, name, at)?,
+            };
             Some((Origin::Declared(declared, name), 0))
         }
         _ => None,
     }
+}
+
+fn property_of_enclosing_type(file: &SourceFile, name: &str, at: usize) -> Option<usize> {
+    let mut owner = super::lint::enclosing_decl(file, at)
+        .and_then(|decl| file.decls.iter().position(|candidate| std::ptr::eq(candidate, decl)));
+    while let Some(index) = owner {
+        let decl = &file.decls[index];
+        if decl.kind.is_type() || decl.kind == DeclKind::Extension {
+            break;
+        }
+        owner = decl.parent;
+    }
+    let owner = owner?;
+    file.decls.iter().position(|decl| {
+        decl.context == Context::TypeBody
+            && decl.kind.is_property()
+            && decl.name.as_deref() == Some(name)
+            && decl.parent == Some(owner)
+    })
 }
 
 fn declared_type<'a>(file: &'a SourceFile, declared: usize, name: &str) -> Option<&'a str> {
@@ -82,7 +118,7 @@ fn parameter_annotation(file: &SourceFile, parameter: usize) -> Option<(bool, &s
 )]
 fn inout_nominal(file: &SourceFile, parameter: usize) -> Option<&str> {
     let (inout, annotation) = parameter_annotation(file, parameter)?;
-    if !inout {
+    if !inout || annotation.ends_with(['?', '!']) {
         return None;
     }
     if let Some(inner) = annotation.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {

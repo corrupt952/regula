@@ -227,6 +227,100 @@ fn stdlibNorms_WithAPlusOperatorDeclaredInAnotherFile_ConcatenationReportsNothin
 }
 
 #[test]
+fn stdlibNorms_WithAPlusOperatorInATypeExtensionInAnotherFile_ConcatenationReportsNothing() {
+    let project = Project::new("operator-member", "", "var text = \"\"\nfunc f() {\n  text = text + 1\n}\n");
+    project.write("Plus.swift", "extension String {\n  static func + (lhs: String, rhs: Int) -> String { lhs }\n}\n");
+
+    let text = stdout(&project.run(&["check", "--enable-pending", "--only", "concatenation-reassignment"]));
+
+    assert_eq!(count(&text, "concatenation-reassignment"), 0, "{text}");
+}
+
+#[test]
+fn stdlibNorms_WithoutAPlusOperatorInAnotherFile_ConcatenationStillReports() {
+    let project = Project::new("operator-none", "", "var text = \"\"\nfunc f(_ x: String) {\n  text = text + x\n}\n");
+    project.write("Other.swift", "extension String {\n  static func - (lhs: String, rhs: Int) -> String { lhs }\n}\n");
+
+    let text = stdout(&project.run(&["check", "--enable-pending", "--only", "concatenation-reassignment"]));
+
+    assert_eq!(count(&text, "concatenation-reassignment"), 1, "{text}");
+}
+
+#[test]
+fn stdlibNorms_WithAPlusOperatorInAnotherFile_DictionaryDefaultReportsNothingForConcatenation() {
+    let project = Project::new(
+        "operator-dictionary",
+        "",
+        "func f(_ k: String) {\n  var d = [String: [Int]]()\n  d[k] = (d[k] ?? []) + [1]\n}\n",
+    );
+    let before = stdout(&project.run(&["check", "--enable-pending", "--only", "dictionary-default-subscript"]));
+    project.write("Op.swift", "func + (a: [Int], b: Int) -> [Int] { a }\n");
+
+    let after = stdout(&project.run(&["check", "--enable-pending", "--only", "dictionary-default-subscript"]));
+
+    assert_eq!(count(&before, "dictionary-default-subscript"), 1, "{before}");
+    assert_eq!(count(&after, "dictionary-default-subscript"), 0, "{after}");
+}
+
+#[test]
+fn stdlibNorms_WithATypealiasOfTheSameNameInAnotherFile_ReportNothing() {
+    let project = Project::new(
+        "alias",
+        "",
+        "func f(_ q: inout Array) {\n  while ready { q.removeFirst() }\n}\nfunc g(_ q: inout [Int]) {\n  while ready { q.removeFirst() }\n}\n",
+    );
+    project.write("Alias.swift", "typealias Array = Deque<Int>\n");
+
+    let text = stdout(&project.run(&["check", "--enable-pending", "--only", "array-remove-first-in-loop"]));
+
+    assert_eq!(count(&text, "array-remove-first-in-loop"), 0, "{text}");
+}
+
+#[test]
+fn stdlibNorms_WithAMethodThatChangesTheStringInAnotherFile_StringCountReportsNothing() {
+    let source = "final class Buffer {\n  var text = \"\"\n  func run() {\n    while text.count < 10 {\n      fill()\n    }\n  }\n}\n";
+    let project = Project::new("fill", "", source);
+    let before = stdout(&project.run(&["check", "--enable-pending", "--only", "string-count-in-loop"]));
+    project.write("Ext.swift", "extension Buffer {\n  func fill() { text.append(\"x\") }\n}\n");
+    project.write("Free.swift", "func unrelated() {}\n");
+
+    let after = stdout(&project.run(&["check", "--enable-pending", "--only", "string-count-in-loop"]));
+
+    assert_eq!(count(&before, "string-count-in-loop"), 1, "{before}");
+    assert_eq!(count(&after, "string-count-in-loop"), 0, "{after}");
+}
+
+#[test]
+fn stdlibNorms_WithAGlobalFunctionInAnotherFile_StringCountOfAGlobalReportsNothing() {
+    let project = Project::new(
+        "global-fill",
+        "",
+        "var text = \"\"\nfunc run() {\n  while text.count < 10 {\n    fill()\n  }\n}\n",
+    );
+    let before = stdout(&project.run(&["check", "--enable-pending", "--only", "string-count-in-loop"]));
+    project.write("Fill.swift", "func fill() { text.append(\"x\") }\n");
+
+    let after = stdout(&project.run(&["check", "--enable-pending", "--only", "string-count-in-loop"]));
+
+    assert_eq!(count(&before, "string-count-in-loop"), 1, "{before}");
+    assert_eq!(count(&after, "string-count-in-loop"), 0, "{after}");
+}
+
+#[test]
+fn stdlibNorms_WithAFunctionInAnotherFileAndALocalString_StringCountStillReports() {
+    let project = Project::new(
+        "local-string",
+        "",
+        "func run(_ line: String) {\n  var i = 0\n  while i < line.count {\n    fill()\n    i += 1\n  }\n}\n",
+    );
+    project.write("Fill.swift", "func fill() {}\n");
+
+    let text = stdout(&project.run(&["check", "--enable-pending", "--only", "string-count-in-loop"]));
+
+    assert_eq!(count(&text, "string-count-in-loop"), 1, "{text}");
+}
+
+#[test]
 fn stdlibNorms_WithATypeOfTheSameNameInAnotherFile_ReportNothing() {
     let project = Project::new(
         "shadow",

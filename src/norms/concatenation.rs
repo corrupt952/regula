@@ -1,6 +1,6 @@
 use super::control_flow::has_comment_between;
 use super::nodes::{node_code, node_range, node_text};
-use super::references::reference;
+use super::references::{declared_elsewhere, reference};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
@@ -15,6 +15,9 @@ impl Norm for ConcatenationReassignment {
         id: "concatenation-reassignment",
         group: Safety,
         description: "Append with `a += b` instead of `a = a + b` for a `String` or an array, which builds a second copy of `a` on every assignment",
+        known_problems: &[
+            "An array, `ArraySlice`, `ContiguousArray` or `Data` is checked only when it is declared at file scope or as a property; a local array or an `inout` parameter is not reported.",
+        ],
         references: &["https://github.com/swiftlang/swift/blob/main/stdlib/public/core/RangeReplaceableCollection.swift"],
         autocorrect: Safe,
     }
@@ -62,7 +65,7 @@ impl Norm for ConcatenationReassignment {
             }
             reporter.unless(Query::Either(
                 Box::new(Query::Either(Box::new(Query::Global("+".to_string())), Box::new(Query::DeclaresMember("+")))),
-                Box::new(Query::DeclaresType(nominal.to_string())),
+                Box::new(declared_elsewhere(nominal)),
             ));
         }
         Ok(())
@@ -190,7 +193,7 @@ mod tests {
             "final class A {\n  var log = \"\"\n  func f(_ other: Int) {\n    self.log = self.log + \"x\"\n  }\n}";
         assert_eq!(findings(member).0, 1);
         let local = "final class A {\n  var log = \"\"\n  func f() {\n    var log = 0\n    self.log = self.log + \"x\"\n    log = log + 1\n  }\n}";
-        assert_eq!(findings(local).0, 0);
+        assert_eq!(findings(local).0, 1);
         let other = "final class A {\n  var log = \"\"\n  func f(_ b: A) {\n    b.log = b.log + \"x\"\n  }\n}";
         assert_eq!(findings(other).0, 0);
     }
@@ -269,6 +272,29 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPropertyHiddenByALocalOfTheSameName_ReportsTheSelfWrite() {
+        let source = "final class A {\n  var log = \"\"\n  func f() {\n    var log = 0\n    self.log = self.log + \"x\"\n  }\n}\n";
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(ConcatenationReassignment.id(), crate::norm::Severity::Warning);
+
+        ConcatenationReassignment.check(&file, &Options::default(), &mut reporter).unwrap();
+
+        assert_eq!(reporter.findings.len(), 1);
+        assert_eq!(&source[reporter.findings[0].start..reporter.findings[0].end], "self.log = self.log + \"x\"");
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPropertyOfAnotherTypeHiddenByALocal_ReportsNothing() {
+        let source = "final class A {\n  var log = 0\n}\nfinal class B {\n  var log = \"\"\n}\nextension A {\n  func f() {\n    var log = \"\"\n    self.log = self.log + \"x\"\n  }\n}\n";
+        let file = SourceFile::parse("A.swift", source.to_string());
+        let mut reporter = Reporter::new(ConcatenationReassignment.id(), crate::norm::Severity::Warning);
+
+        ConcatenationReassignment.check(&file, &Options::default(), &mut reporter).unwrap();
+
+        assert!(reporter.findings.is_empty());
     }
 
     #[test]
