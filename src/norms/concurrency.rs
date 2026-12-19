@@ -1046,7 +1046,7 @@ fn annotated_async(file: &SourceFile, closure: usize) -> bool {
 fn cancellation_operation(file: &SourceFile, call: usize, argument: &Argument<'_>) -> Option<Vec<Query>> {
     let operation = match argument {
         Argument::Labeled(label) => *label == "operation",
-        Argument::Trailing => labeled_closure(file, call, "operation").is_none(),
+        Argument::Trailing => !labeled_argument(file, call, "operation"),
         _ => false,
     };
     if operation { named_function(file, call, "withTaskCancellationHandler") } else { None }
@@ -1197,6 +1197,17 @@ fn closure_argument(file: &SourceFile, call: usize, label: &str) -> Option<usize
     let syntax = &file.syntax;
     let trailing = syntax.children(call).iter().skip(1).find(|&part| syntax.kind(part) == NodeKind::ClosureExpr);
     trailing.or_else(|| labeled_closure(file, call, label))
+}
+
+fn labeled_argument(file: &SourceFile, call: usize, label: &str) -> bool {
+    let syntax = &file.syntax;
+    let Some(list) = syntax.children(call).iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList) else {
+        return false;
+    };
+    syntax
+        .children(list)
+        .into_iter()
+        .any(|argument| code_slice(file, argument).first().map(|&token| file.code_text(token)) == Some(label))
 }
 
 fn labeled_closure(file: &SourceFile, call: usize, label: &str) -> Option<usize> {
@@ -2305,6 +2316,15 @@ mod tests {
                 bridge_at(source, "done", "done.wait(timeout: .distantFuture)"),
             ]
         );
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithAFunctionReferenceAsTheOperation_LeavesTheTrailingClosureAlone() {
+        let sync = "func read(_ queue: DispatchQueue, _ work: () async -> Void) {\n  withTaskCancellationHandler(operation: work) {\n    queue.sync { cleanup() }\n  }\n}\n";
+        let literal = "func read(_ queue: DispatchQueue) {\n  withTaskCancellationHandler {\n    queue.sync { work() }\n  } onCancel: {}\n}\n";
+
+        assert_eq!(sync_in(&[sync]), Found::new());
+        assert_eq!(sync_in(&[literal]), [sync_at(literal, "queue.sync { work() }")]);
     }
 
     #[test]
