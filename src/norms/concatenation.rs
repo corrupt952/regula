@@ -227,6 +227,18 @@ mod tests {
     }
 
     #[test]
+    fn concatenationReassignment_WithTheSamePropertyNameOnAnotherType_FollowsTheReceiversType() {
+        let declarations = "final class Computed {\n  var text: String { get { \"\" } set {} }\n}\nfinal class Stored {\n  var text: String = \"\"\n}\n";
+        let computed = "extension Computed {\n  func add(_ line: String) {\n    text = text + line\n  }\n}\n";
+        let stored = "extension Stored {\n  func add(_ line: String) {\n    text = text + line\n  }\n}\n";
+        let both = format!("{computed}{stored}");
+
+        assert_eq!(crate::module::settled(ConcatenationReassignment, &[&both, declarations])[0].len(), 1);
+        assert_eq!(crate::module::settled(ConcatenationReassignment, &[computed, declarations])[0].len(), 0);
+        assert_eq!(crate::module::settled(ConcatenationReassignment, &[stored, declarations])[0].len(), 1);
+    }
+
+    #[test]
     fn concatenationReassignment_WithAGenericParameterNamedLikeTheType_ReportsNothing() {
         for source in [
             "func f<String: Joinable>(_ s: inout String, _ x: String) {\n  s = s + x\n}",
