@@ -1,6 +1,8 @@
 use super::control_flow::has_comment_between;
 use super::nodes::{node_code, node_range, node_text};
-use super::references::{Resolved, declared_elsewhere, declared_elsewhere_any, plus_overloaded_here, resolve};
+use super::references::{
+    Resolved, declaration, declared_elsewhere, declared_elsewhere_any, plus_overloaded_here, resolve,
+};
 use super::strings;
 use crate::module::Query;
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
@@ -55,7 +57,7 @@ impl Norm for ConcatenationReassignment {
                 }
                 _ => continue,
             };
-            if plus_overloaded_here(file, nominal) {
+            if plus_overloaded_here(file, nominal) || !appends_in_place(file, target) {
                 continue;
             }
             let (start, target_end) = node_range(file, target);
@@ -103,6 +105,9 @@ impl Norm for ConcatenationReassignment {
                 "final class A {\n  var items: [Int] = []\n  func add(_ other: [Int]) {\n    var items = 0\n    self.items += other\n    items = items + 1\n  }\n}",
                 "final class A {\n  var count = 0\n  func add() {\n    self.count = self.count + 1\n  }\n}",
                 "final class A {\n  var title: String?\n  func add() {\n    self.title = self.title + \"x\"\n  }\n}",
+                "final class Log {\n  private var storage = \"\"\n  var text: String {\n    get { storage }\n    set { storage = newValue }\n  }\n  func add(_ line: String) {\n    text = text + line\n  }\n}",
+                "final class Feed {\n  var items: [Int] = [] {\n    willSet { print(newValue.count) }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+                "import SwiftUI\nstruct Editor: View {\n  @State private var text = \"\"\n  var body: some View {\n    Button(\"Add\") { text = text + \"x\" }\n  }\n}",
                 "struct String {}\nvar s = String()\ns = s + s",
                 "var s = \"abc\"\nlet note = \"s = s + x\"",
             ]),
@@ -137,6 +142,40 @@ impl Norm for ConcatenationReassignment {
     }
 }
 
+const PLAIN_ATTRIBUTES: &[&str] = &[
+    "@objc",
+    "@nonobjc",
+    "@available",
+    "@MainActor",
+    "@IBOutlet",
+    "@IBInspectable",
+    "@NSManaged",
+    "@usableFromInline",
+    "@inlinable",
+    "@preconcurrency",
+    "@_spi",
+];
+
+fn appends_in_place(file: &SourceFile, target: usize) -> bool {
+    let Some(declared) = declaration(file, target) else { return true };
+    let decl = &file.decls[declared];
+    if decl.computed || decl.attributes.iter().any(|attribute| !PLAIN_ATTRIBUTES.contains(&attribute.name.as_str())) {
+        return false;
+    }
+    let mut observes = false;
+    let mut did_set = false;
+    let mut reads_old_value = false;
+    for token in file.code_between(decl.first, decl.last) {
+        match file.token_text(token) {
+            "willSet" => observes = true,
+            "didSet" => did_set = true,
+            "oldValue" => reads_old_value = true,
+            _ => {}
+        }
+    }
+    !observes && !(did_set && reads_old_value)
+}
+
 #[cfg(test)]
 #[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
 mod tests {
@@ -158,6 +197,26 @@ mod tests {
             "func f(_ x: String) {\n  var s = String()\n  s = s + x\n}",
             "var a = [Int]()\na = a + [1]",
             "var a = [Int](repeating: 0, count: 3)\na = a + b",
+        ] {
+            assert_eq!(findings(source).0, 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithAPropertyThatCopiesOnAppend_ReportsNothing() {
+        for source in [
+            "final class Log {\n  private var storage = \"\"\n  var text: String {\n    get { storage }\n    set { storage = newValue }\n  }\n  func add(_ line: String) {\n    text = text + line\n  }\n}",
+            "final class Feed {\n  var items: [Int] = [] {\n    willSet {\n      print(newValue.count)\n    }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+            "final class Feed {\n  var items: [Int] = [] {\n    didSet {\n      print(oldValue.count)\n    }\n  }\n  func add(_ more: [Int]) {\n    self.items = self.items + more\n  }\n}",
+            "import SwiftUI\nstruct Editor: View {\n  @State private var text = \"\"\n  var body: some View {\n    Button(\"Add\") {\n      text = text + \"x\"\n    }\n  }\n}",
+            "final class Model: ObservableObject {\n  @Published var log = \"\"\n  func add(_ line: String) {\n    log = log + line\n  }\n}",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
+        for source in [
+            "final class Feed {\n  var items: [Int] = [] {\n    didSet {\n      print(items.count)\n    }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+            "final class Log {\n  @objc var text = \"\"\n  func add(_ line: String) {\n    text = text + line\n  }\n}",
+            "final class Log {\n  var text = \"\"\n  func add(_ line: String) {\n    text = text + line\n  }\n}",
         ] {
             assert_eq!(findings(source).0, 1, "{source}");
         }
@@ -348,7 +407,6 @@ mod tests {
             "actor A {\n  var text = \"\"\n  func f(_ x: String) { text = text + x }\n}",
             "enum E {\n  static var text = \"\"\n  static func f(_ x: String) { text = text + x }\n}",
             "final class A {\n  private(set) var text = \"\"\n  func f(_ x: String) { text = text + x }\n}",
-            "final class A {\n  @Published var text = \"\"\n  func f(_ x: String) { text = text + x }\n}",
             "final class A {\n  var text = \"\" {\n    didSet { use(text) }\n  }\n  func f(_ x: String) { text = text + x }\n}",
             "final class A {\n  var chunks = [Int]()\n  func f(_ x: [Int]) { chunks = chunks + x }\n}",
             "final class A {\n  var chunks: Array<Int> = []\n  func f(_ x: [Int]) { chunks = chunks + x }\n}",
