@@ -1401,7 +1401,7 @@ fn settle(
         });
         let kept = |pending: &&Pending| {
             let before = crate::sdk::gaps();
-            let kept = index.keeps(&pending.check, slot);
+            let kept = index.keeps(&pending.check, pending.name(&names), slot);
             if !kept && crate::sdk::gaps() != before {
                 crate::sdk::record_unjudged(pending.norm(&shapes), 1);
             }

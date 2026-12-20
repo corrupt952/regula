@@ -359,10 +359,10 @@ fn keeps_WithAShadowedBoolInOneTarget_SuppressesTheSharedFinding() {
     index.place_files(Vec::new(), assigned);
     let check = Check::BoolName(None);
 
-    assert!(!index.keeps(&check, 0));
-    assert!(index.keeps(&check, 1));
-    assert!(!index.keeps(&check, 2));
-    assert!(index.keeps(&check, 3));
+    assert!(!index.keeps(&check, "flag", 0));
+    assert!(index.keeps(&check, "flag", 1));
+    assert!(!index.keeps(&check, "flag", 2));
+    assert!(index.keeps(&check, "flag", 3));
 }
 
 #[test]
@@ -1425,7 +1425,7 @@ fn closureEffects_WithSendableEscapingOptionalAndAliases_MatchesSwiftSemantics()
 }
 
 #[test]
-fn requiredOutsideTheRun_FollowsClassFirstParentLocalSubProtocolsAndSuperclassesWithoutRecordingGaps() {
+fn protocolWitness_FollowsClassFirstParentLocalSubProtocolsAndSuperclassesWithoutRecordingGaps() {
     let objc = "@protocol NSObject\n@end\n@protocol DragInfo <NSObject>\n@property BOOL animatesToDestination;\n@end\n";
     let mut index = index(&["final class DirectClass: DragInfo {}\n\
          protocol LocalDrag: DragInfo {}\n\
@@ -1434,13 +1434,120 @@ fn requiredOutsideTheRun_FollowsClassFirstParentLocalSubProtocolsAndSuperclasses
          final class DragSub: DragBase {}\n\
          struct UnknownOnly: UnfetchedProto {}\n"]);
     index.read_sdk(Some(std::sync::Arc::new(crate::sdk::Facts::known(&[]).with_objc(objc))));
-    let required = |owner: &str, member: &str| {
-        index.answers(&Query::RequiredOutsideTheRun(owner.to_string(), member.to_string()), 0)
-    };
+    let required =
+        |owner: &str, member: &str| index.answers(&Query::ProtocolWitness(owner.to_string(), member.to_string()), 0);
 
     assert!(required("DirectClass", "animatesToDestination"));
     assert!(!required("DirectClass", "customFlag"));
     assert!(required("ViaLocalProto", "animatesToDestination"));
     assert!(required("DragSub", "animatesToDestination"));
     assert!(!required("UnknownOnly", "animatesToDestination"));
+}
+
+#[test]
+fn protocolWitness_ResolvesAliasesExtensionsVisibilityAndGuardsFalseExemptions() {
+    let objc = "\
+@protocol NSObject\n@end\n\
+@protocol DragInfo <NSObject>\n@property BOOL animatesToDestination;\n@end\n\
+@interface NSView : NSObject\n@property BOOL opaque;\n@end\n";
+    let mut index = index(&["protocol P {\n  var loading: Bool { get }\n}\n\
+         protocol Q {\n  var ready: Bool { get }\n}\n\
+         protocol HelperOnly {}\n\
+         extension HelperOnly {\n  var loading: Bool { false }\n}\n\
+         typealias PQ = P & Q\n\
+         typealias LocalAlias = P\n\
+         typealias MyDrag = DragInfo\n\
+         typealias QualifiedDrag = AppKit.DragInfo\n\
+         typealias CycleA = CycleB\n\
+         typealias CycleB = CycleA\n\
+         struct ViaComposition: PQ {}\n\
+         struct ViaAlias: LocalAlias {}\n\
+         final class ViaSdkAlias: MyDrag {}\n\
+         final class ViaQualifiedSdkAlias: QualifiedDrag {}\n\
+         struct ViaCycle: CycleA {}\n\
+         struct HelperAdopter: HelperOnly {}\n\
+         class PlainBase {\n  var loading = false\n}\n\
+         final class PlainSub: PlainBase {}\n\
+         final class SubView: NSView {}\n\
+         struct Plain {}\n\
+         struct EquatableOnly: Equatable {}\n\
+         extension P {}\n\
+         extension DragInfo {}\n"]);
+    index.read_sdk(Some(std::sync::Arc::new(crate::sdk::Facts::known(&["Equatable"]).with_objc(objc))));
+    let witness =
+        |owner: &str, member: &str| index.answers(&Query::ProtocolWitness(owner.to_string(), member.to_string()), 0);
+
+    assert!(witness("ViaComposition", "loading"));
+    assert!(witness("ViaComposition", "ready"));
+    assert!(!witness("ViaComposition", "other"));
+    assert!(witness("ViaAlias", "loading"));
+    assert!(witness("ViaSdkAlias", "animatesToDestination"));
+    assert!(witness("ViaQualifiedSdkAlias", "animatesToDestination"));
+    assert!(!witness("ViaCycle", "loading"));
+    // Protocol extension helpers are NOT protocol requirements.
+    assert!(!witness("HelperAdopter", "loading"));
+    // Non-protocol superclass members and @interface properties are NOT protocol requirements.
+    assert!(!witness("PlainSub", "loading"));
+    assert!(!witness("SubView", "opaque"));
+    // Protocol default implementations in `extension P` and `extension DragInfo`.
+    assert!(witness("P", "loading"));
+    assert!(!witness("P", "extra"));
+    assert!(witness("DragInfo", "animatesToDestination"));
+    assert!(!witness("DragInfo", "customFlag"));
+    // Strict `asks_for_modules` avoids module loading for plain types and non-Bool callees.
+    assert!(!index.asks_for_modules(&Query::ProtocolWitness("Plain".to_string(), "loading".to_string())));
+    assert!(index.asks_for_modules(&Query::ProtocolWitness("ViaAlias".to_string(), "loading".to_string())));
+    assert!(!index.check_asks_for_modules(&Check::BoolMember {
+        callee: Some(name_key("UUID")),
+        owner_path: qualified_key("EquatableOnly"),
+        owner_name: name_key("EquatableOnly"),
+    }));
+}
+
+#[test]
+fn protocolWitness_RespectsMultiTargetVisibility() {
+    let files = [
+        SourceFile::parse("A/P.swift", "protocol P {\n  var flag: Bool { get }\n}\n".to_string()),
+        SourceFile::parse("B/S.swift", "struct Visible: P {\n  var flag = false\n}\n".to_string()),
+        SourceFile::parse("C/S.swift", "struct Hidden: P {\n  var flag = false\n}\n".to_string()),
+    ];
+    let mut index = Index::build(files.iter().map(Declared::of));
+    let mut assigned = FileTargets::with_capacity(3);
+    for target in [1u32, 2, 3] {
+        assigned.push([target]);
+    }
+    index.see(4, [(2, 1)]);
+    index.place_files(vec![Target::default(); 4], assigned);
+
+    assert!(index.answers(&Query::ProtocolWitness("Visible".to_string(), "flag".to_string()), 1));
+    assert!(!index.answers(&Query::ProtocolWitness("Hidden".to_string(), "flag".to_string()), 2));
+}
+
+#[test]
+fn protocolWitness_WithCyclesAndDiamondInheritance_StaysFast() {
+    use std::fmt::Write;
+    let mut source = String::from(
+        "class CycleA: CycleB {}\nclass CycleB: CycleA {}\n\
+         protocol ProtoA: ProtoB {}\nprotocol ProtoB: ProtoA {}\n\
+         typealias AliasA = AliasB\ntypealias AliasB = AliasA\n\
+         struct CycleAdopter: ProtoA, AliasA {}\n",
+    );
+    for level in 0..29 {
+        let next = level + 1;
+        let _ = writeln!(
+            source,
+            "protocol L{level}A: L{next}A, L{next}B {{}}\nprotocol L{level}B: L{next}A, L{next}B {{}}"
+        );
+    }
+    source.push_str("protocol L29A: DragInfo {}\nprotocol L29B: DragInfo {}\nstruct Leaf: L0A, L0B {}\n");
+    let objc = "@protocol NSObject\n@end\n@protocol DragInfo <NSObject>\n@property BOOL animatesToDestination;\n@end\n";
+    let mut index = index(&[&source]);
+    index.read_sdk(Some(std::sync::Arc::new(crate::sdk::Facts::known(&[]).with_objc(objc))));
+
+    let started = std::time::Instant::now();
+    assert!(!index.answers(&Query::ProtocolWitness("CycleA".to_string(), "flag".to_string()), 0));
+    assert!(!index.answers(&Query::ProtocolWitness("CycleAdopter".to_string(), "flag".to_string()), 0));
+    assert!(index.answers(&Query::ProtocolWitness("Leaf".to_string(), "animatesToDestination".to_string()), 0));
+    assert!(!index.answers(&Query::ProtocolWitness("Leaf".to_string(), "missing".to_string()), 0));
+    assert!(started.elapsed().as_secs_f64() < 1.0, "took {:?}", started.elapsed());
 }

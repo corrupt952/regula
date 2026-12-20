@@ -40,6 +40,7 @@ pub(crate) enum Check {
     UnboundDelegateProtocol(u64, u64),
     Delegating(u64, u64, Box<[u64]>),
     BoolName(Option<u64>),
+    BoolMember { callee: Option<u64>, owner_path: u64, owner_name: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +111,7 @@ pub(crate) enum Query {
     KnownAttribute(String),
     MacroAddsMembers(String),
     WrapperTakesWrappedValue(String),
-    RequiredOutsideTheRun(String, String),
+    ProtocolWitness(String, String),
     MacroConforms(String, String),
     ObservableType(String),
     PlainClass(String),

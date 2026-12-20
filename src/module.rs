@@ -873,7 +873,7 @@ struct Scratch {
     calls: Vec<(usize, u64)>,
     refs: Vec<ShapeRef>,
     shape_words: Vec<u64>,
-    aliases: Vec<(u64, u64, u64)>,
+    aliases: Vec<(u64, u64, u64, u64)>,
     optional_aliases: Vec<(u64, u64, u64)>,
     clauses: Vec<(u32, usize)>,
     tested: Vec<u64>,
@@ -1210,7 +1210,7 @@ impl Shapes {
         let sections = [
             scratch.refs.len() * 3,
             scratch.shape_words.len(),
-            scratch.aliases.len() * 3,
+            scratch.aliases.len() * 4,
             scratch.held.len() * 6,
             scratch.obtained.len() * 2,
             scratch.accepts.len() * 2,
@@ -1243,7 +1243,12 @@ impl Shapes {
         cut(&words, 0);
         words.extend_from_slice(&scratch.shape_words);
         cut(&words, 1);
-        words.extend(scratch.aliases.iter().flat_map(|&(alias, target, simple)| [alias, target, simple]));
+        words.extend(
+            scratch
+                .aliases
+                .iter()
+                .flat_map(|&(alias, target, target_simple, simple)| [alias, target, target_simple, simple]),
+        );
         cut(&words, 2);
         words.extend(scratch.held.iter().flatten());
         cut(&words, 3);
@@ -1626,7 +1631,7 @@ pub(crate) fn fold(hash: u64, text: &str) -> u64 {
 pub(crate) fn member_name(decl: &crate::syntax::Decl) -> Option<&str> {
     match decl.kind {
         DeclKind::Init => Some("init"),
-        _ => decl.name.as_deref(),
+        _ => decl.name.as_deref().map(|name| name.trim_matches('`')),
     }
 }
 
@@ -2476,7 +2481,7 @@ impl Declared {
                         && target.split('.').all(|part| part.chars().all(|c| c.is_alphanumeric() || c == '_'))
                     {
                         let simple = decl.name.as_deref().map_or(alias, name_key);
-                        scratch.aliases.push((alias, qualified_key(&target), simple));
+                        scratch.aliases.push((alias, qualified_key(&target), name_key(&target), simple));
                     }
                 }
             }
@@ -3017,7 +3022,7 @@ pub(crate) struct Index {
     shape_words: Vec<u64>,
     aliases: Vec<(u64, u64, u64)>,
     alias_targets: Vec<(u64, u64, u64)>,
-    alias_paths: NameRows<(u32, u64)>,
+    alias_paths: NameRows<(u32, u64, u64)>,
     optional_aliases: Vec<(u64, u64, u64, u32)>,
     nested_optional_aliases: Vec<u64>,
     signatures: Signatures,
@@ -3069,7 +3074,6 @@ enum Witness {
     Any,
     Known,
     Conformance,
-    OutsideConformance,
 }
 
 #[derive(Clone, Copy)]
@@ -3327,10 +3331,6 @@ impl Index {
         for root in roots {
             match mode {
                 Witness::Conformance => pending.extend(self.conformances_of(root, target)),
-                Witness::OutsideConformance => {
-                    pending.extend(self.conformances_of(root, target));
-                    pending.extend_from_slice(graph.superclasses.at(root.0 as usize));
-                }
                 _ => pending.push(Parent::Local(root)),
             }
         }
@@ -3340,23 +3340,21 @@ impl Index {
         while let Some(parent) = pending.pop() {
             match parent {
                 Parent::Local(node) if visited.insert(node) => {
-                    if mode != Witness::OutsideConformance {
-                        let symbol = self.symbols.get(graph.node(node).symbol);
-                        if symbol.kind == TypeKind::Protocol {
-                            let declared = if mode == Witness::Known {
-                                // The effect norms use the written protocol's simple name for this message variant.
-                                symbol.path == symbol.name
-                                    && self.symbol_has_member(graph.node(node).symbol, member_key(symbol.path, member))
-                            } else {
-                                self.node_has_member(node, member, target)
-                            };
-                            if declared {
-                                return true;
-                            }
+                    let symbol = self.symbols.get(graph.node(node).symbol);
+                    if symbol.kind == TypeKind::Protocol {
+                        let declared = if mode == Witness::Known {
+                            // The effect norms use the written protocol's simple name for this message variant.
+                            symbol.path == symbol.name
+                                && self.symbol_has_member(graph.node(node).symbol, member_key(symbol.path, member))
+                        } else {
+                            self.node_has_member(node, member, target)
+                        };
+                        if declared {
+                            return true;
                         }
                     }
                     pending.extend(self.conformances_of(node, target));
-                    if matches!(mode, Witness::Any | Witness::Known | Witness::OutsideConformance) {
+                    if matches!(mode, Witness::Any | Witness::Known) {
                         pending.extend_from_slice(graph.superclasses.at(node.0 as usize));
                     }
                 }
@@ -3367,7 +3365,7 @@ impl Index {
                         wanted,
                         &mut outside,
                         true,
-                        matches!(mode, Witness::Known | Witness::OutsideConformance),
+                        mode == Witness::Known,
                     ) =>
                 {
                     return true;
@@ -3835,9 +3833,9 @@ impl Index {
                     }
                 }));
                 index.shape_words.extend_from_slice(shapes.section(1));
-                for &[alias, target, simple] in shapes.section(2).as_chunks::<3>().0 {
+                for &[alias, target, target_simple, simple] in shapes.section(2).as_chunks::<4>().0 {
                     index.aliases.push((target, alias, simple));
-                    alias_paths.push((alias, (module, target)));
+                    alias_paths.push((alias, (module, target, target_simple)));
                 }
                 held.extend(shapes.section(3).as_chunks::<6>().0.iter().map(|&fact| (flow.len(), fact)));
                 let pairs =
@@ -4220,9 +4218,9 @@ impl Index {
             | Query::WitnessesRequirement(name, _)
             | Query::WitnessesRequirementOf(name, _)
             | Query::RequiresKnown(name, _)
-            | Query::RequiredOutsideTheRun(name, _)
             | Query::ObservableType(name)
             | Query::PlainClass(name) => !self.symbols.matching(TypeRef::written(name)).is_empty(),
+            Query::ProtocolWitness(name, _) => self.owner_may_conform(TypeRef::written(name)),
             Query::ViewStateWrite(owner, member, _) => self.view_members_of(owner, member).next().is_some(),
             Query::LazyRows(..) => false,
             Query::Subclassed(name) | Query::OverriddenBelow(name, _) => {
@@ -4288,9 +4286,123 @@ impl Index {
     pub(crate) fn check_asks_for_modules(&self, check: &Check) -> bool {
         match check {
             Check::BoolName(_) => self.globals.contains_key(&name_key("Bool")),
+            Check::BoolMember { callee, owner_path, owner_name } => {
+                self.globals.contains_key(&name_key("Bool"))
+                    || callee.is_none_or(|key| self.bool_functions.binary_search(&(key & !TAG)).is_ok())
+                        && (callee.is_some_and(|key| self.kinds.contains_key(&key))
+                            || self.owner_may_conform(TypeRef { path: *owner_path, name: *owner_name }))
+            }
             Check::WeakDelegateAlias(..) | Check::UnboundDelegateProtocol(..) => true,
             Check::WeakDelegate(..) | Check::DelegateProtocol(_) | Check::Delegating(..) => false,
         }
+    }
+
+    fn owner_may_conform(&self, reference: TypeRef) -> bool {
+        let mut saw_nominal = false;
+        let mut saw_extension = false;
+        for &id in self.symbols.matching(reference) {
+            let symbol = self.symbols.get(id);
+            if !self.symbols.inherited.at(id.0 as usize).is_empty() || symbol.kind == TypeKind::Protocol {
+                return true;
+            }
+            if symbol.kind == TypeKind::Extension {
+                saw_extension = true;
+            } else {
+                saw_nominal = true;
+            }
+        }
+        saw_extension && !saw_nominal
+    }
+
+    fn witnesses_protocol_requirement(&self, name: TypeRef, member: &str, target: u32) -> bool {
+        let graph = self.inheritance();
+        let mut local_pending = Vec::new();
+        let mut external_pending = Vec::new();
+        let mut visited_local = KeySet::default();
+        let mut visited_aliases = KeySet::default();
+        let mut has_nominal = false;
+
+        for root in self.roots(name, target) {
+            let placed = graph.node(root);
+            let symbol = self.symbols.get(placed.symbol);
+            if symbol.kind != TypeKind::Extension {
+                has_nominal = true;
+            }
+            if symbol.kind == TypeKind::Protocol
+                && self.symbol_has_member(placed.symbol, member_key(symbol.path, member))
+            {
+                return true;
+            }
+            for parent in
+                self.conformances_of(root, target).chain(graph.superclasses.at(root.0 as usize).iter().copied())
+            {
+                match parent {
+                    Parent::Local(node) => local_pending.push(node),
+                    Parent::External(ext) => external_pending.push(ext),
+                }
+            }
+        }
+        if !has_nominal {
+            external_pending.push(name.name);
+        }
+
+        let mut sdk_candidates = Vec::new();
+        loop {
+            while let Some(node) = local_pending.pop() {
+                if !visited_local.insert(node) {
+                    continue;
+                }
+                let placed = graph.node(node);
+                let symbol = self.symbols.get(placed.symbol);
+                if symbol.kind == TypeKind::Protocol
+                    && self.symbol_has_member(placed.symbol, member_key(symbol.path, member))
+                {
+                    return true;
+                }
+                for parent in
+                    self.conformances_of(node, target).chain(graph.superclasses.at(node.0 as usize).iter().copied())
+                {
+                    match parent {
+                        Parent::Local(next) => local_pending.push(next),
+                        Parent::External(ext) => external_pending.push(ext),
+                    }
+                }
+            }
+            let Some(ext) = external_pending.pop() else { break };
+            if visited_aliases.insert(ext) {
+                let mut expanded = false;
+                for (alias_ref, alias_target) in self.visible_alias_refs(ext, target) {
+                    expanded = true;
+                    let mut resolved_local = false;
+                    for node in graph.resolve(self, alias_ref, alias_target) {
+                        resolved_local = true;
+                        local_pending.push(node);
+                    }
+                    if !resolved_local {
+                        if alias_ref.path != alias_ref.name && self.alias_paths.contains_key(&alias_ref.path) {
+                            external_pending.push(alias_ref.path);
+                        } else {
+                            external_pending.push(alias_ref.name);
+                        }
+                    }
+                }
+                if !expanded {
+                    sdk_candidates.push(ext);
+                }
+            }
+        }
+
+        if sdk_candidates.is_empty() {
+            return false;
+        }
+        let wanted = name_key(member);
+        let mut outside = KeySet::default();
+        for ext in sdk_candidates {
+            if self.requirement_outside_the_run(ext, false, wanted, &mut outside, true, true) {
+                return true;
+            }
+        }
+        false
     }
 
     fn refines(&self, name: u64, protocol: u64, module: u32, seen: &mut KeySet) -> bool {
@@ -4551,15 +4663,25 @@ impl Index {
         found
     }
 
-    pub(crate) fn keeps(&self, check: &Check, slot: usize) -> bool {
-        self.file_targets.at(slot).iter().all(|&module| self.keeps_in(check, module as usize))
+    pub(crate) fn keeps(&self, check: &Check, name: &str, slot: usize) -> bool {
+        self.file_targets.at(slot).iter().all(|&module| self.keeps_in(check, name, module as usize))
     }
 
-    fn keeps_in(&self, check: &Check, module: usize) -> bool {
+    fn keeps_in(&self, check: &Check, name: &str, module: usize) -> bool {
         match check {
             Check::BoolName(callee) => {
                 !self.global_in(name_key("Bool"), u32::try_from(module).unwrap_or(u32::MAX))
                     && callee.is_none_or(|key| !self.answers_in(&Query::NotReturningBool(key), module))
+            }
+            Check::BoolMember { callee, owner_path, owner_name } => {
+                let target = u32::try_from(module).unwrap_or(u32::MAX);
+                !self.global_in(name_key("Bool"), target)
+                    && callee.is_none_or(|key| !self.answers_in(&Query::NotReturningBool(key), module))
+                    && !self.witnesses_protocol_requirement(
+                        TypeRef { path: *owner_path, name: *owner_name },
+                        name,
+                        target,
+                    )
             }
             Check::WeakDelegate(owner, name, protocol) => {
                 self.delegate_members.binary_search(&(*owner, *name)).is_ok()
@@ -5003,8 +5125,17 @@ impl Index {
             .get(&name)
             .into_iter()
             .flatten()
-            .filter(move |&&(slot, _)| self.visible(context, slot))
-            .map(move |&(_, target)| (target, context))
+            .filter(move |&&(slot, _, _)| self.visible(context, slot))
+            .map(move |&(_, target, _)| (target, context))
+    }
+
+    fn visible_alias_refs(&self, name: u64, context: u32) -> impl Iterator<Item = (TypeRef, u32)> + '_ {
+        self.alias_paths
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .filter(move |&&(slot, _, _)| self.visible(context, slot))
+            .map(move |&(_, path, simple)| (TypeRef { path, name: simple }, context))
     }
 
     fn ancestry_unresolved(&self, class: &str, module: usize) -> bool {
@@ -5384,8 +5515,8 @@ impl Index {
                 let key = name_key(name);
                 self.wrapped.contains(&key) || self.sdk_attribute(key, crate::sdk::WRAPPED_INIT)
             }
-            Query::RequiredOutsideTheRun(name, member) => {
-                self.witnesses_in(TypeRef::written(name), member, target, Witness::OutsideConformance)
+            Query::ProtocolWitness(name, member) => {
+                self.witnesses_protocol_requirement(TypeRef::written(name), member, target)
             }
             Query::MacroConforms(name, protocol) => {
                 let wanted = name_key(protocol);
@@ -5571,7 +5702,11 @@ fn settle_findings(
             for shape in &mut reporter.shapes {
                 shape.norm = norm.id();
             }
-            for pending in reporter.pending.iter().filter(|pending| index.keeps(&pending.check, slot)) {
+            for pending in reporter
+                .pending
+                .iter()
+                .filter(|pending| index.keeps(&pending.check, pending.name(&reporter.names), slot))
+            {
                 let found = pending.finding(&reporter.shapes, &reporter.names, options);
                 reporter.findings.push(found);
             }

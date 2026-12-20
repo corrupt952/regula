@@ -1,7 +1,7 @@
 use super::nodes::{code_slice, function_name_token, is_test_function, node_text};
 use super::types::Types;
 use super::{has_word_prefix, regex, strings};
-use crate::module::{Check, Query, inherited, name_key};
+use crate::module::{Check, Query, inherited, name_key, qualified_key};
 use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter, StyleExamples};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::TokenKind;
@@ -99,22 +99,14 @@ impl Norm for BoolNamePrefix {
                     Some(name_key(callee))
                 };
                 let token = &file.tokens[token];
-                if let Some(owner) = witness_owner {
-                    reporter.report(token.start(), token.end(), bool_message(full, options));
-                    reporter.unless(Query::Global("Bool".to_string()));
-                    if let Some(callee) = callee {
-                        reporter.unless(Query::NotReturningBool(callee));
+                let check = match witness_owner {
+                    Some(owner) => {
+                        let (owner_path, owner_name) = owner_keys_of(file, owner);
+                        Check::BoolMember { callee, owner_path, owner_name }
                     }
-                    exempt_protocol_witness(file, owner, full, reporter);
-                } else {
-                    reporter.report_pending(
-                        (token.start(), token.end()),
-                        full,
-                        Check::BoolName(callee),
-                        bool_message,
-                        None,
-                    );
-                }
+                    None => Check::BoolName(callee),
+                };
+                reporter.report_pending((token.start(), token.end()), full, check, bool_message, None);
             }
         }
         Ok(())
@@ -779,7 +771,7 @@ fn misspelled(file: &SourceFile, token: usize) -> bool {
         })
 }
 
-fn member_requirement_owner(file: &SourceFile, parent: Option<usize>) -> Option<usize> {
+pub(super) fn member_requirement_owner(file: &SourceFile, parent: Option<usize>) -> Option<usize> {
     let owner = parent?;
     matches!(
         file.decls[owner].kind,
@@ -788,30 +780,75 @@ fn member_requirement_owner(file: &SourceFile, parent: Option<usize>) -> Option<
     .then_some(owner)
 }
 
-pub(super) fn exempt_protocol_witness(file: &SourceFile, owner: usize, name: &str, reporter: &mut Reporter) {
-    let owner = super::qualified_name(file, owner);
-    reporter.unless(Query::ConformedMember(owner.clone(), name.to_string()));
-    reporter.unless(Query::RequiredOutsideTheRun(owner, name.to_string()));
+fn owner_keys_of(file: &SourceFile, owner: usize) -> (u64, u64) {
+    if file.decls[owner].parent.is_none()
+        && let Some(name) = file.decls[owner].name.as_deref()
+    {
+        return (qualified_key(name), name_key(name));
+    }
+    let name = super::qualified_name(file, owner);
+    (qualified_key(&name), name_key(&name))
 }
 
-pub(super) fn requirement_owner(file: &SourceFile, token: usize) -> Option<usize> {
-    let member = file.decls.iter().find(|decl| match decl.kind {
-        DeclKind::Func => decl.name_token == Some(token),
-        DeclKind::Var | DeclKind::Let => {
-            decl.name_token == Some(token) || file.bound_of(decl).iter().any(|bound| bound.token == token)
+pub(super) fn exempt_protocol_witness(file: &SourceFile, owner: usize, name: &str, reporter: &mut Reporter) {
+    let owner = super::qualified_name(file, owner);
+    reporter.unless(Query::ProtocolWitness(owner, name.to_string()));
+}
+
+pub(super) struct RequirementOwners {
+    entries: Vec<(usize, usize)>,
+}
+
+impl RequirementOwners {
+    pub(super) fn of(file: &SourceFile) -> Self {
+        let mut entries = Vec::new();
+        let mut case_spans: Vec<(usize, usize, usize)> = Vec::new();
+        for decl in &file.decls {
+            let Some(owner) = member_requirement_owner(file, decl.parent) else { continue };
+            match decl.kind {
+                DeclKind::Func => {
+                    if let Some(token) = decl.name_token {
+                        entries.push((token, owner));
+                    }
+                }
+                DeclKind::Var | DeclKind::Let => {
+                    if let Some(token) = decl.name_token {
+                        entries.push((token, owner));
+                    }
+                    for bound in file.bound_of(decl) {
+                        entries.push((bound.token, owner));
+                    }
+                }
+                DeclKind::Case => {
+                    if let Some(token) = decl.name_token {
+                        entries.push((token, owner));
+                    }
+                    case_spans.push((decl.first, decl.last, owner));
+                }
+                _ => {}
+            }
         }
-        DeclKind::Case => {
-            decl.first <= token
-                && token <= decl.last
-                && (decl.name_token == Some(token)
-                    || file
-                        .syntax
-                        .of_kind(NodeKind::EnumCaseElement)
-                        .any(|element| file.code_of(element).first() == Some(&(token as u32))))
+        if !case_spans.is_empty() {
+            case_spans.sort_unstable_by_key(|&(first, last, _)| (first, std::cmp::Reverse(last)));
+            for element in file.syntax.of_kind(NodeKind::EnumCaseElement) {
+                let Some(&token) = file.code_of(element).first() else { continue };
+                let token = token as usize;
+                let before = case_spans.partition_point(|&(first, _, _)| first <= token);
+                if let Some(&(_, _, owner)) =
+                    case_spans[..before].iter().rev().find(|&&(first, last, _)| first <= token && token <= last)
+                {
+                    entries.push((token, owner));
+                }
+            }
         }
-        _ => false,
-    })?;
-    member_requirement_owner(file, member.parent)
+        entries.sort_unstable();
+        entries.dedup_by_key(|entry| entry.0);
+        Self { entries }
+    }
+
+    pub(super) fn owner_of(&self, token: usize) -> Option<usize> {
+        self.entries.binary_search_by_key(&token, |&(candidate, _)| candidate).ok().map(|at| self.entries[at].1)
+    }
 }
 
 pub(super) struct IdentifierCase;
@@ -918,6 +955,7 @@ impl Norm for IdentifierCase {
         names.sort_unstable();
         names.dedup();
         tests.sort_unstable_by_key(|&(start, _)| start);
+        let mut owners: Option<RequirementOwners> = None;
         for token in names {
             let name = file.token_text(token);
             let first = name.chars().next();
@@ -951,7 +989,8 @@ impl Norm for IdentifierCase {
             {
                 reporter.unless(Query::Not(Box::new(Query::NotTestCase(class.clone()))));
             }
-            if let Some(owner) = requirement_owner(file, token) {
+            let owners = owners.get_or_insert_with(|| RequirementOwners::of(file));
+            if let Some(owner) = owners.owner_of(token) {
                 exempt_protocol_witness(file, owner, name, reporter);
             }
         }
@@ -1418,5 +1457,90 @@ final class DirectDraggingInfo: NSDraggingInfo {
         assert!(found[3].is_empty(), "{:?}", found[3]);
         assert_eq!(reported_names(&found[4]), ["OTHER_KEY"]);
         assert_eq!(reported_names(&found[5]), ["API_URL"]);
+    }
+
+    #[test]
+    fn boolNamePrefix_WithNestedExtensionsAliasesBackticksTuplesAndUnresolvedCalls_MatchesSwiftSemantics() {
+        let found = crate::module::settled(
+            BoolNamePrefix,
+            &[
+                "func makeCount() -> Int { 0 }\n\
+                 func makeFlag() -> Bool { false }\n\
+                 protocol P {\n  var loading: Bool { get }\n  var `default`: Bool { get }\n}\n\
+                 protocol Q {\n  var active: Bool { get }\n}\n\
+                 protocol HelperOnly {}\n\
+                 extension HelperOnly {\n  var loading: Bool { false }\n}\n\
+                 typealias PQ = P & Q\n",
+                "extension P {\n  var loading: Bool { false }\n  var extra: Bool { false }\n}\n",
+                "struct Outer {\n  struct Inner: PQ {\n    var ok = true, loading = false\n    var (count, active) = (1, false)\n    var `default` = makeFlag()\n    var other = makeCount()\n    private var _loading = false\n  }\n}\n\
+                 extension Outer.Inner {\n  var extra: Bool { false }\n}\n",
+                "struct HelperAdopter: HelperOnly {\n  var loading = false\n}\n\
+                 class Base {\n  var loading = false\n}\n\
+                 final class Sub: Base {\n  var loading = false\n}\n",
+            ],
+        );
+
+        assert_eq!(reported_names(&found[1]), ["extra"]);
+        assert_eq!(reported_names(&found[2]), ["ok", "_loading", "extra"]);
+        assert_eq!(reported_names(&found[3]), ["loading", "loading", "loading"]);
+    }
+
+    #[test]
+    fn constantNaming_WithBackticksExtensionMultiBindingAndProtocolHelper_MatchesSwiftSemantics() {
+        let found = crate::module::settled(
+            ConstantNaming,
+            &[
+                "protocol Legacy {\n  static var `API_URL`: String { get }\n}\n\
+                 protocol HelperOnly {}\n\
+                 extension HelperOnly {\n  static var API_URL: String { \"\" }\n}\n",
+                "struct Holder {}\n\
+                 extension Holder: Legacy {\n  static let `API_URL` = \"a\", EXTRA_KEY = \"b\"\n}\n\
+                 struct HelperAdopter: HelperOnly {\n  static let API_URL = \"a\"\n}\n",
+            ],
+        );
+
+        assert_eq!(reported_names(&found[1]), ["EXTRA_KEY", "API_URL"]);
+    }
+
+    #[test]
+    fn boolNamePrefix_WithManyUnresolvedCallPropertiesInCleanTypes_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("struct Maker {}\nstruct Clean: Equatable {\n");
+        for i in 0..2_000 {
+            let _ = writeln!(source, "  let item{i} = Maker()");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let file = SourceFile::parse("App/Clean.swift", source.clone());
+        let mut reporter = Reporter::new(BoolNamePrefix.id(), Severity::Warning);
+        BoolNamePrefix.check(&file, &Options::default(), &mut reporter).unwrap();
+        assert!(reporter.findings.is_empty(), "clean unresolved-call properties should stay pending");
+        let index = crate::module::Index::build([crate::module::Declared::of(&file)]);
+        assert!(reporter.pending.iter().all(|pending| !index.check_asks_for_modules(&pending.check)));
+        let found = crate::module::settled(BoolNamePrefix, &[&source]);
+        assert!(found[0].is_empty());
+        assert!(started.elapsed().as_secs_f64() < 2.0, "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn identifierCase_WithLargeEnumAssociatedValuesAndMultiBindings_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("enum Big {\n");
+        for i in 0..2_000 {
+            let _ = writeln!(source, "  case item{i}(User_Id: Int)");
+        }
+        source.push_str("}\nstruct Holder {\n");
+        for i in 0..500 {
+            let _ = writeln!(source, "  var ok{i} = 0, Bad_{i} = 1");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let file = SourceFile::parse("App/Big.swift", source);
+        let mut reporter = Reporter::new(IdentifierCase.id(), Severity::Warning);
+        IdentifierCase.check(&file, &Options::default(), &mut reporter).unwrap();
+        assert_eq!(reporter.findings.len(), 2_500);
+        assert!(started.elapsed().as_secs_f64() < 2.0, "took {:?}", started.elapsed());
     }
 }
