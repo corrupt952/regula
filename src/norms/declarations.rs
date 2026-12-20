@@ -409,8 +409,22 @@ impl Norm for AcronymCase {
                 reported = upper;
             }
         }
+        let owners = (!reported.is_empty()).then(|| super::naming::RequirementOwners::of(file));
+        let exempt_acronym_witness = |owner: Option<usize>, member: &str, reporter: &mut Reporter| {
+            let Some(owner) = owner else { return };
+            super::naming::exempt_protocol_witness(file, owner, member, reporter);
+            let decl = &file.decls[owner];
+            if decl.kind == DeclKind::Enum
+                && decl.name.as_deref() == Some("CodingKeys")
+                && let Some(enclosing) = super::naming::member_requirement_owner(file, decl.parent)
+            {
+                super::naming::exempt_protocol_witness(file, enclosing, member, reporter);
+            }
+        };
         for (token, spans) in reported {
+            let witness = owners.as_ref().and_then(|owners| owners.owner_of(token));
             let name = file.token_text(token);
+            let member = name.trim_matches('`');
             let coding = coding_after_rename(file, token);
             let ambiguous = spans.iter().find_map(|(start, end, upper)| {
                 let word = &name[*start..*end];
@@ -426,17 +440,22 @@ impl Norm for AcronymCase {
                         "Write `{word}` in `{name}` as `{singular}s` if it is the plural of `{singular}`, {other}, to {reason}."
                     ),
                 );
+                exempt_acronym_witness(witness, member, reporter);
                 continue;
             }
             let renamed = replaced(name, &spans);
             let plain = format!("Rename `{name}` to `{renamed}` to {reason}.");
             let (start, end) = (token.start(), token.end());
             match coding {
-                Coding::Unchanged => reporter.report(start, end, plain),
+                Coding::Unchanged => {
+                    reporter.report(start, end, plain);
+                    exempt_acronym_witness(witness, member, reporter);
+                }
                 Coding::Raw(query) => {
                     if let Some(query) = &query {
                         reporter.report(start, end, plain);
                         reporter.unless(query.clone());
+                        exempt_acronym_witness(witness, member, reporter);
                     }
                     reporter.report(
                         start,
@@ -448,6 +467,7 @@ impl Norm for AcronymCase {
                     if let Some(query) = query {
                         reporter.unless(not(query));
                     }
+                    exempt_acronym_witness(witness, member, reporter);
                 }
                 Coding::KeyIfCodable(owner, declared, changes) => {
                     let known = names_a_codable(file, owner);
@@ -471,6 +491,7 @@ impl Norm for AcronymCase {
                     if let Some(keyless) = &keyless {
                         reporter.report(start, end, plain);
                         reporter.unless(not(keyless.clone()));
+                        exempt_acronym_witness(witness, member, reporter);
                     }
                     reporter.report(
                         start,
@@ -482,6 +503,7 @@ impl Norm for AcronymCase {
                     if let Some(keyless) = keyless {
                         reporter.unless(keyless);
                     }
+                    exempt_acronym_witness(witness, member, reporter);
                 }
             }
         }
@@ -1180,5 +1202,88 @@ mod tests {
         let parent =
             "protocol Base: AnyObject {\n  func changed(table: Table, row: Int)\n}\nprotocol Listener: Base {}\n";
         assert_eq!(found(&[parent, holder]), vec![1, 0]);
+    }
+
+    #[test]
+    fn acronymCase_WithProtocolRequirement_ReportsOnlyProtocolAndNonRequirements() {
+        let objc = "@protocol NSObject\n@end\n@protocol LegacyMedia <NSObject>\n@property NSString *userId;\n@end\n";
+        let facts = crate::sdk::Facts::known(&[]).with_objc(objc);
+        let found = crate::module::settled_with_sdk(
+            AcronymCase,
+            &[
+                "protocol Media {\n  var userId: Int { get }\n  func loadUrl()\n}\nprotocol KindProto {\n  static var rawJson: Self { get }\n}\n",
+                "struct Store: Media {\n  var userId = 1\n  func loadUrl() {}\n  var otherUrl = \"\"\n}\n",
+                "final class DirectClass: Media {\n  var userId = 1\n  func loadUrl() {}\n}\n",
+                "struct CodableStore: Codable, Media {\n  var userId: Int\n  func loadUrl() {}\n  var otherUrl: String\n}\n",
+                "final class ExternalMedia: NSObject, LegacyMedia {\n  var userId = \"\"\n  var otherUrl = \"\"\n}\n",
+                "enum Kind: String, KindProto {\n  case rawJson\n  case other(userId: Int)\n}\n",
+                "struct UnknownOnly: UnfetchedProto {\n  var userId = 1\n}\n",
+            ],
+            facts,
+        );
+        let names = |findings: &[crate::norm::Finding]| -> Vec<String> {
+            findings.iter().map(|finding| finding.message.split('`').nth(1).unwrap_or("").to_string()).collect()
+        };
+
+        assert_eq!(names(&found[0]), ["userId", "loadUrl", "rawJson"]);
+        assert_eq!(names(&found[1]), ["otherUrl"]);
+        assert!(found[2].is_empty(), "{:?}", found[2]);
+        assert_eq!(names(&found[3]), ["otherUrl"]);
+        assert!(found[3][0].message.contains("key it is coded under changes"), "{:?}", found[3]);
+        assert_eq!(names(&found[4]), ["otherUrl"]);
+        assert_eq!(names(&found[5]), ["userId"]);
+        assert_eq!(names(&found[6]), ["userId"]);
+    }
+
+    #[test]
+    fn acronymCase_WithCodingKeysRawAliasBackticksAndAmbiguousPluralWitness_MatchesSwiftSemantics() {
+        let found = crate::module::settled(
+            AcronymCase,
+            &[
+                "typealias Text = String\n\
+                 protocol Media {\n  var userId: Int { get }\n  var `httpUrl`: String { get }\n}\n\
+                 protocol KindProto {\n  static var rawJson: Self { get }\n}\n\
+                 protocol Stats {\n  var maxIps: Int { get }\n}\n",
+                "struct CodableStore: Codable, Media {\n\
+                   var userId: Int\n\
+                   var `httpUrl`: String\n\
+                   var otherUrl: String\n\
+                   enum CodingKeys: String, CodingKey {\n\
+                     case userId\n\
+                     case otherUrl\n\
+                   }\n\
+                 }\n",
+                "enum Kind: Text, KindProto {\n  case rawJson, otherUrl\n}\n",
+                "struct Metrics: Stats {\n  var maxIps = 0\n  var minIosVersion = 17\n}\n",
+            ],
+        );
+        let names = |findings: &[crate::norm::Finding]| -> Vec<String> {
+            findings.iter().map(|finding| finding.message.split('`').nth(1).unwrap_or("").to_string()).collect()
+        };
+
+        assert_eq!(names(&found[1]), ["otherUrl", "otherUrl"]);
+        assert_eq!(names(&found[2]), ["otherUrl"]);
+        assert_eq!(names(&found[3]), ["Ios"]);
+    }
+
+    #[test]
+    fn acronymCase_WithLargeEnumAndManyProperties_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("enum Big {\n");
+        for i in 0..2_000 {
+            let _ = writeln!(source, "  case item{i}(userId: Int)");
+        }
+        source.push_str("}\nstruct Holder {\n");
+        for i in 0..500 {
+            let _ = writeln!(source, "  var userId{i} = 0");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let file = SourceFile::parse("App/Big.swift", source);
+        let mut reporter = Reporter::new(AcronymCase.id(), crate::norm::Severity::Warning);
+        AcronymCase.check(&file, &Options::default(), &mut reporter).unwrap();
+        assert_eq!(reporter.findings.len(), 5_000);
+        assert!(started.elapsed().as_secs_f64() < 2.0, "took {:?}", started.elapsed());
     }
 }

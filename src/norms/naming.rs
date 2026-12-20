@@ -1,7 +1,7 @@
 use super::nodes::{code_slice, function_name_token, is_test_function, node_text};
 use super::types::Types;
 use super::{has_word_prefix, regex, strings};
-use crate::module::{Check, Query, inherited, name_key};
+use crate::module::{Check, Query, inherited, name_key, qualified_key};
 use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter, StyleExamples};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::TokenKind;
@@ -70,36 +70,44 @@ impl Norm for BoolNamePrefix {
         let prefixes = bool_prefixes(options);
         let exempt = options.strings("exempt_suffixes", &[]);
         let verb_forms = options.boolean("accept_verb_forms", true);
-        for bound in
-            file.decls.iter().filter(|decl| !decl.has_modifier("override")).flat_map(|decl| file.bound_of(decl))
-        {
-            let token = bound.token;
-            if file.tokens[token].kind != TokenKind::Ident {
-                continue;
+        for decl in file.decls.iter().filter(|decl| !decl.has_modifier("override")) {
+            let witness_owner = member_requirement_owner(file, decl.parent);
+            for bound in file.bound_of(decl) {
+                let token = bound.token;
+                if file.tokens[token].kind != TokenKind::Ident {
+                    continue;
+                }
+                let full = file.token_text(token).trim_matches('`');
+                let name = full.trim_start_matches('_');
+                if name.is_empty() {
+                    continue;
+                }
+                if !Types::may_be_bool(file, bound) || has_word_prefix(name, &prefixes) {
+                    continue;
+                }
+                let words = camel_words(name);
+                if (verb_forms && reads_as_assertion(&words))
+                    || exempt.iter().any(|suffix| ends_with_words(&words, &camel_words(suffix)))
+                {
+                    continue;
+                }
+                let types = file.types();
+                let callee = if types.is_bool_candidate(bound) {
+                    None
+                } else {
+                    let Some(callee) = types.unresolved_call(bound) else { continue };
+                    Some(name_key(callee))
+                };
+                let token = &file.tokens[token];
+                let check = match witness_owner {
+                    Some(owner) => {
+                        let (owner_path, owner_name) = owner_keys_of(file, owner);
+                        Check::BoolMember { callee, owner_path, owner_name }
+                    }
+                    None => Check::BoolName(callee),
+                };
+                reporter.report_pending((token.start(), token.end()), full, check, bool_message, None);
             }
-            let full = file.token_text(token).trim_matches('`');
-            let name = full.trim_start_matches('_');
-            if name.is_empty() {
-                continue;
-            }
-            if !Types::may_be_bool(file, bound) || has_word_prefix(name, &prefixes) {
-                continue;
-            }
-            let words = camel_words(name);
-            if (verb_forms && reads_as_assertion(&words))
-                || exempt.iter().any(|suffix| ends_with_words(&words, &camel_words(suffix)))
-            {
-                continue;
-            }
-            let types = file.types();
-            let callee = if types.is_bool_candidate(bound) {
-                None
-            } else {
-                let Some(callee) = types.unresolved_call(bound) else { continue };
-                Some(name_key(callee))
-            };
-            let token = &file.tokens[token];
-            reporter.report_pending((token.start(), token.end()), full, Check::BoolName(callee), bool_message, None);
         }
         Ok(())
     }
@@ -199,6 +207,9 @@ impl Norm for EventHandlerPrefix {
                             reporter.unless(Query::Not(Box::new(Query::KnownType(written.to_string()))));
                         }
                     });
+                }
+                if let Some(owner) = member_requirement_owner(file, decl.parent) {
+                    exempt_protocol_witness(file, owner, name.trim_matches('`'), reporter);
                 }
             }
         }
@@ -486,33 +497,38 @@ impl Norm for ConstantNaming {
             options.strings("allowed", &[]).iter().map(|pattern| regex(pattern)).collect::<Result<Vec<_>, _>>()?;
         let screaming = regex(SCREAMING_CONSTANT)?;
         let hungarian = regex(r"^k[A-Z]")?;
-        for bound in
-            file.decls.iter().filter(|decl| decl.context != Context::CodeBody).flat_map(|decl| file.bound_of(decl))
+        for decl in file.decls.iter().filter(|decl| decl.context != Context::CodeBody && !decl.has_modifier("override"))
         {
-            let token = bound.token;
-            let name = file.token_text(token).trim_matches('`');
-            if file.tokens[token].kind != TokenKind::Ident || allowed.iter().any(|pattern| pattern.is_match(name)) {
-                continue;
+            let witness_owner = member_requirement_owner(file, decl.parent);
+            for bound in file.bound_of(decl) {
+                let token = bound.token;
+                let name = file.token_text(token).trim_matches('`');
+                if file.tokens[token].kind != TokenKind::Ident || allowed.iter().any(|pattern| pattern.is_match(name)) {
+                    continue;
+                }
+                let message = if hungarian.is_match(name) {
+                    let renamed = lower_first(&name[1..]);
+                    format!("Rename `{name}` to `{renamed}`, without the `k` prefix.")
+                } else if screaming.is_match(name) && !mirrors_c(file, bound, name) {
+                    let renamed: String = name
+                        .split('_')
+                        .enumerate()
+                        .map(|(position, word)| match (position, acronyms.contains(&word)) {
+                            (0, _) => word.to_lowercase(),
+                            (_, true) => word.to_string(),
+                            (_, false) => upper_first(&word.to_lowercase()),
+                        })
+                        .collect();
+                    format!("Rename `{name}` to `{renamed}`; Swift names constants in lowerCamelCase.")
+                } else {
+                    continue;
+                };
+                let token = &file.tokens[token];
+                reporter.report(token.start(), token.end(), message);
+                if let Some(owner) = witness_owner {
+                    exempt_protocol_witness(file, owner, name, reporter);
+                }
             }
-            let message = if hungarian.is_match(name) {
-                let renamed = lower_first(&name[1..]);
-                format!("Rename `{name}` to `{renamed}`, without the `k` prefix.")
-            } else if screaming.is_match(name) && !mirrors_c(file, bound, name) {
-                let renamed: String = name
-                    .split('_')
-                    .enumerate()
-                    .map(|(position, word)| match (position, acronyms.contains(&word)) {
-                        (0, _) => word.to_lowercase(),
-                        (_, true) => word.to_string(),
-                        (_, false) => upper_first(&word.to_lowercase()),
-                    })
-                    .collect();
-                format!("Rename `{name}` to `{renamed}`; Swift names constants in lowerCamelCase.")
-            } else {
-                continue;
-            };
-            let token = &file.tokens[token];
-            reporter.report(token.start(), token.end(), message);
         }
         Ok(())
     }
@@ -755,17 +771,84 @@ fn misspelled(file: &SourceFile, token: usize) -> bool {
         })
 }
 
-fn requirement_owner(file: &SourceFile, token: usize) -> Option<usize> {
-    let member = file.decls.iter().find(|decl| {
-        decl.name_token == Some(token)
-            && matches!(decl.kind, DeclKind::Func | DeclKind::Var | DeclKind::Let | DeclKind::Case)
-    })?;
-    let owner = member.parent?;
+pub(super) fn member_requirement_owner(file: &SourceFile, parent: Option<usize>) -> Option<usize> {
+    let owner = parent?;
     matches!(
         file.decls[owner].kind,
         DeclKind::Struct | DeclKind::Class | DeclKind::Enum | DeclKind::Actor | DeclKind::Extension
     )
     .then_some(owner)
+}
+
+fn owner_keys_of(file: &SourceFile, owner: usize) -> (u64, u64) {
+    if file.decls[owner].parent.is_none()
+        && let Some(name) = file.decls[owner].name.as_deref()
+    {
+        return (qualified_key(name), name_key(name));
+    }
+    let name = super::qualified_name(file, owner);
+    (qualified_key(&name), name_key(&name))
+}
+
+pub(super) fn exempt_protocol_witness(file: &SourceFile, owner: usize, name: &str, reporter: &mut Reporter) {
+    let owner = super::qualified_name(file, owner);
+    reporter.unless(Query::ProtocolWitness(owner, name.to_string()));
+}
+
+pub(super) struct RequirementOwners {
+    entries: Vec<(usize, usize)>,
+}
+
+impl RequirementOwners {
+    pub(super) fn of(file: &SourceFile) -> Self {
+        let mut entries = Vec::new();
+        let mut case_spans: Vec<(usize, usize, usize)> = Vec::new();
+        for decl in &file.decls {
+            let Some(owner) = member_requirement_owner(file, decl.parent) else { continue };
+            match decl.kind {
+                DeclKind::Func => {
+                    if let Some(token) = decl.name_token {
+                        entries.push((token, owner));
+                    }
+                }
+                DeclKind::Var | DeclKind::Let => {
+                    if let Some(token) = decl.name_token {
+                        entries.push((token, owner));
+                    }
+                    for bound in file.bound_of(decl) {
+                        entries.push((bound.token, owner));
+                    }
+                }
+                DeclKind::Case => {
+                    if let Some(token) = decl.name_token {
+                        entries.push((token, owner));
+                    }
+                    case_spans.push((decl.first, decl.last, owner));
+                }
+                _ => {}
+            }
+        }
+        if !case_spans.is_empty() {
+            case_spans.sort_unstable_by_key(|&(first, last, _)| (first, std::cmp::Reverse(last)));
+            for element in file.syntax.of_kind(NodeKind::EnumCaseElement) {
+                let Some(&token) = file.code_of(element).first() else { continue };
+                let token = token as usize;
+                let before = case_spans.partition_point(|&(first, _, _)| first <= token);
+                if let Some(&(_, _, owner)) =
+                    case_spans[..before].iter().rev().find(|&&(first, last, _)| first <= token && token <= last)
+                {
+                    entries.push((token, owner));
+                }
+            }
+        }
+        entries.sort_unstable();
+        entries.dedup_by_key(|entry| entry.0);
+        Self { entries }
+    }
+
+    pub(super) fn owner_of(&self, token: usize) -> Option<usize> {
+        self.entries.binary_search_by_key(&token, |&(candidate, _)| candidate).ok().map(|at| self.entries[at].1)
+    }
 }
 
 pub(super) struct IdentifierCase;
@@ -872,6 +955,7 @@ impl Norm for IdentifierCase {
         names.sort_unstable();
         names.dedup();
         tests.sort_unstable_by_key(|&(start, _)| start);
+        let mut owners: Option<RequirementOwners> = None;
         for token in names {
             let name = file.token_text(token);
             let first = name.chars().next();
@@ -905,10 +989,9 @@ impl Norm for IdentifierCase {
             {
                 reporter.unless(Query::Not(Box::new(Query::NotTestCase(class.clone()))));
             }
-            if let Some(owner) = requirement_owner(file, token) {
-                let owner = super::qualified_name(file, owner);
-                reporter.unless(Query::ConformedMember(owner.clone(), name.to_string()));
-                reporter.unless(Query::RequiredOutsideTheRun(owner, name.to_string()));
+            let owners = owners.get_or_insert_with(|| RequirementOwners::of(file));
+            if let Some(owner) = owners.owner_of(token) {
+                exempt_protocol_witness(file, owner, name, reporter);
             }
         }
         Ok(())
@@ -1226,5 +1309,238 @@ mod tests {
         );
 
         assert_eq!(found[1].len(), 1);
+    }
+
+    #[test]
+    fn identifierCase_WithClassDirectlyAdoptingProtocolAndMultiBinding_ExemptsWitnesses() {
+        let found = crate::module::settled(
+            IdentifierCase,
+            &[
+                "protocol Loading {\n  func Load_Items()\n  var Item_Count: Int { get }\n}\n",
+                "final class Store: Loading {\n  func Load_Items() {}\n  var ok = 0, Item_Count = 1\n  func Extra_Name() {}\n}\n",
+            ],
+        );
+
+        assert_eq!(found[0].len(), 2);
+        let names: Vec<&str> = found[1].iter().filter_map(|finding| finding.message.split('`').nth(1)).collect();
+        assert_eq!(names, ["Extra_Name"]);
+    }
+
+    fn reported_names(findings: &[crate::norm::Finding]) -> Vec<String> {
+        findings.iter().map(|finding| finding.message.split('`').nth(1).unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn boolNamePrefix_WithLocalProtocolRequirement_ReportsOnlyProtocolAndNonRequirements() {
+        let found = crate::module::settled(
+            BoolNamePrefix,
+            &[
+                "protocol Loading {\n  var loading: Bool { get }\n}\nprotocol SubLoading: Loading {}\n",
+                "struct Store: Loading {\n  var loading = false\n  var active = true\n}\n",
+                "final class DirectClass: Loading {\n  var loading = false\n  var verbose = true\n}\n",
+                "final class Cache {}\nextension Cache: Loading {\n  var loading: Bool { false }\n}\n",
+                "struct Transitive: SubLoading {\n  var loading = false\n}\n",
+                "class Base: Loading {}\nfinal class Child: Base {\n  var loading = false\n}\n",
+                "struct UnknownOnly: UnfetchedProto {\n  var loading = false\n}\n",
+            ],
+        );
+
+        assert_eq!(reported_names(&found[0]), ["loading"]);
+        assert_eq!(reported_names(&found[1]), ["active"]);
+        assert_eq!(reported_names(&found[2]), ["verbose"]);
+        assert!(found[3].is_empty(), "{:?}", found[3]);
+        assert!(found[4].is_empty(), "{:?}", found[4]);
+        assert!(found[5].is_empty(), "{:?}", found[5]);
+        assert_eq!(reported_names(&found[6]), ["loading"]);
+    }
+
+    #[test]
+    fn boolNamePrefix_WithSdkProtocolRequirement_ExemptsWitnessesAndReportsOtherMembers() {
+        let objc = "@protocol NSObject\n@end\n@protocol DragInfo <NSObject>\n@property BOOL animatesToDestination;\n@property BOOL flag;\n@end\n";
+        let facts =
+            || crate::sdk::Facts::known(&["SwiftSDKProto"]).requiring(&[("SwiftSDKProto", "loading")]).with_objc(objc);
+        let sources = [
+            "struct SwiftConformer: SwiftSDKProto {\n  var loading = false\n  var active = false\n}\n",
+            "final class ObjcConformer: NSObject, DragInfo {\n  var flag = false\n  var animatesToDestination = false\n  var active = false\n}\n",
+            "final class DirectObjcClass: DragInfo {\n  var flag = false\n  var active = false\n}\n",
+            "protocol LocalDrag: DragInfo {}\nstruct Transitive: LocalDrag {\n  var flag = false\n}\n",
+            "class DragBase: NSObject, DragInfo {}\nfinal class DragSub: DragBase {\n  var flag = false\n}\n",
+            "struct UnknownOnly: UnfetchedProto {\n  var flag = false\n}\n",
+        ];
+
+        let mut strict = Options::default();
+        strict.values.insert("accept_verb_forms".to_string(), toml::Value::Boolean(false));
+        let found = crate::module::settled_with_options_and_sdk(BoolNamePrefix, &sources, &strict, facts());
+
+        assert_eq!(reported_names(&found[0]), ["active"]);
+        assert_eq!(reported_names(&found[1]), ["active"]);
+        assert_eq!(reported_names(&found[2]), ["active"]);
+        assert!(found[3].is_empty(), "{:?}", found[3]);
+        assert!(found[4].is_empty(), "{:?}", found[4]);
+        assert_eq!(reported_names(&found[5]), ["flag"]);
+    }
+
+    #[test]
+    fn boolNamePrefix_WithShadowedGlobalBool_SuppressesMemberFindingsToo() {
+        let found =
+            crate::module::settled(BoolNamePrefix, &["struct Bool {}\n", "struct Store {\n  var loading = false\n}\n"]);
+
+        assert!(found[1].is_empty(), "{:?}", found[1]);
+    }
+
+    #[test]
+    fn boolNamePrefix_WithInstalledMacosSdk_ExemptsNSDraggingInfoRequirement() {
+        let Some(facts) = crate::sdk::macos_facts() else { return };
+        let mut strict = Options::default();
+        strict.values.insert("accept_verb_forms".to_string(), toml::Value::Boolean(false));
+        let source = "\
+import AppKit
+
+final class MockDraggingInfo: NSObject, NSDraggingInfo {
+  var animatesToDestination = false
+  var customFlag = false
+}
+
+final class DirectDraggingInfo: NSDraggingInfo {
+  var animatesToDestination = false
+}
+";
+        let found = crate::module::settled_with_options_and_sdk(BoolNamePrefix, &[source], &strict, facts);
+
+        assert_eq!(reported_names(&found[0]), ["customFlag"]);
+    }
+
+    #[test]
+    fn eventHandlerPrefix_WithProtocolRequirement_ReportsOnlyProtocolAndNonRequirements() {
+        let objc = "@protocol NSObject\n@end\n@protocol EventSink <NSObject>\n- (void)handleEvent:(id)sender;\n@end\n";
+        let facts = crate::sdk::Facts::known(&[]).with_objc(objc);
+        let found = crate::module::settled_with_sdk(
+            EventHandlerPrefix,
+            &[
+                "struct Item {}\nprotocol Events {\n  func handleTap()\n  func onReload(_ item: Item)\n}\n",
+                "struct Store: Events {\n  func handleTap() {}\n  func onReload(_ item: Item) {}\n  func handleExtra() {}\n}\n",
+                "final class DirectClass: Events {\n  func handleTap() {}\n  func onReload(_ item: Item) {}\n}\n",
+                "final class Cache {}\nextension Cache: Events {\n  func handleTap() {}\n  func onReload(_ item: Item) {}\n}\n",
+                "final class SdkSink: NSObject, EventSink {\n  func handleEvent(_ sender: Any) {}\n  func handleExtra() {}\n}\n",
+                "struct UnknownOnly: UnfetchedProto {\n  func handleTap() {}\n}\n",
+            ],
+            facts,
+        );
+
+        assert_eq!(reported_names(&found[0]), ["handleTap", "onReload"]);
+        assert_eq!(reported_names(&found[1]), ["handleExtra"]);
+        assert!(found[2].is_empty(), "{:?}", found[2]);
+        assert!(found[3].is_empty(), "{:?}", found[3]);
+        assert_eq!(reported_names(&found[4]), ["handleExtra"]);
+        assert_eq!(reported_names(&found[5]), ["handleTap"]);
+    }
+
+    #[test]
+    fn constantNaming_WithProtocolRequirementAndOverride_ReportsOnlyProtocolAndNonRequirements() {
+        let facts = crate::sdk::Facts::known(&["LegacySDK"]).requiring(&[("LegacySDK", "API_URL")]);
+        let found = crate::module::settled_with_sdk(
+            ConstantNaming,
+            &[
+                "protocol LegacyConfig {\n  static var API_URL: String { get }\n  var kMaxCount: Int { get }\n}\n",
+                "struct Store: LegacyConfig {\n  static let API_URL = \"x\"\n  let kMaxCount = 3\n  let OTHER_KEY = 1\n}\n",
+                "final class DirectClass: LegacyConfig {\n  static let API_URL = \"x\"\n  let kMaxCount = 3\n}\n",
+                "class Base {}\nfinal class Child: Base {\n  override var kMaxCount: Int { 3 }\n}\n",
+                "struct SdkConformer: LegacySDK {\n  let API_URL = \"x\"\n  let OTHER_KEY = 1\n}\n",
+                "struct UnknownOnly: UnfetchedProto {\n  let API_URL = \"x\"\n}\n",
+            ],
+            facts,
+        );
+
+        assert_eq!(reported_names(&found[0]), ["API_URL", "kMaxCount"]);
+        assert_eq!(reported_names(&found[1]), ["OTHER_KEY"]);
+        assert!(found[2].is_empty(), "{:?}", found[2]);
+        assert!(found[3].is_empty(), "{:?}", found[3]);
+        assert_eq!(reported_names(&found[4]), ["OTHER_KEY"]);
+        assert_eq!(reported_names(&found[5]), ["API_URL"]);
+    }
+
+    #[test]
+    fn boolNamePrefix_WithNestedExtensionsAliasesBackticksTuplesAndUnresolvedCalls_MatchesSwiftSemantics() {
+        let found = crate::module::settled(
+            BoolNamePrefix,
+            &[
+                "func makeCount() -> Int { 0 }\n\
+                 func makeFlag() -> Bool { false }\n\
+                 protocol P {\n  var loading: Bool { get }\n  var `default`: Bool { get }\n}\n\
+                 protocol Q {\n  var active: Bool { get }\n}\n\
+                 protocol HelperOnly {}\n\
+                 extension HelperOnly {\n  var loading: Bool { false }\n}\n\
+                 typealias PQ = P & Q\n",
+                "extension P {\n  var loading: Bool { false }\n  var extra: Bool { false }\n}\n",
+                "struct Outer {\n  struct Inner: PQ {\n    var ok = true, loading = false\n    var (count, active) = (1, false)\n    var `default` = makeFlag()\n    var other = makeCount()\n    private var _loading = false\n  }\n}\n\
+                 extension Outer.Inner {\n  var extra: Bool { false }\n}\n",
+                "struct HelperAdopter: HelperOnly {\n  var loading = false\n}\n\
+                 class Base {\n  var loading = false\n}\n\
+                 final class Sub: Base {\n  var loading = false\n}\n",
+            ],
+        );
+
+        assert_eq!(reported_names(&found[1]), ["extra"]);
+        assert_eq!(reported_names(&found[2]), ["ok", "_loading", "extra"]);
+        assert_eq!(reported_names(&found[3]), ["loading", "loading", "loading"]);
+    }
+
+    #[test]
+    fn constantNaming_WithBackticksExtensionMultiBindingAndProtocolHelper_MatchesSwiftSemantics() {
+        let found = crate::module::settled(
+            ConstantNaming,
+            &[
+                "protocol Legacy {\n  static var `API_URL`: String { get }\n}\n\
+                 protocol HelperOnly {}\n\
+                 extension HelperOnly {\n  static var API_URL: String { \"\" }\n}\n",
+                "struct Holder {}\n\
+                 extension Holder: Legacy {\n  static let `API_URL` = \"a\", EXTRA_KEY = \"b\"\n}\n\
+                 struct HelperAdopter: HelperOnly {\n  static let API_URL = \"a\"\n}\n",
+            ],
+        );
+
+        assert_eq!(reported_names(&found[1]), ["EXTRA_KEY", "API_URL"]);
+    }
+
+    #[test]
+    fn boolNamePrefix_WithManyUnresolvedCallPropertiesInCleanTypes_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("struct Maker {}\nstruct Clean: Equatable {\n");
+        for i in 0..2_000 {
+            let _ = writeln!(source, "  let item{i} = Maker()");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let file = SourceFile::parse("App/Clean.swift", source.clone());
+        let mut reporter = Reporter::new(BoolNamePrefix.id(), Severity::Warning);
+        BoolNamePrefix.check(&file, &Options::default(), &mut reporter).unwrap();
+        assert!(reporter.findings.is_empty(), "clean unresolved-call properties should stay pending");
+        let index = crate::module::Index::build([crate::module::Declared::of(&file)]);
+        assert!(reporter.pending.iter().all(|pending| !index.check_asks_for_modules(&pending.check)));
+        let found = crate::module::settled(BoolNamePrefix, &[&source]);
+        assert!(found[0].is_empty());
+        assert!(started.elapsed().as_secs_f64() < 2.0, "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn identifierCase_WithLargeEnumAssociatedValuesAndMultiBindings_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("enum Big {\n");
+        for i in 0..2_000 {
+            let _ = writeln!(source, "  case item{i}(User_Id: Int)");
+        }
+        source.push_str("}\nstruct Holder {\n");
+        for i in 0..500 {
+            let _ = writeln!(source, "  var ok{i} = 0, Bad_{i} = 1");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let file = SourceFile::parse("App/Big.swift", source);
+        let mut reporter = Reporter::new(IdentifierCase.id(), Severity::Warning);
+        IdentifierCase.check(&file, &Options::default(), &mut reporter).unwrap();
+        assert_eq!(reporter.findings.len(), 2_500);
+        assert!(started.elapsed().as_secs_f64() < 2.0, "took {:?}", started.elapsed());
     }
 }

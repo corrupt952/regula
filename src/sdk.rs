@@ -1191,6 +1191,12 @@ fn find_sdk(family: Family) -> Option<PathBuf> {
     candidates.into_iter().map(|sdk| developer.join(sdk)).find(|sdk| sdk.is_dir())
 }
 
+#[cfg(test)]
+pub(crate) fn macos_facts() -> Option<Facts> {
+    find_sdk(Family::MacOs)?;
+    Some(Facts::new(Lookup::of(4, Platforms::of(Family::MacOs))))
+}
+
 fn find_declared(platforms: Platforms) -> Vec<Chosen> {
     Family::ALL
         .into_iter()

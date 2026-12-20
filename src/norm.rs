@@ -547,6 +547,10 @@ impl Pending {
         shapes[self.shape()].norm
     }
 
+    pub(crate) fn name<'a>(&self, names: &'a str) -> &'a str {
+        &names[offset(self.name.0)..offset(self.name.1)]
+    }
+
     pub(crate) fn finding(&self, shapes: &[Shape], names: &str, options: &Options) -> Finding {
         let shape = &shapes[self.shape()];
         let (start, end) = (self.start(), self.end());
@@ -555,7 +559,7 @@ impl Pending {
             severity: shape.severity,
             start,
             end,
-            message: (shape.message)(&names[offset(self.name.0)..offset(self.name.1)], options),
+            message: (shape.message)(self.name(names), options),
             fix: shape.insert.map(|text| vec![Edit { start: end, end, text: text.to_string() }]).unwrap_or_default(),
             measured: Vec::new(),
             unless: None,
