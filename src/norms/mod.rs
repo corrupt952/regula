@@ -1,4 +1,6 @@
 mod architecture;
+mod array_contains_in_loop;
+mod array_copy_in_loop;
 mod array_removal;
 pub(crate) mod bindings;
 mod bugs;
@@ -26,6 +28,7 @@ mod regex_in_loop;
 mod safety;
 mod string_count;
 mod style;
+mod substring_property;
 mod suppression;
 mod swift_testing;
 mod swiftui;
@@ -109,6 +112,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(safety::WeakDelegate),
         Box::new(safety::DuplicateImports),
         Box::new(string_count::StringCountInLoop),
+        Box::new(substring_property::StoredSubstringProperty),
         Box::new(safety::UnhandledThrowingTask),
         Box::new(safety::PrivateSwiftUiState),
         Box::new(safety::ObservedObjectInitialValue),
@@ -159,6 +163,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(lint::AsyncWithoutAwait),
         Box::new(lint::UnneededThrows),
         Box::new(array_removal::ArrayRemoveFirstInLoop),
+        Box::new(array_contains_in_loop::ArrayContainsInLoop),
+        Box::new(array_copy_in_loop::ArrayCopyInLoop),
         Box::new(dictionary_default::DictionaryDefaultSubscript),
         Box::new(lint::NotificationCenterDetachment),
         Box::new(lint::DiscardedNotificationObserver),
