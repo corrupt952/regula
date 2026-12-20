@@ -2,7 +2,7 @@
 name = "regula"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 description = "A Swift linter with built-in norms and norms written in Lua"
 license = "MIT AND Apache-2.0 WITH Swift-exception"
 repository = "https://github.com/corrupt952/regula"
