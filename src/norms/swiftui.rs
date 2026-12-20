@@ -1142,8 +1142,7 @@ impl Norm for ExpensiveInitInBody {
         }
         let syntax = &file.syntax;
         let mut index = DeclIndex::new(file);
-        let mut calls: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
-        calls.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+        let mut calls: Option<Vec<usize>> = None;
         for property in &file.decls {
             if property.kind != SourceDeclKind::Var
                 || property.name.as_deref() != Some("body")
@@ -1155,9 +1154,14 @@ impl Norm for ExpensiveInitInBody {
             let Some(owner) = property.parent else { continue };
             let Some(view_root) = index.owner_view_root(file, owner) else { continue };
             let Some((open, close)) = property.body else { continue };
+            let calls = calls.get_or_insert_with(|| {
+                let mut collected: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
+                collected.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+                collected
+            });
             let start = file.tokens[open].end();
             let end = file.tokens[close].start();
-            for call in function_calls_within(syntax, &calls, start, end) {
+            for call in function_calls_within(syntax, calls, start, end) {
                 let node = &syntax.nodes[call];
                 if (node.end as usize) > end || in_closure(file, call) {
                     continue;
@@ -3225,24 +3229,173 @@ impl Norm for GuardedLayoutWrite {
     }
 }
 
-fn is_uuid_creation(file: &SourceFile, node: usize) -> bool {
+const VOLATILE_ID_NEEDLES: [&str; 7] =
+    ["UUID", "Date", "random", "arc4random", "CFAbsoluteTimeGetCurrent", "CACurrentMediaTime", "globallyUniqueString"];
+
+const RANDOM_INT_AND_FLOAT_TYPES: [(&str, &str); 15] = [
+    ("Int", "Swift"),
+    ("UInt", "Swift"),
+    ("Int8", "Swift"),
+    ("Int16", "Swift"),
+    ("Int32", "Swift"),
+    ("Int64", "Swift"),
+    ("UInt8", "Swift"),
+    ("UInt16", "Swift"),
+    ("UInt32", "Swift"),
+    ("UInt64", "Swift"),
+    ("Double", "Swift"),
+    ("Float", "Swift"),
+    ("Float16", "Swift"),
+    ("Float80", "Swift"),
+    ("TimeInterval", "Foundation"),
+];
+
+const VOLATILE_ZERO_ARG_FUNCTIONS: [(&str, &str); 3] =
+    [("arc4random", "Darwin"), ("CFAbsoluteTimeGetCurrent", "CoreFoundation"), ("CACurrentMediaTime", "QuartzCore")];
+
+#[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+fn has_volatile_id_needle(text: &str) -> bool {
+    VOLATILE_ID_NEEDLES.iter().any(|needle| text.contains(needle))
+}
+
+#[derive(Clone, Copy)]
+enum VolatileKind {
+    Uuid(&'static str),
+    Date(&'static str),
+    Other(&'static str),
+}
+
+impl VolatileKind {
+    fn root(self) -> &'static str {
+        match self {
+            Self::Uuid(root) | Self::Date(root) | Self::Other(root) => root,
+        }
+    }
+}
+
+fn unwrap_parens(file: &SourceFile, mut node: usize) -> usize {
     let syntax = &file.syntax;
+    while syntax.kind(node) == NodeKind::TupleExpr {
+        let children: Vec<usize> = syntax.children(node).into_iter().collect();
+        let [only] = children[..] else { break };
+        if syntax.kind(only) == NodeKind::LabeledExpr {
+            if argument_label(file, only).is_some() {
+                break;
+            }
+            let Some(inner) = argument_value(file, only) else { break };
+            node = inner;
+        } else {
+            node = only;
+        }
+    }
+    node
+}
+
+fn unshadowed_framework_name(
+    file: &SourceFile,
+    node: usize,
+    name: &'static str,
+    module: &'static str,
+) -> Option<&'static str> {
+    let (_, root) = framework_type_name(file, node, name, module)?;
+    (!generic_shadows(file, node, root)).then_some(root)
+}
+
+fn volatile_random_call(file: &SourceFile, callee: usize, arguments: usize) -> Option<VolatileKind> {
+    let syntax = &file.syntax;
+    if syntax.kind(callee) != NodeKind::MemberAccessExpr
+        || super::nodes::accessed_member(file, callee) != Some("random")
+    {
+        return None;
+    }
+    let base = syntax.children(callee).first()?;
+    let args: Vec<usize> =
+        syntax.children(arguments).into_iter().filter(|&c| syntax.kind(c) == NodeKind::LabeledExpr).collect();
+    let labels: Vec<Option<&str>> = args.iter().map(|&arg| argument_label(file, arg)).collect();
+    if matches!(labels[..], [] | [Some("using")]) {
+        return unshadowed_framework_name(file, base, "Bool", "Swift").map(VolatileKind::Other);
+    }
+    if matches!(labels[..], [Some("in")] | [Some("in"), Some("using")]) {
+        if let Some(root) = unshadowed_framework_name(file, base, "CGFloat", "CoreGraphics")
+            .or_else(|| unshadowed_framework_name(file, base, "CGFloat", "Foundation"))
+        {
+            return Some(VolatileKind::Other(root));
+        }
+        return RANDOM_INT_AND_FLOAT_TYPES
+            .iter()
+            .find_map(|&(name, module)| unshadowed_framework_name(file, base, name, module))
+            .map(VolatileKind::Other);
+    }
+    None
+}
+
+fn volatile_value_kind(file: &SourceFile, node: usize) -> Option<VolatileKind> {
+    let syntax = &file.syntax;
+    let node = unwrap_parens(file, node);
     match syntax.kind(node) {
         NodeKind::FunctionCallExpr => {
-            let Some((callee, arguments)) = constructor(file, node) else { return false };
-            if !syntax.children(arguments).is_empty() {
-                return false;
+            let [raw_callee, raw_args] = syntax.children(node).first_chunk()?;
+            if syntax.kind(raw_args) != NodeKind::ArgumentList {
+                return None;
             }
-            let name = node_text(file, callee).trim();
-            name == "UUID" || name == "Foundation.UUID"
+            let arg_count = syntax.children(raw_args).len();
+            if arg_count == 0
+                && let Some(root) = VOLATILE_ZERO_ARG_FUNCTIONS
+                    .iter()
+                    .find_map(|&(name, module)| unshadowed_framework_name(file, raw_callee, name, module))
+            {
+                return Some(VolatileKind::Other(root));
+            }
+            if arg_count == 1
+                && let Some(root) = unshadowed_framework_name(file, raw_callee, "arc4random_uniform", "Darwin")
+            {
+                return Some(VolatileKind::Other(root));
+            }
+            if let Some(kind) = volatile_random_call(file, raw_callee, raw_args) {
+                return Some(kind);
+            }
+            let (callee, arguments) = constructor(file, node)?;
+            if !syntax.children(arguments).is_empty() {
+                return None;
+            }
+            if let Some(root) = unshadowed_framework_name(file, callee, "UUID", "Foundation")
+                .or_else(|| unshadowed_framework_name(file, callee, "NSUUID", "Foundation"))
+            {
+                return Some(VolatileKind::Uuid(root));
+            }
+            if let Some(root) = unshadowed_framework_name(file, callee, "Date", "Foundation") {
+                return Some(VolatileKind::Date(root));
+            }
+            None
         }
         NodeKind::MemberAccessExpr => {
-            let parts = syntax.children(node);
-            let Some(base) = parts.first() else { return false };
-            node_text(file, node).rsplit('.').next().map(str::trim) == Some("uuidString")
-                && is_uuid_creation(file, base)
+            let member = super::nodes::accessed_member(file, node)?;
+            let base = syntax.children(node).first()?;
+            match member {
+                "now" => unshadowed_framework_name(file, base, "Date", "Foundation").map(VolatileKind::Date),
+                "globallyUniqueString" => {
+                    if syntax.kind(base) == NodeKind::MemberAccessExpr
+                        && super::nodes::accessed_member(file, base) == Some("processInfo")
+                        && let Some(process_info) = syntax.children(base).first()
+                    {
+                        unshadowed_framework_name(file, process_info, "ProcessInfo", "Foundation")
+                            .map(VolatileKind::Other)
+                    } else {
+                        None
+                    }
+                }
+                "uuidString" => match volatile_value_kind(file, base) {
+                    Some(VolatileKind::Uuid(root)) => Some(VolatileKind::Other(root)),
+                    _ => None,
+                },
+                "timeIntervalSince1970" | "timeIntervalSinceReferenceDate" => match volatile_value_kind(file, base) {
+                    Some(VolatileKind::Date(root)) => Some(VolatileKind::Other(root)),
+                    _ => None,
+                },
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -3252,19 +3405,18 @@ impl Norm for SwiftUiIdUuid {
     norm_meta! {
         id: "swiftui-id-uuid",
         group: Safety,
-        description: "Avoid `.id(UUID())` inside a SwiftUI `View.body`; generating a fresh `UUID` on every body evaluation destroys and recreates the subtree and resets its `@State`",
+        description: "Avoid passing a value that changes on every evaluation (such as `UUID()`, `Date()`, `Date.now`, `*.random(in:)`, `arc4random()`, `CFAbsoluteTimeGetCurrent()`, or `CACurrentMediaTime()`) to `.id(_:)` inside a SwiftUI `View.body`; generating a fresh ID on every body evaluation destroys and recreates the subtree and resets its `@State`",
         references: &["https://developer.apple.com/documentation/swiftui/view/id(_:)"],
         source: Community,
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !file.text.contains("UUID(") || !file.text.contains(".id(") {
+        if !file.text.contains(".id") || !has_volatile_id_needle(&file.text) {
             return Ok(());
         }
         let syntax = &file.syntax;
         let mut index = DeclIndex::new(file);
-        let mut calls: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
-        calls.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+        let mut calls: Option<Vec<usize>> = None;
         for property in &file.decls {
             if property.kind != SourceDeclKind::Var
                 || property.name.as_deref() != Some("body")
@@ -3276,9 +3428,14 @@ impl Norm for SwiftUiIdUuid {
             let Some(owner) = property.parent else { continue };
             let Some(view_root) = index.owner_view_root(file, owner) else { continue };
             let Some((open, close)) = property.body else { continue };
+            let calls = calls.get_or_insert_with(|| {
+                let mut collected: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
+                collected.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+                collected
+            });
             let start = file.tokens[open].end();
             let end = file.tokens[close].start();
-            for call in function_calls_within(syntax, &calls, start, end) {
+            for call in function_calls_within(syntax, calls, start, end) {
                 let node = &syntax.nodes[call];
                 if (node.end as usize) > end {
                     continue;
@@ -3288,28 +3445,29 @@ impl Norm for SwiftUiIdUuid {
                 }
                 let parts = syntax.children(call);
                 let Some(callee) = parts.first() else { continue };
-                if syntax.kind(callee) != NodeKind::MemberAccessExpr
-                    || node_text(file, callee).rsplit('.').next().map(str::trim) != Some("id")
-                {
+                if super::nodes::accessed_member(file, callee) != Some("id") {
                     continue;
                 }
                 let Some(list) = parts.iter().find(|&c| syntax.kind(c) == NodeKind::ArgumentList) else { continue };
                 let args: Vec<usize> =
                     syntax.children(list).into_iter().filter(|&c| syntax.kind(c) == NodeKind::LabeledExpr).collect();
-                if args.len() != 1 {
+                let [arg] = args[..] else { continue };
+                if argument_label(file, arg).is_some() {
                     continue;
                 }
-                let Some(arg_val) = syntax.children(args[0]).last() else { continue };
-                if !is_uuid_creation(file, arg_val) {
-                    continue;
-                }
+                let Some(arg_val) = argument_value(file, arg) else { continue };
+                let Some(kind) = volatile_value_kind(file, arg_val) else { continue };
+                let value_root = kind.root();
                 let val_node = syntax.nodes[arg_val];
                 reporter.report(
                     val_node.start as usize,
                     val_node.end as usize,
-                    "Do not pass a fresh `UUID()` to `.id(_:)` in `View.body`; use a stable identifier so SwiftUI does not destroy and recreate the view on every update.",
+                    "Do not pass a value that changes on every evaluation to `.id(_:)` in `View.body`; use a stable identifier so SwiftUI does not destroy and recreate the view on every update.",
                 );
                 reporter.unless(Query::Global(view_root.to_string()));
+                if value_root != view_root {
+                    reporter.unless(Query::Global(value_root.to_string()));
+                }
             }
         }
         Ok(())
@@ -3319,10 +3477,416 @@ impl Norm for SwiftUiIdUuid {
             valid: strings(&[
                 "import SwiftUI\n\nstruct Row: View {\n  let itemID: UUID\n  var body: some View {\n    Text(\"Row\").id(itemID)\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  @State private var token = UUID()\n  var body: some View {\n    VStack { Text(\"Row\").id(token) }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(Date.distantPast)\n  }\n}",
             ]),
             invalid: strings(&[
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(UUID())\n  }\n}",
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    VStack {\n      Text(\"Row\").id(UUID().uuidString)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(UUID())\n                   ^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    VStack {\n      Text(\"Row\").id(UUID().uuidString)\n                     ^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(Date.now)\n                   ^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(Int.random(in: 0..<100))\n                   ^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn identifiable_type_root(file: &SourceFile, ty: usize) -> Option<&'static str> {
+    let mut tokens = file.code_of(ty);
+    while let Some((&first, rest)) = tokens.split_first() {
+        let text = file.code_text(first);
+        if matches!(text, "nonisolated" | "@retroactive" | "@preconcurrency" | "@unchecked") {
+            tokens = rest;
+        } else if text == "@" {
+            tokens = rest.get(1..)?;
+        } else {
+            break;
+        }
+    }
+    let (token, root) = match *tokens {
+        [token] => (token, "Identifiable"),
+        [module, dot, token] if unquoted(file.code_text(module)) == "Swift" && file.code_text(dot) == "." => {
+            (token, "Swift")
+        }
+        _ => return None,
+    };
+    let start = file.code_token(token).start();
+    (unquoted(file.code_text(token)) == "Identifiable"
+        && !file.bindings().hides(root, start)
+        && !generic_shadows(file, ty, root))
+    .then_some(root)
+}
+
+fn inherited_type_identifiable_root(file: &SourceFile, entry: usize) -> Option<&'static str> {
+    let syntax = &file.syntax;
+    for child in syntax.children(entry) {
+        match syntax.kind(child) {
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                if let Some(root) = identifiable_type_root(file, child) {
+                    return Some(root);
+                }
+            }
+            NodeKind::AttributedType | NodeKind::CompositionType => {
+                if let Some(root) = inherited_type_identifiable_root(file, child) {
+                    return Some(root);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn identifiable_types(file: &SourceFile, decl_index: &DeclIndex<'_>) -> HashMap<String, &'static str> {
+    let syntax = &file.syntax;
+    let declared: HashSet<String> = (0..file.decls.len())
+        .filter(|&index| {
+            file.decls[index].name.is_some()
+                && matches!(
+                    file.decls[index].kind,
+                    SourceDeclKind::Struct
+                        | SourceDeclKind::Enum
+                        | SourceDeclKind::Class
+                        | SourceDeclKind::Actor
+                        | SourceDeclKind::Protocol
+                )
+        })
+        .map(|index| super::qualified_name(file, index))
+        .collect();
+    let resolve = |scope: &str, written: &str| {
+        let mut prefix = scope;
+        loop {
+            if prefix.is_empty() {
+                return written.to_string();
+            }
+            let candidate = format!("{prefix}.{written}");
+            if declared.contains(&candidate) {
+                return candidate;
+            }
+            prefix = prefix.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+    };
+    let mut protocol_nodes: HashMap<usize, usize> = HashMap::new();
+    for node in syntax.of_kind(NodeKind::Decl(DeclKind::Protocol)) {
+        if let Some(first) = decl_at_node(file, node)
+            && file.decls[first].kind == SourceDeclKind::Protocol
+        {
+            protocol_nodes.insert(first, node);
+        }
+    }
+    let mut direct: HashMap<String, &'static str> = HashMap::new();
+    let mut inheritors: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pending: Vec<(String, &'static str)> = Vec::new();
+    for (index, decl) in file.decls.iter().enumerate() {
+        if !matches!(
+            decl.kind,
+            SourceDeclKind::Struct
+                | SourceDeclKind::Enum
+                | SourceDeclKind::Class
+                | SourceDeclKind::Actor
+                | SourceDeclKind::Protocol
+                | SourceDeclKind::Extension
+        ) || decl.name.is_none()
+        {
+            continue;
+        }
+        let Some(inherits) = decl.inherits.as_deref() else { continue };
+        let name = super::qualified_name(file, index);
+        let node = decl_index.syntax_node(index).or_else(|| protocol_nodes.get(&index).copied());
+        if let Some(node) = node
+            && let Some(clause) =
+                syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::InheritanceClause)
+            && let Some(root) =
+                syntax.children(clause).into_iter().find_map(|entry| inherited_type_identifiable_root(file, entry))
+        {
+            if direct.insert(name.clone(), root).is_none() {
+                pending.push((name.clone(), root));
+            }
+            continue;
+        }
+        for inherited in super::bugs::inherited_names(inherits) {
+            if matches!(inherited, "Identifiable") {
+                continue;
+            }
+            inheritors.entry(resolve(&name, inherited)).or_default().push(name.clone());
+        }
+    }
+    let mut resolved_map = direct;
+    while let Some((name, root)) = pending.pop() {
+        if let Some(children) = inheritors.get(name.as_str()) {
+            for child in children {
+                if resolved_map.insert(child.clone(), root).is_none() {
+                    pending.push((child.clone(), root));
+                }
+            }
+        }
+    }
+    resolved_map
+}
+
+fn accessor_is_getter(file: &SourceFile, accessor: usize) -> bool {
+    let tokens = file.code_of(accessor);
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = file.code_token(tokens[i]);
+        let text = token.text(&file.text);
+        if token.kind == crate::syntax::TokenKind::Attribute {
+            i += 1;
+            if text == "@" {
+                i += 1;
+            }
+            if i < tokens.len() && file.code_text(tokens[i]) == "(" {
+                let mut depth = 1usize;
+                i += 1;
+                while i < tokens.len() && depth > 0 {
+                    match file.code_text(tokens[i]) {
+                        "(" => depth += 1,
+                        ")" => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if matches!(text, "nonisolated" | "mutating" | "nonmutating") {
+            i += 1;
+            continue;
+        }
+        return text == "get";
+    }
+    false
+}
+
+fn getter_block(file: &SourceFile, var_node: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let find_block = |parent: usize| {
+        syntax
+            .children(parent)
+            .into_iter()
+            .find(|&child| matches!(syntax.kind(child), NodeKind::AccessorBlock | NodeKind::CodeBlock))
+    };
+    let block = find_block(var_node).or_else(|| {
+        syntax
+            .children(var_node)
+            .into_iter()
+            .filter(|&child| syntax.kind(child) == NodeKind::PatternBinding)
+            .find_map(find_block)
+    })?;
+    let mut accessors =
+        syntax.children(block).into_iter().filter(|&child| syntax.kind(child) == NodeKind::Accessor).peekable();
+    if accessors.peek().is_none() {
+        return syntax
+            .children(block)
+            .into_iter()
+            .find(|&child| syntax.kind(child) == NodeKind::CodeBlock)
+            .or(Some(block));
+    }
+    for accessor in accessors {
+        if accessor_is_getter(file, accessor) {
+            return syntax.children(accessor).into_iter().find(|&child| syntax.kind(child) == NodeKind::CodeBlock);
+        }
+    }
+    None
+}
+
+fn collect_returns_in_stmt(file: &SourceFile, stmt: usize, out: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    match syntax.kind(stmt) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(stmt).first() {
+                out.push(expr);
+            }
+        }
+        NodeKind::IfExpr | NodeKind::ElseClause => {
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_returns_in_stmt(file, inner, out);
+                        }
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => collect_returns_in_stmt(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::SwitchExpr => {
+            for child in syntax.children(stmt) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    for inner in block_statements(file, child) {
+                        collect_returns_in_stmt(file, inner, out);
+                    }
+                }
+            }
+        }
+        NodeKind::GuardStmt | NodeKind::DoStmt | NodeKind::ForStmt | NodeKind::WhileStmt | NodeKind::RepeatStmt => {
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock | NodeKind::CatchClause => {
+                        for inner in block_statements(file, child) {
+                            collect_returns_in_stmt(file, inner, out);
+                        }
+                    }
+                    NodeKind::ElseClause => collect_returns_in_stmt(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_outcomes(file: &SourceFile, block: usize, out: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    let statements: Vec<usize> = block_statements(file, block).collect();
+    let Some((&last, rest)) = statements.split_last() else { return };
+    for &stmt in rest {
+        collect_returns_in_stmt(file, stmt, out);
+    }
+    match syntax.kind(last) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(last).first() {
+                out.push(expr);
+            }
+        }
+        NodeKind::IfExpr => {
+            for child in syntax.children(last) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => collect_block_outcomes(file, child, out),
+                    NodeKind::IfExpr | NodeKind::ElseClause => collect_else_outcomes(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::SwitchExpr => {
+            for child in syntax.children(last) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    collect_block_outcomes(file, child, out);
+                }
+            }
+        }
+        NodeKind::GuardStmt | NodeKind::DoStmt | NodeKind::ForStmt | NodeKind::WhileStmt | NodeKind::RepeatStmt => {
+            collect_returns_in_stmt(file, last, out);
+        }
+        _ => out.push(last),
+    }
+}
+
+fn collect_else_outcomes(file: &SourceFile, node: usize, out: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    match syntax.kind(node) {
+        NodeKind::ElseClause => {
+            for child in syntax.children(node) {
+                collect_else_outcomes(file, child, out);
+            }
+        }
+        NodeKind::CodeBlock => collect_block_outcomes(file, node, out),
+        NodeKind::IfExpr => {
+            for child in syntax.children(node) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => collect_block_outcomes(file, child, out),
+                    NodeKind::IfExpr | NodeKind::ElseClause => collect_else_outcomes(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) struct UnstableIdentifiableId;
+
+impl Norm for UnstableIdentifiableId {
+    norm_meta! {
+        id: "unstable-identifiable-id",
+        group: Safety,
+        description: "Avoid returning a fresh value (such as `UUID()`, `Date()`, `Date.now`, `*.random(in:)`, `arc4random()`, `CFAbsoluteTimeGetCurrent()`, or `CACurrentMediaTime()`) from a computed `id` property on an `Identifiable` type; SwiftUI reads `id` repeatedly to track identity, so a changing value breaks animations, diffing, and view state",
+        references: &[
+            "https://developer.apple.com/documentation/swift/identifiable/id-swift.associatedtype",
+            "https://developer.apple.com/videos/play/wwdc2021/10022/",
+        ],
+        source: Community,
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("Identifiable") || !file.text.contains("id") || !has_volatile_id_needle(&file.text) {
+            return Ok(());
+        }
+        let decl_index = DeclIndex::new(file);
+        let conforming = identifiable_types(file, &decl_index);
+        if conforming.is_empty() {
+            return Ok(());
+        }
+        for (index, property) in file.decls.iter().enumerate() {
+            if property.kind != SourceDeclKind::Var
+                || property.name.as_deref() != Some("id")
+                || !property.computed
+                || property.is_static()
+                || property.has_modifier("lazy")
+                || property.context != Context::TypeBody
+            {
+                continue;
+            }
+            let Some(owner) = property.parent else { continue };
+            if !matches!(
+                file.decls[owner].kind,
+                SourceDeclKind::Struct
+                    | SourceDeclKind::Class
+                    | SourceDeclKind::Enum
+                    | SourceDeclKind::Actor
+                    | SourceDeclKind::Extension
+            ) {
+                continue;
+            }
+            let owner_name = super::qualified_name(file, owner);
+            let Some(&identifiable_root) = conforming.get(owner_name.as_str()) else { continue };
+            let Some(var_node) = decl_index.syntax_node(index) else { continue };
+            let Some(block) = getter_block(file, var_node) else { continue };
+            let mut outcomes = Vec::new();
+            collect_block_outcomes(file, block, &mut outcomes);
+            if outcomes.is_empty() {
+                continue;
+            }
+            let mut roots: Vec<&'static str> = Vec::new();
+            let mut all_unstable = true;
+            for &expr in &outcomes {
+                if let Some(kind) = volatile_value_kind(file, expr) {
+                    let root = kind.root();
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                } else {
+                    all_unstable = false;
+                    break;
+                }
+            }
+            if !all_unstable {
+                continue;
+            }
+            let span = file.syntax.nodes[outcomes[0]];
+            reporter.report(
+                span.start as usize,
+                span.end as usize,
+                "Store a stable identifier instead of generating a fresh value in a computed `Identifiable.id`; reading `id` repeatedly will return different values and break SwiftUI identity.",
+            );
+            reporter.unless(Query::Global(identifiable_root.to_string()));
+            for root in roots {
+                if root != identifiable_root {
+                    reporter.unless(Query::Global(root.to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "struct Item: Identifiable {\n  let id = UUID()\n  let name: String\n}",
+                "struct Item: Identifiable {\n  let name: String\n  var id: String { name }\n}",
+            ]),
+            invalid: strings(&[
+                "struct Item: Identifiable {\n  var id: UUID { UUID() }\n                 ^^^^^^\n}",
+                "struct Item: Identifiable {\n  var id: Date { Date.now }\n                 ^^^^^^^^\n}",
             ]),
             ..Examples::default()
         }
@@ -8256,5 +8820,232 @@ extension Row {
         assert_eq!(ranges(ExpensiveInitInBody, &[plain]), ["NumberFormatter"]);
         let other = "import SwiftUI\nstruct Row<Item>: View {\n  var body: some View {\n    let _ = NumberFormatter()\n    return Text(\"a\")\n  }\n}\n";
         assert_eq!(ranges(ExpensiveInitInBody, &[other]), ["NumberFormatter"]);
+    }
+
+    #[test]
+    fn swiftUiIdUuid_WithVolatileExpressions_ReportsEachFreshValue() {
+        let cases = [
+            ("UUID()", "UUID()"),
+            ("UUID.init()", "UUID.init()"),
+            ("Foundation.UUID()", "Foundation.UUID()"),
+            ("Foundation.UUID.init()", "Foundation.UUID.init()"),
+            ("UUID().uuidString", "UUID().uuidString"),
+            ("UUID.init().uuidString", "UUID.init().uuidString"),
+            ("Foundation.UUID().uuidString", "Foundation.UUID().uuidString"),
+            ("NSUUID()", "NSUUID()"),
+            ("NSUUID().uuidString", "NSUUID().uuidString"),
+            ("Date()", "Date()"),
+            ("Date.init()", "Date.init()"),
+            ("Foundation.Date()", "Foundation.Date()"),
+            ("Foundation.Date.init()", "Foundation.Date.init()"),
+            ("Date.now", "Date.now"),
+            ("Foundation.Date.now", "Foundation.Date.now"),
+            ("Date().timeIntervalSince1970", "Date().timeIntervalSince1970"),
+            ("Date.now.timeIntervalSince1970", "Date.now.timeIntervalSince1970"),
+            ("Date().timeIntervalSinceReferenceDate", "Date().timeIntervalSinceReferenceDate"),
+            ("Int.random(in: 0..<100)", "Int.random(in: 0..<100)"),
+            ("Swift.Int.random(in: 0...100)", "Swift.Int.random(in: 0...100)"),
+            ("UInt.random(in: 1...10)", "UInt.random(in: 1...10)"),
+            ("Int64.random(in: 1...10)", "Int64.random(in: 1...10)"),
+            ("UInt32.random(in: 1...10)", "UInt32.random(in: 1...10)"),
+            ("Double.random(in: 0..<1)", "Double.random(in: 0..<1)"),
+            ("Float.random(in: 0..<1)", "Float.random(in: 0..<1)"),
+            ("Float16.random(in: 0..<1)", "Float16.random(in: 0..<1)"),
+            ("CGFloat.random(in: 0..<1)", "CGFloat.random(in: 0..<1)"),
+            ("CoreGraphics.CGFloat.random(in: 0..<1)", "CoreGraphics.CGFloat.random(in: 0..<1)"),
+            ("TimeInterval.random(in: 0..<1)", "TimeInterval.random(in: 0..<1)"),
+            ("Bool.random()", "Bool.random()"),
+            ("arc4random()", "arc4random()"),
+            ("Darwin.arc4random()", "Darwin.arc4random()"),
+            ("arc4random_uniform(100)", "arc4random_uniform(100)"),
+            ("Darwin.arc4random_uniform(100)", "Darwin.arc4random_uniform(100)"),
+            ("CFAbsoluteTimeGetCurrent()", "CFAbsoluteTimeGetCurrent()"),
+            ("CoreFoundation.CFAbsoluteTimeGetCurrent()", "CoreFoundation.CFAbsoluteTimeGetCurrent()"),
+            ("CACurrentMediaTime()", "CACurrentMediaTime()"),
+            ("QuartzCore.CACurrentMediaTime()", "QuartzCore.CACurrentMediaTime()"),
+            ("ProcessInfo.processInfo.globallyUniqueString", "ProcessInfo.processInfo.globallyUniqueString"),
+            ("(UUID())", "(UUID())"),
+            ("(Date.now)", "(Date.now)"),
+        ];
+        for (expr, expected) in cases {
+            let source = format!(
+                "import SwiftUI\nstruct Row: View {{\n  var body: some View {{\n    Text(\"Row\").id({expr})\n  }}\n}}\n"
+            );
+            assert_eq!(ranges(SwiftUiIdUuid, &[&source]), [expected], "{expr}");
+        }
+        let chained = "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(UUID()).id(Date.now)\n  }\n}\n";
+        assert_eq!(ranges(SwiftUiIdUuid, &[chained]), ["UUID()", "Date.now"]);
+        let nested = "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    VStack {\n      Text(\"Row\").id(Date.now)\n    }\n  }\n}\n";
+        assert_eq!(ranges(SwiftUiIdUuid, &[nested]), ["Date.now"]);
+    }
+
+    #[test]
+    fn swiftUiIdUuid_WithStableValuesAndShadowing_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nstruct Row: View {\n  @State private var token = UUID()\n  var body: some View { Text(\"a\").id(token) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  let itemID = UUID()\n  var body: some View { Text(\"a\").id(itemID) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  let stamp = Date()\n  var body: some View { Text(\"a\").id(stamp) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date(timeIntervalSince1970: 0)) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date(timeIntervalSinceReferenceDate: 0)) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date.distantPast) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date.distantFuture) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(UUID(uuidString: \"00000000-0000-0000-0000-000000000000\")) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(\"static\") }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(42) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  struct Date: Hashable { static let now = Date() }\n  var body: some View { Text(\"a\").id(Date()).id(Date.now) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  struct UUID: Hashable {}\n  var body: some View { Text(\"a\").id(UUID()) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  struct Int { static func random(in r: Range<Swift.Int>) -> Swift.Int { 0 } }\n  var body: some View { Text(\"a\").id(Int.random(in: 0..<10)) }\n}\n",
+            "import SwiftUI\nstruct Row<Date: Hashable>: View {\n  var body: some View { Text(\"a\").id(Date()) }\n}\n",
+            "import SwiftUI\nstruct NotAView {\n  var body: some View { Text(\"a\").id(UUID()) }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(SwiftUiIdUuid, &[source]).is_empty(), "{source}");
+        }
+        let date_use = "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date.now) }\n}\n";
+        let uuid_use = "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(UUID()) }\n}\n";
+        assert!(ranges(SwiftUiIdUuid, &[date_use, "struct Date {}\n"]).is_empty());
+        assert!(ranges(SwiftUiIdUuid, &[uuid_use, "struct UUID {}\n"]).is_empty());
+        assert_eq!(ranges(SwiftUiIdUuid, &[date_use, "struct Unrelated {}\n"]), ["Date.now"]);
+    }
+
+    #[test]
+    fn unstableIdentifiableId_WithUnstableComputedId_ReportsEachCase() {
+        let cases = [
+            ("struct S: Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct S: Identifiable {\n  var id: UUID { return UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Identifiable {\n  var id: String { get { UUID().uuidString } }\n}\n",
+                vec!["UUID().uuidString"],
+            ),
+            ("struct S: Identifiable {\n  var id: UUID { get { UUID() } set {} }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Identifiable {\n  var id: String {\n    get {\n      let tag = \"x\"\n      _ = tag\n      return UUID().uuidString\n    }\n  }\n}\n",
+                vec!["UUID().uuidString"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: UUID {\n    set {}\n    @inline(__always) get { UUID() }\n  }\n}\n",
+                vec!["UUID()"],
+            ),
+            ("struct S: Identifiable {\n  var id: Date { Date . now }\n}\n", vec!["Date . now"]),
+            ("struct S: Identifiable {\n  typealias ID = UUID\n  var id: ID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Identifiable {\n  var id: Int {\n    let prefix = 0\n    _ = prefix\n    return Int.random(in: 0..<1000)\n  }\n}\n",
+                vec!["Int.random(in: 0..<1000)"],
+            ),
+            ("struct S: Identifiable {\n  var id: Date { Date() }\n}\n", vec!["Date()"]),
+            ("struct S: Identifiable {\n  var id: Date { Date.now }\n}\n", vec!["Date.now"]),
+            ("struct S: Identifiable {\n  var id: Date { Date.init() }\n}\n", vec!["Date.init()"]),
+            (
+                "struct S: Identifiable {\n  var id: TimeInterval { Date().timeIntervalSince1970 }\n}\n",
+                vec!["Date().timeIntervalSince1970"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: Double { Double.random(in: 0..<1) }\n}\n",
+                vec!["Double.random(in: 0..<1)"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: Float { Float.random(in: 0..<1) }\n}\n",
+                vec!["Float.random(in: 0..<1)"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: CGFloat { CGFloat.random(in: 0..<1) }\n}\n",
+                vec!["CGFloat.random(in: 0..<1)"],
+            ),
+            ("struct S: Identifiable {\n  var id: Bool { Bool.random() }\n}\n", vec!["Bool.random()"]),
+            ("struct S: Identifiable {\n  var id: UInt32 { arc4random() }\n}\n", vec!["arc4random()"]),
+            (
+                "struct S: Identifiable {\n  var id: UInt32 { arc4random_uniform(100) }\n}\n",
+                vec!["arc4random_uniform(100)"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: CFAbsoluteTime { CFAbsoluteTimeGetCurrent() }\n}\n",
+                vec!["CFAbsoluteTimeGetCurrent()"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: CFTimeInterval { CACurrentMediaTime() }\n}\n",
+                vec!["CACurrentMediaTime()"],
+            ),
+            ("struct S: Identifiable {\n  var id: String { NSUUID().uuidString }\n}\n", vec!["NSUUID().uuidString"]),
+            (
+                "struct S: Identifiable {\n  var id: String { ProcessInfo.processInfo.globallyUniqueString }\n}\n",
+                vec!["ProcessInfo.processInfo.globallyUniqueString"],
+            ),
+            ("class C: Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("enum E: Identifiable {\n  case a\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("actor A: Identifiable {\n  nonisolated var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct Foo {}\nextension Foo: Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct Foo: Identifiable {}\nextension Foo {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct Outer {\n  struct Inner {}\n}\nextension Outer.Inner: Identifiable {\n  var id: UUID { UUID() }\n}\n",
+                vec!["UUID()"],
+            ),
+            (
+                "struct Outer {\n  struct Inner: Identifiable {}\n}\nextension Outer.Inner {\n  var id: UUID { UUID() }\n}\n",
+                vec!["UUID()"],
+            ),
+            ("struct S: Swift.Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct S: nonisolated Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Hashable, Identifiable {\n  var id: Int { Int.random(in: 0...100) }\n}\n",
+                vec!["Int.random(in: 0...100)"],
+            ),
+            ("protocol MyId: Identifiable {}\nstruct S: MyId {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "class Base: Identifiable {\n  var id: String { \"a\" }\n}\nclass Sub: Base {\n  override var id: String { UUID().uuidString }\n}\n",
+                vec!["UUID().uuidString"],
+            ),
+            (
+                "struct S: Identifiable {\n  let flag: Bool\n  var id: UUID {\n    if flag { return UUID() } else { return UUID() }\n  }\n}\n",
+                vec!["UUID()"],
+            ),
+            (
+                "struct S: Identifiable {\n  let flag: Bool\n  var id: Int {\n    if flag { Int.random(in: 1...10) } else { Int.random(in: 11...20) }\n  }\n}\n",
+                vec!["Int.random(in: 1...10)"],
+            ),
+            (
+                "struct S: Identifiable {\n  let kind: Int\n  var id: Int {\n    switch kind {\n    case 0: Int.random(in: 1...10)\n    default: Int.random(in: 11...20)\n    }\n  }\n}\n",
+                vec!["Int.random(in: 1...10)"],
+            ),
+            ("struct S: Identifiable {\n  var id: UUID { (UUID()) }\n}\n", vec!["(UUID())"]),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(UnstableIdentifiableId, &[source]), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn unstableIdentifiableId_WithStableOrExcludedDeclarations_ReportsNothing() {
+        let valid_cases = [
+            "struct S: Identifiable {\n  let id = UUID()\n}\n",
+            "struct S: Identifiable {\n  var id = UUID()\n}\n",
+            "class S: Identifiable {\n  lazy var id = UUID()\n}\n",
+            "struct S: Identifiable {\n  var id: UUID = UUID() { didSet {} }\n}\n",
+            "struct S {\n  static var id: UUID { UUID() }\n}\n",
+            "class S {\n  class var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  let realID: String\n  var id: String { realID }\n  static var fallback: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  let name: String\n  var id: String { name }\n}\n",
+            "struct S: Identifiable {\n  var id: String { \"fixed\" }\n}\n",
+            "struct S: Identifiable {\n  var id: Date { Date.distantPast }\n}\n",
+            "struct S: Identifiable {\n  var id: Date { Date(timeIntervalSince1970: 0) }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let stored = UUID()\n  var id: UUID {\n    if flag { return stored } else { return UUID() }\n  }\n}\n",
+            "struct S: Identifiable {\n  let rawID: UUID?\n  var id: UUID {\n    guard let saved = rawID else { return UUID() }\n    return saved\n  }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let stored = UUID()\n  var id: UUID {\n    guard flag else { return stored }\n    return UUID()\n  }\n}\n",
+            "struct S: Identifiable {\n  let rawID: UUID?\n  var id: UUID { rawID ?? UUID() }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let saved: Int\n  var id: Int {\n    if flag { saved } else { Int.random(in: 1...10) }\n  }\n}\n",
+            "struct S: Identifiable {\n  let kind: Int\n  let saved: Int\n  var id: Int {\n    switch kind {\n    case 0: saved\n    default: Int.random(in: 1...10)\n    }\n  }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let stored = UUID()\n  var id: UUID {\n    if flag { return UUID() }\n    return stored\n  }\n}\n",
+            "struct NotId {\n  var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  let id = UUID()\n  var fresh: UUID { UUID() }\n}\n",
+            "struct Identifiable {}\nstruct S: Identifiable {\n  var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  struct UUID {}\n  var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  struct Date { static let now = Date() }\n  var id: Date { Date.now }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(UnstableIdentifiableId, &[source]).is_empty(), "{source}");
+        }
+        let item = "struct S: Identifiable {\n  var id: UUID { UUID() }\n}\n";
+        assert!(ranges(UnstableIdentifiableId, &[item, "protocol Identifiable {}\n"]).is_empty());
+        assert!(ranges(UnstableIdentifiableId, &[item, "struct UUID {}\n"]).is_empty());
+        assert_eq!(ranges(UnstableIdentifiableId, &[item, "struct Unrelated {}\n"]), ["UUID()"]);
     }
 }

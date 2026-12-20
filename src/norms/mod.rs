@@ -118,6 +118,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(safety::FormatterInLoop),
         Box::new(safety::StateNonObservableClass),
         Box::new(swiftui::SwiftUiIdUuid),
+        Box::new(swiftui::UnstableIdentifiableId),
         Box::new(swiftui::EnvironmentObjectNeverProvided),
         Box::new(swiftui::AccessibilityImageLabel),
         Box::new(swiftui::DeprecatedSwiftUiApiNorm),

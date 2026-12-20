@@ -256,3 +256,63 @@ struct Refined: View {
     assert!(report.contains("Refined.swift:19:30: warning[guarded-layout-write]"), "{report}");
     assert!(!report.contains("Refined.swift:22:"), "{report}");
 }
+
+#[test]
+fn check_WithSwiftUiIdentityNorms_ReportsVolatileIdsAndRespectsCrossFileShadowing() {
+    let project = Project::temporary("swiftui-identity");
+    project.write("regula.toml", "");
+    project.write(
+        "Identity.swift",
+        "import SwiftUI
+
+struct VolatileView: View {
+  @State private var token = UUID()
+  var body: some View {
+    VStack {
+      Text(\"a\").id(UUID())
+      Text(\"b\").id(Date.now)
+      Text(\"c\").id(Int.random(in: 0..<10))
+      Text(\"d\").id(arc4random())
+      Text(\"e\").id(CFAbsoluteTimeGetCurrent())
+      Text(\"f\").id(CACurrentMediaTime())
+      Text(\"ok\").id(token)
+    }
+  }
+}
+
+struct UnstableItem: Identifiable {
+  var id: UUID { UUID() }
+}
+
+struct StableItem: Identifiable {
+  let id = UUID()
+  let name: String
+}
+
+struct ExtItem { let name: String }
+extension ExtItem: Identifiable {
+  var id: Date { Date.now }
+}
+",
+    );
+
+    let report = check(&project, &[]);
+
+    assert!(report.contains("Identity.swift:7:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:8:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:9:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:10:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:11:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:12:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(!report.contains("Identity.swift:13:"), "{report}");
+    assert!(report.contains("Identity.swift:19:18: warning[unstable-identifiable-id]"), "{report}");
+    assert!(!report.contains("Identity.swift:23:"), "{report}");
+    assert!(report.contains("Identity.swift:29:18: warning[unstable-identifiable-id]"), "{report}");
+
+    project.write("Shadow.swift", "struct Date {}\n");
+    let shadowed = check(&project, &[]);
+    assert!(shadowed.contains("Identity.swift:7:20: warning[swiftui-id-uuid]"), "{shadowed}");
+    assert!(!shadowed.contains("Identity.swift:8:20: warning[swiftui-id-uuid]"), "{shadowed}");
+    assert!(!shadowed.contains("Identity.swift:29:18: warning[unstable-identifiable-id]"), "{shadowed}");
+    assert!(shadowed.contains("Identity.swift:19:18: warning[unstable-identifiable-id]"), "{shadowed}");
+}
