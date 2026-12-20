@@ -23,16 +23,15 @@ impl Norm for StoredSubstringProperty {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !file.text.contains("Substring")
-            && !file.text.contains("split")
-            && !file.text.contains("prefix")
-            && !file.text.contains("suffix")
-            && !file.text.contains("dropFirst")
-            && !file.text.contains("dropLast")
-            && !file.text.contains("drop")
-            && !file.text.contains("trimmingPrefix")
-            && !file.text.contains('[')
-        {
+        let has_candidate = file.text.contains("Substring")
+            || file.text.contains("split")
+            || file.text.contains("prefix")
+            || file.text.contains("suffix")
+            || file.text.contains("drop")
+            || file.text.contains("trimmingPrefix")
+            || (file.syntax.of_kind(NodeKind::SubscriptCallExpr).next().is_some()
+                && (file.text.contains("..") || file.text.contains("Range")));
+        if !has_candidate {
             return Ok(());
         }
         for (index, decl) in file.decls.iter().enumerate() {
@@ -49,15 +48,22 @@ impl Norm for StoredSubstringProperty {
                         && !member.has_modifier("class")
                 })
                 .collect();
-            if stored.is_empty() || holds_backing_string(file, &stored) {
+            if stored.is_empty() {
                 continue;
             }
-            for member in stored {
+            let mut backed = None;
+            for &member in &stored {
                 for bound in file.bound_of(member) {
                     let Some(found) = check_bound(file, index, bound) else { continue };
+                    if *backed.get_or_insert_with(|| holds_backing_string(file, &stored)) {
+                        break;
+                    }
                     let token = &file.tokens[bound.token];
                     reporter.report(token.start(), token.end(), found.message);
                     reporter.unless(Query::Global(found.root.to_string()));
+                }
+                if backed == Some(true) {
+                    break;
                 }
             }
         }

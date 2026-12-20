@@ -791,12 +791,12 @@ fn decl_kind_matches(source: SourceDeclKind, syntax: DeclKind) -> bool {
     )
 }
 
-#[derive(Clone)]
-enum MemberBase {
+#[derive(Clone, Copy)]
+enum MemberBase<'a> {
     Off,
     Main(Option<&'static str>),
-    MainWhenActor(String),
-    Helper { owner: String, member: usize, method: String, elsewhere: Option<String> },
+    MainWhenActor(&'a str),
+    Helper { owner: &'a str, member: usize, method: &'a str, elsewhere: Option<&'a str> },
 }
 
 struct DeclIndex<'a> {
@@ -804,7 +804,7 @@ struct DeclIndex<'a> {
     type_decls_by_name: HashMap<&'a str, Vec<usize>>,
     reactive_decl_names: HashSet<&'a str>,
     owner_view_roots: Vec<Option<Option<&'static str>>>,
-    member_bases: Vec<Option<MemberBase>>,
+    member_bases: Vec<Option<MemberBase<'a>>>,
 }
 
 impl<'a> DeclIndex<'a> {
@@ -932,7 +932,7 @@ impl<'a> DeclIndex<'a> {
         false
     }
 
-    fn extended_type_declared_elsewhere(&self, file: &SourceFile, member: usize) -> Option<String> {
+    fn extended_type_declared_elsewhere(&self, file: &'a SourceFile, member: usize) -> Option<&'a str> {
         let mut current = Some(member);
         while let Some(index) = current {
             let decl = &file.decls[index];
@@ -947,7 +947,7 @@ impl<'a> DeclIndex<'a> {
                     decl.name.as_deref().and_then(|name| self.type_decls_by_name.get(name)).is_some_and(|candidates| {
                         candidates.iter().any(|&index| file.decls[index].kind != SourceDeclKind::Actor)
                     });
-                return if declared_here { None } else { decl.name.clone() };
+                return if declared_here { None } else { decl.name.as_deref() };
             }
             if matches!(decl.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum) {
                 return None;
@@ -976,9 +976,9 @@ impl<'a> DeclIndex<'a> {
         }
     }
 
-    fn member_base(&mut self, file: &SourceFile, member: usize) -> MemberBase {
-        if let Some(cached) = &self.member_bases[member] {
-            return cached.clone();
+    fn member_base(&mut self, file: &'a SourceFile, member: usize) -> MemberBase<'a> {
+        if let Some(cached) = self.member_bases[member] {
+            return cached;
         }
         let decl = &file.decls[member];
         let base = if decl.kind == SourceDeclKind::Deinit {
@@ -1003,19 +1003,14 @@ impl<'a> DeclIndex<'a> {
                             None => elsewhere.map_or(MemberBase::Off, MemberBase::MainWhenActor),
                         }
                     } else {
-                        match (&decl.name, &file.decls[owner].name) {
+                        match (decl.name.as_deref(), file.decls[owner].name.as_deref()) {
                             (Some(method), Some(owner))
                                 if decl.kind == SourceDeclKind::Func
                                     && decl.context == Context::TypeBody
                                     && !decl.has_modifier("nonisolated")
                                     && !decl.has_attribute("@concurrent") =>
                             {
-                                MemberBase::Helper {
-                                    owner: owner.to_string(),
-                                    member,
-                                    method: method.to_string(),
-                                    elsewhere,
-                                }
+                                MemberBase::Helper { owner, member, method, elsewhere }
                             }
                             _ => elsewhere.map_or(MemberBase::Off, MemberBase::MainWhenActor),
                         }
@@ -1023,7 +1018,7 @@ impl<'a> DeclIndex<'a> {
                 }
             }
         };
-        self.member_bases[member] = Some(base.clone());
+        self.member_bases[member] = Some(base);
         base
     }
 }
@@ -2067,19 +2062,19 @@ fn project_closure_query(name: &str, label: Option<&str>) -> Query {
 
 const SYNCHRONOUS_FUNCTIONS: [&str; 3] = ["withAnimation", "withTransaction", "autoreleasepool"];
 
-enum Isolation {
+enum Isolation<'a> {
     Main(Vec<Query>),
-    Helper { owner: String, member: usize, method: String, elsewhere: Option<String> },
+    Helper { owner: &'a str, member: usize, method: &'a str, elsewhere: Option<&'a str> },
     Off,
 }
 
-struct ParameterShape {
-    label: String,
+struct ParameterShape<'a> {
+    label: &'a str,
     defaulted: bool,
     closure: bool,
 }
 
-fn parameter_shapes(file: &SourceFile, index: &DeclIndex<'_>, member: usize) -> Vec<ParameterShape> {
+fn parameter_shapes<'a>(file: &'a SourceFile, index: &DeclIndex<'a>, member: usize) -> Vec<ParameterShape<'a>> {
     let syntax = &file.syntax;
     let Some(function) = index.syntax_node(member).filter(|&node| syntax.kind(node) == NodeKind::Decl(DeclKind::Func))
     else {
@@ -2092,7 +2087,7 @@ fn parameter_shapes(file: &SourceFile, index: &DeclIndex<'_>, member: usize) -> 
                 == Some(function)
         })
         .filter_map(|parameter| {
-            let label = unquoted(file.code_text(*file.code_of(parameter).first()?)).to_string();
+            let label = unquoted(file.code_text(*file.code_of(parameter).first()?));
             let text = node_text(file, parameter);
             let defaulted = text.match_indices('=').next().is_some();
             let closure = text.split('=').next().is_some_and(|head| head.match_indices("->").next().is_some());
@@ -2103,11 +2098,26 @@ fn parameter_shapes(file: &SourceFile, index: &DeclIndex<'_>, member: usize) -> 
 
 const DEFAULTED_PARAMETER_LIMIT: usize = 5;
 
-fn signature(name: &str, labels: &[&str]) -> String {
-    format!("{name}({})", labels.join(":"))
+fn write_signature(out: &mut String, name: &str, labels: &[&str]) {
+    out.clear();
+    out.push_str(name);
+    out.push('(');
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        out.push_str(label);
+    }
+    out.push(')');
 }
 
-fn method_signatures(file: &SourceFile, index: &DeclIndex<'_>, member: usize, name: &str) -> Vec<String> {
+fn signature(name: &str, labels: &[&str]) -> String {
+    let mut out = String::new();
+    write_signature(&mut out, name, labels);
+    out
+}
+
+fn method_signatures<'a>(file: &'a SourceFile, index: &DeclIndex<'a>, member: usize, name: &str) -> Vec<String> {
     let shapes = parameter_shapes(file, index, member);
     let defaulted: Vec<usize> =
         shapes.iter().enumerate().filter(|(_, shape)| shape.defaulted).map(|(index, _)| index).collect();
@@ -2119,12 +2129,12 @@ fn method_signatures(file: &SourceFile, index: &DeclIndex<'_>, member: usize, na
                 if defaulted.len() > DEFAULTED_PARAMETER_LIMIT { choice == 1 } else { choice >> position & 1 == 1 }
             })
         };
-        let kept: Vec<&ParameterShape> =
+        let kept: Vec<&ParameterShape<'a>> =
             shapes.iter().enumerate().filter(|&(index, _)| !dropped(index)).map(|(_, shape)| shape).collect();
-        let labels: Vec<&str> = kept.iter().map(|shape| shape.label.as_str()).collect();
+        let labels: Vec<&str> = kept.iter().map(|shape| shape.label).collect();
         signatures.push(signature(name, &labels));
         if kept.last().is_some_and(|shape| shape.closure) {
-            let mut trailing = labels.clone();
+            let mut trailing = labels;
             if let Some(last) = trailing.last_mut() {
                 *last = "_";
             }
@@ -2136,9 +2146,9 @@ fn method_signatures(file: &SourceFile, index: &DeclIndex<'_>, member: usize, na
     signatures
 }
 
-fn call_signature(file: &SourceFile, call: usize, name: &str) -> String {
+fn call_signature_into<'a>(file: &'a SourceFile, call: usize, name: &str, labels: &mut Vec<&'a str>, out: &mut String) {
     let syntax = &file.syntax;
-    let mut labels: Vec<&str> = Vec::new();
+    labels.clear();
     if let Some(arguments) = call_arguments(file, call) {
         labels.extend(
             syntax.children(arguments).into_iter().map(|argument| argument_label(file, argument).unwrap_or("_")),
@@ -2151,7 +2161,7 @@ fn call_signature(file: &SourceFile, call: usize, name: &str) -> String {
             _ => {}
         }
     }
-    signature(name, &labels)
+    write_signature(out, name, labels);
 }
 
 pub(crate) fn main_helper_calls(
@@ -2159,33 +2169,37 @@ pub(crate) fn main_helper_calls(
     mut direct: impl FnMut(&str, &str),
     mut edge: impl FnMut(&str, &str, &str),
 ) {
-    if file.decls.is_empty() {
+    if file.decls.is_empty() || file.syntax.of_kind(NodeKind::FunctionCallExpr).next().is_none() {
         return;
     }
-    let mut index = DeclIndex::new(file);
+    let mut index: Option<DeclIndex<'_>> = None;
     let mut signatures: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut labels = Vec::new();
+    let mut called_buf = String::new();
     for call in file.syntax.of_kind(NodeKind::FunctionCallExpr) {
         let Some(called) = called_member_name(file, call) else { continue };
         let Some(member) = enclosing_member(file, call) else { continue };
         let Some(owner) = file.decls[member].parent.and_then(|parent| file.decls[parent].name.as_deref()) else {
             continue;
         };
-        let called = call_signature(file, call, called);
-        match isolation_of_with_member(file, call, Some(member), &mut index) {
+        let index = index.get_or_insert_with(|| DeclIndex::new(file));
+        match isolation_of_with_member(file, call, Some(member), index) {
             Isolation::Main(queries)
                 if !asks_builder(&queries)
                     && !queries.iter().any(
                         |query| matches!(query, Query::Not(inner) if matches!(**inner, Query::MainActorType(_))),
                     ) =>
             {
-                direct(owner, &called)
+                call_signature_into(file, call, called, &mut labels, &mut called_buf);
+                direct(owner, &called_buf);
             }
             Isolation::Main(_) => {}
             Isolation::Helper { member, method, .. } => {
+                call_signature_into(file, call, called, &mut labels, &mut called_buf);
                 let callers =
-                    signatures.entry(member).or_insert_with(|| method_signatures(file, &index, member, &method));
+                    signatures.entry(member).or_insert_with(|| method_signatures(file, index, member, method));
                 for caller in callers.iter() {
-                    edge(owner, caller, &called);
+                    edge(owner, caller, &called_buf);
                 }
             }
             Isolation::Off => {}
@@ -2193,12 +2207,12 @@ pub(crate) fn main_helper_calls(
     }
 }
 
-fn isolation_of_with_member(
-    file: &SourceFile,
+fn isolation_of_with_member<'a>(
+    file: &'a SourceFile,
     call: usize,
     member: Option<usize>,
-    index: &mut DeclIndex<'_>,
-) -> Isolation {
+    index: &mut DeclIndex<'a>,
+) -> Isolation<'a> {
     let syntax = &file.syntax;
     let mut shadows: Vec<Query> = Vec::new();
     for ancestor in syntax.ancestors(call) {
@@ -2354,10 +2368,10 @@ fn isolation_of_with_member(
     }
 }
 
-fn main_when_actor_type(extended: Option<String>, mut shadows: Vec<Query>) -> Isolation {
+fn main_when_actor_type<'a>(extended: Option<&'a str>, mut shadows: Vec<Query>) -> Isolation<'a> {
     match extended {
         Some(extended) => {
-            shadows.push(Query::Not(Box::new(Query::MainActorType(extended))));
+            shadows.push(Query::Not(Box::new(Query::MainActorType(extended.to_string()))));
             Isolation::Main(shadows)
         }
         None => Isolation::Off,
@@ -2413,9 +2427,14 @@ pub(crate) const INHERITING_MODIFIERS: [&str; 2] = ["task", "refreshable"];
 const MAIN_ACTION_VIEWS: [&str; 6] = ["Button", "Menu", "Slider", "Stepper", "TextField", "SecureField"];
 
 fn inherits_actor_task(file: &SourceFile, callee: usize) -> bool {
-    let named: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
-    matches!(named.as_str(), "Task" | "Task.init")
-        && !file.bindings().hides("Task", file.syntax.nodes[callee].start as usize)
+    let is_task = match *file.code_of(callee) {
+        [name] => file.code_text(name) == "Task",
+        [name, dot, init] => {
+            file.code_text(name) == "Task" && file.code_text(dot) == "." && file.code_text(init) == "init"
+        }
+        _ => false,
+    };
+    is_task && !file.bindings().hides("Task", file.syntax.nodes[callee].start as usize)
 }
 
 const ACTION_LABELS: [&str; 7] =
@@ -2527,10 +2546,10 @@ impl Norm for SyncReadOnMain {
                 let (queries, helper) = match isolation_of_with_member(file, call, None, index) {
                     Isolation::Main(queries) => (queries, None),
                     Isolation::Helper { owner, member, method, elsewhere } => {
-                        let called = method_signatures(file, index, member, &method)
+                        let called = method_signatures(file, index, member, method)
                             .into_iter()
-                            .map(|signature| Query::MainThreadHelper(owner.clone(), signature))
-                            .chain(elsewhere.map(Query::MainActorType))
+                            .map(|signature| Query::MainThreadHelper(owner.to_string(), signature))
+                            .chain(elsewhere.map(|name| Query::MainActorType(name.to_string())))
                             .reduce(|first, second| Query::Either(Box::new(first), Box::new(second)));
                         (Vec::new(), called.map(|called| Query::Not(Box::new(called))))
                     }
