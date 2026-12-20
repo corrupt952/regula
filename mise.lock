@@ -56,27 +56,27 @@ url = "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.0/ca
 url_api = "https://api.github.com/repos/rust-cross/cargo-zigbuild/releases/assets/873346283"
 
 [[tools."github:tang3cko/Caim"]]
-version = "2.0.0"
+version = "2.1.2"
 backend = "github:tang3cko/Caim"
-specifiers = ["2.0.0"]
+specifiers = ["v2.1.2"]
 unsupported_platforms = ["macos-x64"]
 
 [tools."github:tang3cko/Caim"."platforms.linux-arm64"]
-checksum = "sha256:17990ebc6c53ebe1675eed7299b4a7182271d11f8ad3cc01dba61a3b30bad472"
-url = "https://github.com/tang3cko/Caim/releases/download/v2.0.0/caim-v2.0.0-linux-arm64.tar.gz"
-url_api = "https://api.github.com/repos/tang3cko/Caim/releases/assets/764906849"
+checksum = "sha256:3a0b84e11c3cafca24c75a0ae11db9ae543bbe07c38d93022ebee4dfb0b43e8b"
+url = "https://github.com/tang3cko/Caim/releases/download/v2.1.2/caim-v2.1.2-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/tang3cko/Caim/releases/assets/863619264"
 provenance = "github-attestations"
 
 [tools."github:tang3cko/Caim"."platforms.linux-x64"]
-checksum = "sha256:d02ede847928983c1827f73d2b5a0b1c57c3206f37f37a54ebc6869335d476fa"
-url = "https://github.com/tang3cko/Caim/releases/download/v2.0.0/caim-v2.0.0-linux-x64.tar.gz"
-url_api = "https://api.github.com/repos/tang3cko/Caim/releases/assets/764906845"
+checksum = "sha256:df82c4239934f69fde82471a0bd555c33aca44be7f5f34a48a2851fe2d4e3681"
+url = "https://github.com/tang3cko/Caim/releases/download/v2.1.2/caim-v2.1.2-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/tang3cko/Caim/releases/assets/863619255"
 provenance = "github-attestations"
 
 [tools."github:tang3cko/Caim"."platforms.macos-arm64"]
-checksum = "sha256:665e5fd0fbf5b849705649e574bddbbefeebe801cfbb5c4917aa44fd945ff0f6"
-url = "https://github.com/tang3cko/Caim/releases/download/v2.0.0/caim-v2.0.0-macos-arm64.tar.gz"
-url_api = "https://api.github.com/repos/tang3cko/Caim/releases/assets/764906851"
+checksum = "sha256:fd4bd993a2ba767b58f5d6ed5a43ad693834f73ff548f5a2b11df25122b0ee62"
+url = "https://github.com/tang3cko/Caim/releases/download/v2.1.2/caim-v2.1.2-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/tang3cko/Caim/releases/assets/863619259"
 provenance = "github-attestations"
 
 [[tools.rust]]
