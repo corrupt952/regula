@@ -11,7 +11,6 @@
 # - Adding a new opt-in norm (`on_by_default: false`): do NOT add it here.
 # - Promoting a pending norm to stable on release: remove its `fn pending(&self) -> bool { true }`
 #   and add its ID here in sorted order.
-accessibility-image-label
 acronym-case
 array-remove-first-in-loop
 async-without-await

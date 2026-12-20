@@ -363,9 +363,7 @@ struct Card<Content: View>: View {
 
     project.write("regula.toml", "pending_norms = \"enable\"\n");
     let default_report = check(&project, &[]);
-    assert!(default_report.contains("Perf.swift:10:15: warning[foreach-computed-data]"), "{default_report}");
-    assert!(default_report.contains("Perf.swift:11:15: warning[foreach-computed-data]"), "{default_report}");
-    assert!(!default_report.contains("Perf.swift:12:"), "{default_report}");
+    assert!(!default_report.contains("[foreach-computed-data]"), "{default_report}");
     assert!(
         default_report.contains("Perf.swift:19:8: warning[swiftui-conditional-modifier-extension]"),
         "{default_report}"
@@ -373,8 +371,14 @@ struct Card<Content: View>: View {
     assert!(!default_report.contains("Perf.swift:28:"), "{default_report}");
     assert!(!default_report.contains("[swiftui-stored-view-closure]"), "{default_report}");
 
-    project.write("regula.toml", "pending_norms = \"enable\"\n[norms.swiftui-stored-view-closure]\nenabled = true\n");
+    project.write(
+        "regula.toml",
+        "pending_norms = \"enable\"\n[norms.foreach-computed-data]\nenabled = true\n[norms.swiftui-stored-view-closure]\nenabled = true\n",
+    );
     let enabled_report = check(&project, &[]);
+    assert!(enabled_report.contains("Perf.swift:10:15: warning[foreach-computed-data]"), "{enabled_report}");
+    assert!(enabled_report.contains("Perf.swift:11:15: warning[foreach-computed-data]"), "{enabled_report}");
+    assert!(!enabled_report.contains("Perf.swift:12:"), "{enabled_report}");
     assert!(enabled_report.contains("Perf.swift:38:20: warning[swiftui-stored-view-closure]"), "{enabled_report}");
     assert!(!enabled_report.contains("Perf.swift:39:"), "{enabled_report}");
 
