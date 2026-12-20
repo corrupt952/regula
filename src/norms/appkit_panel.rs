@@ -13,7 +13,7 @@ impl Norm for NonactivatingPanelHidesOnDeactivate {
     norm_meta! {
         id: "nonactivating-panel-hides-on-deactivate",
         group: Safety,
-        description: "Set `hidesOnDeactivate = false` when configuring an `NSPanel` with `.nonactivatingPanel`, because `NSPanel.hidesOnDeactivate` defaults to `true` and hides the panel whenever the app is inactive",
+        description: "Set `hidesOnDeactivate = false` when adding `.nonactivatingPanel` to an `NSPanel`'s `styleMask` after initialization, and avoid setting `hidesOnDeactivate = true` on a `.nonactivatingPanel` panel; AppKit initializes `hidesOnDeactivate` to `false` when `.nonactivatingPanel` is passed to `init(contentRect:styleMask:backing:defer:)`, but leaves it `true` when `styleMask` is mutated afterward",
         references: &[
             "https://developer.apple.com/documentation/appkit/nspanel/hidesondeactivate",
             "https://developer.apple.com/documentation/appkit/nswindow/stylemask/nonactivatingpanel",
@@ -35,15 +35,15 @@ impl Norm for NonactivatingPanelHidesOnDeactivate {
     fn examples(&self) -> Examples {
         Examples {
             valid: strings(&[
-                "import AppKit\nfinal class FloatingPanel: NSPanel {\n  init() {\n    super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)\n    hidesOnDeactivate = false\n  }\n}",
-                "import AppKit\nfinal class FloatingPanel: NSPanel {\n  override var hidesOnDeactivate: Bool {\n    get { false }\n    set {}\n  }\n  init() {\n    super.init(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)\n  }\n}",
-                "import AppKit\nfunc makePanel() -> NSPanel {\n  let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)\n  panel.hidesOnDeactivate = false\n  return panel\n}",
-                "class NSPanel {\n  init(contentRect: Int, styleMask: [Int], backing: Int, defer: Bool) {}\n  var hidesOnDeactivate = true\n}\nfinal class CustomPanel: NSPanel {\n  init() {\n    super.init(contentRect: 0, styleMask: [.nonactivatingPanel], backing: 0, defer: false)\n  }\n}",
+                "import AppKit\nfinal class FloatingPanel: NSPanel {\n  init() {\n    super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)\n  }\n}",
+                "import AppKit\nfinal class FloatingPanel: NSPanel {\n  func configure() {\n    styleMask.insert(.nonactivatingPanel)\n    hidesOnDeactivate = false\n  }\n}",
+                "import AppKit\nfunc makePanel() -> NSPanel {\n  NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)\n}",
+                "class NSPanel {\n  init(contentRect: Int, styleMask: [Int], backing: Int, defer: Bool) {}\n  var hidesOnDeactivate = true\n}\nfinal class CustomPanel: NSPanel {\n  init() {\n    super.init(contentRect: 0, styleMask: [.nonactivatingPanel], backing: 0, defer: false)\n    hidesOnDeactivate = true\n  }\n}",
             ]),
             invalid: strings(&[
-                "import AppKit\nfinal class FloatingPanel: NSPanel {\n  init() {\n    super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)\n  }\n}",
                 "import AppKit\nfinal class FloatingPanel: NSPanel {\n  init() {\n    super.init(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)\n    hidesOnDeactivate = true\n  }\n}",
-                "import AppKit\nfunc makePanel() -> NSPanel {\n  let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)\n  return panel\n}",
+                "import AppKit\nfinal class FloatingPanel: NSPanel {\n  func configure() {\n    styleMask.insert(.nonactivatingPanel)\n  }\n}",
+                "import AppKit\nfunc makePanel() -> NSPanel {\n  let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)\n  panel.styleMask.insert(.nonactivatingPanel)\n  return panel\n}",
             ]),
             ..Examples::default()
         }
@@ -76,9 +76,15 @@ fn check_panel_subclasses(file: &SourceFile, reporter: &mut Reporter) {
             .and_then(|target_parts| extensions_by_target.get(&target_parts))
             .map_or(&[], Vec::as_slice);
 
-        let first_nonactivating = first_nonactivating_in_subclass(file, decl)
-            .or_else(|| matching_exts.iter().find_map(|&ext| first_nonactivating_in_subclass(file, ext)));
-        let Some(first_nonactivating) = first_nonactivating else { continue };
+        let (mut init_nonactivating, mut post_init_nonactivating) = nonactivating_in_subclass(file, decl);
+        for &ext in matching_exts {
+            let (ext_init, ext_post) = nonactivating_in_subclass(file, ext);
+            init_nonactivating |= ext_init;
+            post_init_nonactivating = post_init_nonactivating.or(ext_post);
+        }
+        if !init_nonactivating && post_init_nonactivating.is_none() {
+            continue;
+        }
 
         let (mut configured, mut true_assignment) = hides_on_deactivate_state(file, decl);
         for &ext in matching_exts {
@@ -97,12 +103,14 @@ fn check_panel_subclasses(file: &SourceFile, reporter: &mut Reporter) {
                 "`hidesOnDeactivate = true` conflicts with `.nonactivatingPanel`; set `hidesOnDeactivate = false` so the panel stays visible when the app is inactive.",
             );
             reporter.unless(Query::Global(root.to_string()));
-        } else if !configured {
-            let (start, end) = node_range(file, first_nonactivating);
+        } else if let Some(site) = post_init_nonactivating
+            && !configured
+        {
+            let (start, end) = node_range(file, site);
             reporter.report(
                 start,
                 end,
-                "`NSPanel.hidesOnDeactivate` defaults to `true`; set `hidesOnDeactivate = false` when using `.nonactivatingPanel` so the panel does not hide whenever the app is inactive.",
+                "Adding `.nonactivatingPanel` to `styleMask` after initialization leaves `NSPanel.hidesOnDeactivate` as `true`; set `hidesOnDeactivate = false` so the panel does not hide whenever the app is inactive.",
             );
             reporter.unless(Query::Global(root.to_string()));
         }
@@ -111,7 +119,8 @@ fn check_panel_subclasses(file: &SourceFile, reporter: &mut Reporter) {
 
 struct PanelInstance {
     root: &'static str,
-    nonactivating_node: Option<usize>,
+    init_nonactivating: bool,
+    post_init_nonactivating: Option<usize>,
     configured: bool,
     true_assignment: Option<usize>,
 }
@@ -124,23 +133,20 @@ fn check_panel_instances(file: &SourceFile, reporter: &mut Reporter) {
 
     for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
         let Some(root) = panel_constructor_root(file, call) else { continue };
-        let nonactivating_node =
-            labeled_arg_value(file, call, "styleMask").filter(|&arg| contains_nonactivating(file, arg));
+        let init_nonactivating =
+            labeled_arg_value(file, call, "styleMask").is_some_and(|arg| contains_nonactivating(file, arg));
         let Some(scope) = instance_scope(file, call) else {
-            if let Some(site) = nonactivating_node {
-                let (start, end) = node_range(file, site);
-                reporter.report(
-                    start,
-                    end,
-                    "`NSPanel.hidesOnDeactivate` defaults to `true`; set `hidesOnDeactivate = false` when using `.nonactivatingPanel` so the panel does not hide whenever the app is inactive.",
-                );
-                reporter.unless(Query::Global(root.to_string()));
-            }
             continue;
         };
         let target_name = assigned_target_name(file, call);
         let idx = instances.len();
-        instances.push(PanelInstance { root, nonactivating_node, configured: false, true_assignment: None });
+        instances.push(PanelInstance {
+            root,
+            init_nonactivating,
+            post_init_nonactivating: None,
+            configured: false,
+            true_assignment: None,
+        });
         if let Some(name) = target_name {
             panel_names.insert(name);
             by_scope_and_name.insert((scope, name), Some(idx));
@@ -184,7 +190,7 @@ fn check_panel_instances(file: &SourceFile, reporter: &mut Reporter) {
                 let Some(receiver) = syntax.children(lhs).first() else { continue };
                 let Some((name, is_self_prefixed)) = receiver_var_name(file, receiver) else { continue };
                 if let Some(idx) = lookup_instance(file, seq, name, is_self_prefixed, &by_scope_and_name) {
-                    instances[idx].nonactivating_node.get_or_insert(seq);
+                    instances[idx].post_init_nonactivating.get_or_insert(seq);
                 }
             }
             Some("hidesOnDeactivate") => {
@@ -224,13 +230,15 @@ fn check_panel_instances(file: &SourceFile, reporter: &mut Reporter) {
         let Some(receiver) = syntax.children(style_mask_expr).first() else { continue };
         let Some((name, is_self_prefixed)) = receiver_var_name(file, receiver) else { continue };
         if let Some(idx) = lookup_instance(file, call, name, is_self_prefixed, &by_scope_and_name) {
-            instances[idx].nonactivating_node.get_or_insert(call);
+            instances[idx].post_init_nonactivating.get_or_insert(call);
         }
     }
 
     let mut reported_nodes: HashSet<usize> = HashSet::new();
     for instance in instances {
-        let Some(site) = instance.nonactivating_node else { continue };
+        if !instance.init_nonactivating && instance.post_init_nonactivating.is_none() {
+            continue;
+        }
         if let Some(true_node) = instance.true_assignment
             && !instance.configured
         {
@@ -243,12 +251,15 @@ fn check_panel_instances(file: &SourceFile, reporter: &mut Reporter) {
                 );
                 reporter.unless(Query::Global(instance.root.to_string()));
             }
-        } else if !instance.configured && reported_nodes.insert(site) {
+        } else if let Some(site) = instance.post_init_nonactivating
+            && !instance.configured
+            && reported_nodes.insert(site)
+        {
             let (start, end) = node_range(file, site);
             reporter.report(
                 start,
                 end,
-                "`NSPanel.hidesOnDeactivate` defaults to `true`; set `hidesOnDeactivate = false` when using `.nonactivatingPanel` so the panel does not hide whenever the app is inactive.",
+                "Adding `.nonactivatingPanel` to `styleMask` after initialization leaves `NSPanel.hidesOnDeactivate` as `true`; set `hidesOnDeactivate = false` so the panel does not hide whenever the app is inactive.",
             );
             reporter.unless(Query::Global(instance.root.to_string()));
         }
@@ -363,8 +374,10 @@ fn overrides_hides_on_deactivate(file: &SourceFile, class_decl: usize) -> bool {
     false
 }
 
-fn first_nonactivating_in_subclass(file: &SourceFile, class_decl: usize) -> Option<usize> {
+fn nonactivating_in_subclass(file: &SourceFile, class_decl: usize) -> (bool, Option<usize>) {
     let syntax = &file.syntax;
+    let mut init_nonactivating = false;
+    let mut post_init = None;
     // 1. super.init(... styleMask: ...)
     for call in syntax.of_kind_within(NodeKind::FunctionCallExpr, class_decl) {
         if crosses_nested_type(file, call, class_decl) {
@@ -382,7 +395,8 @@ fn first_nonactivating_in_subclass(file: &SourceFile, class_decl: usize) -> Opti
             && let Some(arg) = labeled_arg_value(file, call, "styleMask")
             && contains_nonactivating(file, arg)
         {
-            return Some(arg);
+            init_nonactivating = true;
+            break;
         }
     }
     // 2. self.styleMask = ... or styleMask = ...
@@ -395,32 +409,36 @@ fn first_nonactivating_in_subclass(file: &SourceFile, class_decl: usize) -> Opti
             continue;
         }
         if is_self_member(file, lhs, "styleMask") && contains_nonactivating(file, rhs) {
-            return Some(seq);
+            post_init = Some(seq);
+            break;
         }
     }
     // 3. self.styleMask.insert/formUnion(.nonactivatingPanel) or styleMask.insert/formUnion(.nonactivatingPanel)
-    for call in syntax.of_kind_within(NodeKind::FunctionCallExpr, class_decl) {
-        if crosses_nested_type(file, call, class_decl) {
-            continue;
-        }
-        let Some(callee) = syntax.children(call).first() else { continue };
-        let callee = ungroup(file, callee);
-        if !matches!(accessed_member(file, callee), Some("insert" | "formUnion")) {
-            continue;
-        }
-        let Some(list) = syntax.children(call).get(1).filter(|&l| syntax.kind(l) == NodeKind::ArgumentList) else {
-            continue;
-        };
-        if !contains_nonactivating(file, list) {
-            continue;
-        }
-        if let Some(receiver) = syntax.children(callee).first()
-            && is_self_member(file, receiver, "styleMask")
-        {
-            return Some(call);
+    if post_init.is_none() {
+        for call in syntax.of_kind_within(NodeKind::FunctionCallExpr, class_decl) {
+            if crosses_nested_type(file, call, class_decl) {
+                continue;
+            }
+            let Some(callee) = syntax.children(call).first() else { continue };
+            let callee = ungroup(file, callee);
+            if !matches!(accessed_member(file, callee), Some("insert" | "formUnion")) {
+                continue;
+            }
+            let Some(list) = syntax.children(call).get(1).filter(|&l| syntax.kind(l) == NodeKind::ArgumentList) else {
+                continue;
+            };
+            if !contains_nonactivating(file, list) {
+                continue;
+            }
+            if let Some(receiver) = syntax.children(callee).first()
+                && is_self_member(file, receiver, "styleMask")
+            {
+                post_init = Some(call);
+                break;
+            }
         }
     }
-    None
+    (init_nonactivating, post_init)
 }
 
 fn hides_on_deactivate_state(file: &SourceFile, scope: usize) -> (bool, Option<usize>) {
@@ -659,15 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn nonactivatingPanel_SubclassMissingOrTrue_Reports() {
-        let omitted = r#"
-import AppKit
-final class FloatingPanel: NSPanel {
-    init() {
-        super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)
-    }
-}
-"#;
+    fn nonactivatingPanel_SubclassPostInitOrExplicitTrue_Reports() {
         let explicit_true = r#"
 import AppKit
 final class FloatingPanel: NSPanel {
@@ -702,18 +712,26 @@ final class FloatingPanel: NSPanel {
     }
 }
 "#;
-        for source in [omitted, explicit_true, self_true, insert_omitted, assign_style_mask] {
+        for source in [explicit_true, self_true, insert_omitted, assign_style_mask] {
             assert_eq!(found(&[source]), vec![1], "{source}");
         }
     }
 
     #[test]
-    fn nonactivatingPanel_SubclassFalseOrOverride_Allows() {
-        let set_false = r#"
+    fn nonactivatingPanel_SubclassInitNonactivatingFalseOrOverride_Allows() {
+        let init_only = r#"
 import AppKit
 final class FloatingPanel: NSPanel {
     init() {
-        super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)
+        super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+    }
+}
+"#;
+        let set_false = r#"
+import AppKit
+final class FloatingPanel: NSPanel {
+    func configure() {
+        styleMask.insert(.nonactivatingPanel)
         hidesOnDeactivate = false
     }
 }
@@ -722,7 +740,8 @@ final class FloatingPanel: NSPanel {
 import AppKit
 final class FloatingPanel: NSPanel {
     init() {
-        super.init(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+        super.init(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        styleMask.insert(.nonactivatingPanel)
         configure()
     }
     func configure() {
@@ -737,23 +756,29 @@ final class FloatingPanel: NSPanel {
         get { false }
         set {}
     }
-    init() {
-        super.init(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+    func configure() {
+        styleMask.insert(.nonactivatingPanel)
     }
 }
 "#;
-        for source in [set_false, set_self_false_in_helper, overridden] {
+        for source in [init_only, set_false, set_self_false_in_helper, overridden] {
             assert_eq!(found(&[source]), vec![0], "{source}");
         }
     }
 
     #[test]
-    fn nonactivatingPanel_LocalInstance_ReportsUnlessFalse() {
-        let missing = r#"
+    fn nonactivatingPanel_LocalInstance_ReportsPostInitOrExplicitTrueOnly() {
+        let init_only = r#"
 import AppKit
 func makePanel() -> NSPanel {
     let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)
     return panel
+}
+"#;
+        let bare_init = r#"
+import AppKit
+func makePanel() -> NSPanel {
+    NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
 }
 "#;
         let explicit_true = r#"
@@ -772,10 +797,19 @@ func makePanel() -> NSPanel {
     return panel
 }
 "#;
+        let assign_missing = r#"
+import AppKit
+func makePanel() -> NSPanel {
+    let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+    panel.styleMask = [.nonactivatingPanel]
+    return panel
+}
+"#;
         let valid_false = r#"
 import AppKit
 func makePanel() -> NSPanel {
-    let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled], backing: .buffered, defer: false)
+    let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+    panel.styleMask.insert(.nonactivatingPanel)
     panel.hidesOnDeactivate = false
     return panel
 }
@@ -783,15 +817,18 @@ func makePanel() -> NSPanel {
         let valid_property = r#"
 import AppKit
 final class Controller {
-    let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+    let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
     init() {
+        panel.styleMask.insert(.nonactivatingPanel)
         panel.hidesOnDeactivate = false
     }
 }
 "#;
-        assert_eq!(found(&[missing]), vec![1]);
+        assert_eq!(found(&[init_only]), vec![0]);
+        assert_eq!(found(&[bare_init]), vec![0]);
         assert_eq!(found(&[explicit_true]), vec![1]);
         assert_eq!(found(&[insert_missing]), vec![1]);
+        assert_eq!(found(&[assign_missing]), vec![1]);
         assert_eq!(found(&[valid_false]), vec![0]);
         assert_eq!(found(&[valid_property]), vec![0]);
     }
@@ -894,11 +931,13 @@ extension FloatingPanel {
 import AppKit
 func makePanel(flag: Bool) -> NSPanel {
     if flag {
-        let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        panel.styleMask.insert(.nonactivatingPanel)
         panel.hidesOnDeactivate = false
         return panel
     } else {
-        let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        panel.styleMask.insert(.nonactivatingPanel)
         return panel
     }
 }
@@ -907,11 +946,13 @@ func makePanel(flag: Bool) -> NSPanel {
 import AppKit
 func makePanel(flag: Bool) -> NSPanel {
     if flag {
-        let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        panel.styleMask.insert(.nonactivatingPanel)
         panel.hidesOnDeactivate = false
         return panel
     } else {
-        let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        panel.styleMask.insert(.nonactivatingPanel)
         panel.hidesOnDeactivate = false
         return panel
     }
@@ -1017,7 +1058,8 @@ final class FloatingPanel: NSPanel {
 import AppKit
 struct Other { var hidesOnDeactivate = true }
 func makePanel(flag: Bool) -> NSPanel {
-    let panel = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel], backing: .buffered, defer: false)
+    let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+    panel.styleMask.insert(.nonactivatingPanel)
     if flag {
         let panel = Other()
         panel.hidesOnDeactivate = false
