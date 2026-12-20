@@ -3,7 +3,7 @@ use super::safety::{is_iterated_sequence, self_member};
 use super::strings;
 use super::types::{Types, ungroup};
 use crate::module::Query;
-use crate::norm::{Examples, Norm, Options, Reporter};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::{NodeKind, SourceFile};
 
@@ -22,6 +22,7 @@ impl Norm for DispatchGlobalAsyncInLoop {
             "https://developer.apple.com/documentation/dispatch/dispatchqueue/2016088-concurrentperform",
         ],
         source: Community,
+        options: &[OptionSpec::integer("min_iterations", DEFAULT_MIN_ITERATIONS)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let min_iterations = options.integer("min_iterations", DEFAULT_MIN_ITERATIONS);

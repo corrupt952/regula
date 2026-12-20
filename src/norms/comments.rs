@@ -1,6 +1,6 @@
 use super::{regex, strings};
 use crate::module::Query;
-use crate::norm::{Edit, Examples, Norm, Options, Reporter, StyleExamples, style_examples};
+use crate::norm::{Edit, Examples, Norm, OptionSpec, Options, Reporter, StyleExamples, style_examples};
 use crate::syntax::TokenKind;
 use crate::syntax::{DeclKind, SourceFile};
 use std::collections::HashSet;
@@ -13,6 +13,7 @@ impl Norm for MarkFormat {
         group: Style,
         description: "Write a MARK as `// MARK: - Name` or `// MARK: Name`, or only as `// MARK: - Name` under `enforced_style = \"dash\"` (option: enforced_style)",
         autocorrect: Safe,
+        options: &[OptionSpec::style("enforced_style", "supported_styles", &["either", "dash"])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let dash_only = options.style("enforced_style", "supported_styles", &["either", "dash"]) == "dash";
@@ -76,6 +77,21 @@ pub(super) struct MarkSectionName;
 const MORE_SECTIONS: [&str; 5] =
     ["Default implementations", "Protocol implementation", "Call tracking", "Return value control", "Error control"];
 
+const DEFAULT_SECTIONS: [&str; super::order::ORDER.len() + MORE_SECTIONS.len()] = {
+    let mut sections = [""; super::order::ORDER.len() + MORE_SECTIONS.len()];
+    let mut index = 0;
+    while index < super::order::ORDER.len() {
+        sections[index] = super::order::ORDER[index].1;
+        index += 1;
+    }
+    let mut extra = 0;
+    while extra < MORE_SECTIONS.len() {
+        sections[super::order::ORDER.len() + extra] = MORE_SECTIONS[extra];
+        extra += 1;
+    }
+    sections
+};
+
 struct Named<'a> {
     names: HashSet<&'a str>,
     types: Vec<String>,
@@ -114,12 +130,12 @@ impl Norm for MarkSectionName {
         id: "mark-section-name",
         group: Style,
         on_by_default: false,
-        description: "Name a `// MARK: -` section from `sections`, by default the sections `member-order` writes, `Default implementations` and those of a test double (protocol implementation, call tracking, return value control, error control), or after a type: one the file declares or extends, a protocol a type of the file conforms to, or any type or protocol the run or the SDK declares, such as a superclass whose methods the section overrides; a subsection without the dash is named freely (option: sections)"
+        description: "Name a `// MARK: -` section from `sections`, by default the sections `member-order` writes, `Default implementations` and those of a test double (protocol implementation, call tracking, return value control, error control), or after a type: one the file declares or extends, a protocol a type of the file conforms to, or any type or protocol the run or the SDK declares, such as a superclass whose methods the section overrides; a subsection without the dash is named freely (option: sections)",
+        options: &[OptionSpec::strings("sections", &DEFAULT_SECTIONS)],
     }
     #[expect(clippy::disallowed_methods, reason = "`// MARK: - ` is the section comment Xcode defines")]
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        let defaults: Vec<&str> = super::order::ORDER.iter().map(|(_, label)| *label).chain(MORE_SECTIONS).collect();
-        let sections = options.strings("sections", &defaults);
+        let sections = options.strings("sections", &DEFAULT_SECTIONS);
         let mut named = None;
         for token in &file.tokens {
             if token.kind != TokenKind::LineComment {

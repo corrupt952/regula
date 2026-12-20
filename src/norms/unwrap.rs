@@ -3,7 +3,7 @@ use super::nodes::{
     node_text,
 };
 use super::strings;
-use crate::norm::{Examples, Norm, Options, Reporter, StyleExamples, style_examples};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter, StyleExamples, style_examples};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::{NodeKind, SourceFile};
 
@@ -50,6 +50,10 @@ impl Norm for ForceUnwrapping {
         description: "Unwrap with `if let`, `guard let` or `??` instead of `!`; a call listed in `ignored_literal_argument_functions`, such as `URL(string:)`, whose arguments are all plain string literals stays (options: enforced_style, ignored_literal_argument_functions, empty by default)",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::style("enforced_style", "supported_styles", FORCE_STYLES),
+            OptionSpec::strings("ignored_literal_argument_functions", &[]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let style = options.style("enforced_style", "supported_styles", FORCE_STYLES);
@@ -101,6 +105,8 @@ impl Norm for ForceUnwrapping {
     }
 }
 
+const IUO_STYLES: &[&str] = &["all_except_iboutlets", "all", "weak_except_iboutlets"];
+
 pub(super) struct ImplicitlyUnwrappedOptional;
 
 impl Norm for ImplicitlyUnwrappedOptional {
@@ -111,13 +117,10 @@ impl Norm for ImplicitlyUnwrappedOptional {
         description: "Declare `T?` rather than `T!` (option: enforced_style)",
         source: Community,
         on_by_default: false,
+        options: &[OptionSpec::style("enforced_style", "supported_styles", IUO_STYLES)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        let style = options.style(
-            "enforced_style",
-            "supported_styles",
-            &["all_except_iboutlets", "all", "weak_except_iboutlets"],
-        );
+        let style = options.style("enforced_style", "supported_styles", IUO_STYLES);
         let syntax = &file.syntax;
         for index in syntax.of_kind(NodeKind::ImplicitlyUnwrappedOptionalType) {
             let node = &syntax.nodes[index];
@@ -186,6 +189,7 @@ impl Norm for UnownedVariableCapture {
         description: "Capture `weak` rather than `unowned` (option: allow_explicit_unsafe_unowned)",
         source: Community,
         on_by_default: false,
+        options: &[OptionSpec::boolean("allow_explicit_unsafe_unowned", false)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let allow_unsafe = options.boolean("allow_explicit_unsafe_unowned", false);

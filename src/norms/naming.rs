@@ -2,7 +2,7 @@ use super::nodes::{code_slice, function_name_token, is_test_function, node_text}
 use super::types::Types;
 use super::{has_word_prefix, regex, strings};
 use crate::module::{Check, Query, inherited, name_key};
-use crate::norm::{Examples, Norm, Options, Reporter, StyleExamples};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter, StyleExamples};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::TokenKind;
 use crate::syntax::{Context, DeclKind, NodeKind, SourceFile};
@@ -15,7 +15,11 @@ impl Norm for ProtocolSuffix {
         file_local: true,
         group: Naming,
         on_by_default: false,
-        description: "End a protocol name with `Protocol` (options: suffix, allowed)"
+        description: "End a protocol name with `Protocol` (options: suffix, allowed)",
+        options: &[
+            OptionSpec::string("suffix", "Protocol"),
+            OptionSpec::strings("allowed", &[]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let suffix = options.string("suffix", "Protocol");
@@ -55,7 +59,12 @@ impl Norm for BoolNamePrefix {
             "Whether a name leads with a third-person verb or holds a past participle is read from its spelling, as regula carries no dictionary: a first word ending in `s` (not `ss` or `us`), or a first or last word ending in `ed`, counts as one. A noun so spelled, such as `canvas`, `bias` or `speed`, therefore passes as an assertion and is not reported. Set `accept_verb_forms = false` to report such names too.",
         ],
         group: Naming,
-        description: "Name a Boolean as an assertion about its owner (is, has, should, can, did, allows, needs, ...), as the Swift API Design Guidelines ask; a name led by a third-person verb (`throws...`) or a past participle (`completed`, `...Supported`) already reads so unless `accept_verb_forms = false`; a property counts as Boolean when it is annotated `Bool` or its initial value is a Boolean literal, `!`, `&&` or `||` of Booleans, an `is` check, or a comparison of two values of the same known type (options: prefixes, exempt_suffixes, matched by whole words and ignoring case, accept_verb_forms)"
+        description: "Name a Boolean as an assertion about its owner (is, has, should, can, did, allows, needs, ...), as the Swift API Design Guidelines ask; a name led by a third-person verb (`throws...`) or a past participle (`completed`, `...Supported`) already reads so unless `accept_verb_forms = false`; a property counts as Boolean when it is annotated `Bool` or its initial value is a Boolean literal, `!`, `&&` or `||` of Booleans, an `is` check, or a comparison of two values of the same known type (options: prefixes, exempt_suffixes, matched by whole words and ignoring case, accept_verb_forms)",
+        options: &[
+            OptionSpec::strings("prefixes", BOOL_PREFIXES),
+            OptionSpec::strings("exempt_suffixes", &[]),
+            OptionSpec::boolean("accept_verb_forms", true),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let prefixes = bool_prefixes(options);
@@ -156,7 +165,11 @@ impl Norm for EventHandlerPrefix {
     norm_meta! {
         id: "event-handler-prefix",
         group: Naming,
-        description: "Name an event handler `did...` or `will...`, not `handle...` or `on...`; an `on...` function that registers a closure (a parameter written with a function type) is exempt, one with a parameter type neither the run nor the SDK declares is left alone because that type may name a function type, and so is a `@Test` function, which the test framework calls and which is named for what it checks (options: forbidden, registration)"
+        description: "Name an event handler `did...` or `will...`, not `handle...` or `on...`; an `on...` function that registers a closure (a parameter written with a function type) is exempt, one with a parameter type neither the run nor the SDK declares is left alone because that type may name a function type, and so is a `@Test` function, which the test framework calls and which is named for what it checks (options: forbidden, registration)",
+        options: &[
+            OptionSpec::strings("forbidden", &["handle", "on"]),
+            OptionSpec::strings("registration", &["on"]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let forbidden = options.strings("forbidden", &["handle", "on"]);
@@ -266,14 +279,13 @@ fn suggested_bool_name(name: &str, prefixes: &[&str], verb_forms: bool) -> Optio
     (participle && prefixes.contains(&"is")).then(|| format!("is{}", upper_first(name)))
 }
 
+const BOOL_PREFIXES: &[&str] = &[
+    "is", "has", "should", "can", "did", "will", "was", "allows", "needs", "wants", "uses", "supports", "requires",
+    "contains", "accepts", "shows", "includes",
+];
+
 fn bool_prefixes(options: &Options) -> Vec<&str> {
-    options.strings(
-        "prefixes",
-        &[
-            "is", "has", "should", "can", "did", "will", "was", "allows", "needs", "wants", "uses", "supports",
-            "requires", "contains", "accepts", "shows", "includes",
-        ],
-    )
+    options.strings("prefixes", BOOL_PREFIXES)
 }
 
 #[expect(clippy::disallowed_methods, reason = "the norm checks the spelling of the Boolean's name itself")]
@@ -362,6 +374,8 @@ fn returns_self(file: &SourceFile, decl: &crate::syntax::Decl, name: usize) -> b
     tail.any(|text| text == "->") && tail.next() == Some("Self")
 }
 
+const LOCALIZATION_KEY_PATTERN: &str = r#"^"[a-z][A-Za-z0-9]*(\.[a-z][A-Za-z0-9]*)+"$"#;
+
 pub(super) struct LocalizationKeyShape;
 
 impl Norm for LocalizationKeyShape {
@@ -369,10 +383,15 @@ impl Norm for LocalizationKeyShape {
         id: "localization-key-shape",
         group: Naming,
         on_by_default: false,
-        description: "Write a localization key as dot-separated lowerCamelCase, such as `settings.general.title` (option: pattern)"
+        description: "Write a localization key as dot-separated lowerCamelCase, such as `settings.general.title` (option: pattern)",
+        options: &[OptionSpec::string("pattern", LOCALIZATION_KEY_PATTERN)],
+    }
+    fn validate_options(&self, options: &Options) -> Result<(), String> {
+        regex(options.string("pattern", LOCALIZATION_KEY_PATTERN))?;
+        Ok(())
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        let pattern = regex(options.string("pattern", r#"^"[a-z][A-Za-z0-9]*(\.[a-z][A-Za-z0-9]*)+"$"#))?;
+        let pattern = regex(options.string("pattern", LOCALIZATION_KEY_PATTERN))?;
         let syntax = &file.syntax;
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let parts = syntax.children(call);
@@ -449,7 +468,17 @@ impl Norm for ConstantNaming {
     norm_meta! {
         id: "constant-naming",
         group: Naming,
-        description: "Name a constant in lowerCamelCase, without a `k` prefix or SCREAMING_SNAKE_CASE; the suggested name keeps the words in `acronyms` uppercase, and a name matching a pattern in `allowed`, such as one that mirrors a C macro, stays (options: acronyms, allowed)"
+        description: "Name a constant in lowerCamelCase, without a `k` prefix or SCREAMING_SNAKE_CASE; the suggested name keeps the words in `acronyms` uppercase, and a name matching a pattern in `allowed`, such as one that mirrors a C macro, stays (options: acronyms, allowed)",
+        options: &[
+            OptionSpec::strings("acronyms", ACRONYMS),
+            OptionSpec::strings("allowed", &[]),
+        ],
+    }
+    fn validate_options(&self, options: &Options) -> Result<(), String> {
+        for pattern in options.strings("allowed", &[]) {
+            regex(pattern)?;
+        }
+        Ok(())
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let acronyms = options.strings("acronyms", ACRONYMS);
@@ -751,6 +780,13 @@ impl Norm for IdentifierCase {
         description: "Start the name of a variable, constant, function, parameter or enum case with a lowercase letter and write it without `_` inside (lowerCamelCase); a name that starts with `_`, a backticked name, a name that `override` fixes, a constant that constant-naming owns, and a `_` inside the name of a `@Test` function or of a `test` method without parameters in an XCTestCase subclass stay (options: allowed)",
         references: &["https://www.swift.org/documentation/api-design-guidelines/#follow-case-conventions"],
         source: Community,
+        options: &[OptionSpec::strings("allowed", &[])],
+    }
+    fn validate_options(&self, options: &Options) -> Result<(), String> {
+        for pattern in options.strings("allowed", &[]) {
+            regex(pattern)?;
+        }
+        Ok(())
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let allowed =

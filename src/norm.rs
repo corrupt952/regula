@@ -166,18 +166,53 @@ impl Source {
     }
 }
 
-pub(crate) type OptionsRead = std::sync::Arc<std::sync::Mutex<Vec<(String, toml::Value)>>>;
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecordedKind {
+    Integer,
+    Boolean,
+    Text,
+    Texts,
+    TextOrTexts,
+    Style { supported_key: String, supported: Vec<String> },
+}
+
+#[cfg(test)]
+impl RecordedKind {
+    pub(crate) fn from_kind(kind: Kind<'_>) -> Self {
+        match kind {
+            Kind::Integer => Self::Integer,
+            Kind::Boolean => Self::Boolean,
+            Kind::Text => Self::Text,
+            Kind::Texts => Self::Texts,
+            Kind::TextOrTexts => Self::TextOrTexts,
+            Kind::Style { supported_key, supported } => Self::Style {
+                supported_key: supported_key.to_string(),
+                supported: supported.iter().map(|style| (*style).to_string()).collect(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordedOption {
+    pub name: String,
+    pub kind: RecordedKind,
+    pub default: toml::Value,
+}
+
+#[cfg(test)]
+pub(crate) type OptionsRead = std::sync::Arc<std::sync::Mutex<Vec<RecordedOption>>>;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Options {
     pub values: BTreeMap<String, toml::Value>,
+    #[cfg(test)]
     pub read: Option<OptionsRead>,
-    pub errors: Option<OptionsErrors>,
 }
 
-pub(crate) type OptionsErrors = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
-
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind<'a> {
     Integer,
     Boolean,
@@ -185,6 +220,94 @@ pub(crate) enum Kind<'a> {
     Texts,
     TextOrTexts,
     Style { supported_key: &'a str, supported: &'a [&'a str] },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OptionSpec {
+    Integer { name: &'static str, default: usize },
+    Boolean { name: &'static str, default: bool },
+    Text { name: &'static str, default: &'static str },
+    Texts { name: &'static str, default: &'static [&'static str] },
+    TextOrTexts { name: &'static str, default: &'static [&'static str] },
+    Style { name: &'static str, supported_key: &'static str, supported: &'static [&'static str] },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OptionEntry {
+    pub name: &'static str,
+    pub kind: Kind<'static>,
+    pub default: toml::Value,
+}
+
+fn strings_value(items: &[&str]) -> toml::Value {
+    toml::Value::Array(items.iter().map(|item| toml::Value::String((*item).to_string())).collect())
+}
+
+impl OptionSpec {
+    pub(crate) const fn integer(name: &'static str, default: usize) -> Self {
+        Self::Integer { name, default }
+    }
+
+    pub(crate) const fn boolean(name: &'static str, default: bool) -> Self {
+        Self::Boolean { name, default }
+    }
+
+    pub(crate) const fn string(name: &'static str, default: &'static str) -> Self {
+        Self::Text { name, default }
+    }
+
+    pub(crate) const fn strings(name: &'static str, default: &'static [&'static str]) -> Self {
+        Self::Texts { name, default }
+    }
+
+    pub(crate) const fn string_or_strings(name: &'static str, default: &'static [&'static str]) -> Self {
+        Self::TextOrTexts { name, default }
+    }
+
+    pub(crate) const fn style(
+        name: &'static str,
+        supported_key: &'static str,
+        supported: &'static [&'static str],
+    ) -> Self {
+        Self::Style { name, supported_key, supported }
+    }
+
+    fn push_entries(self, out: &mut Vec<OptionEntry>) {
+        match self {
+            Self::Integer { name, default } => {
+                out.push(OptionEntry { name, kind: Kind::Integer, default: toml::Value::Integer(default as i64) });
+            }
+            Self::Boolean { name, default } => {
+                out.push(OptionEntry { name, kind: Kind::Boolean, default: toml::Value::Boolean(default) });
+            }
+            Self::Text { name, default } => {
+                out.push(OptionEntry { name, kind: Kind::Text, default: toml::Value::String(default.to_string()) });
+            }
+            Self::Texts { name, default } => {
+                out.push(OptionEntry { name, kind: Kind::Texts, default: strings_value(default) });
+            }
+            Self::TextOrTexts { name, default } => {
+                out.push(OptionEntry { name, kind: Kind::TextOrTexts, default: strings_value(default) });
+            }
+            Self::Style { name, supported_key, supported } => {
+                let default = supported[0];
+                out.push(OptionEntry {
+                    name,
+                    kind: Kind::Style { supported_key, supported },
+                    default: toml::Value::String(default.to_string()),
+                });
+                out.push(OptionEntry { name: supported_key, kind: Kind::Texts, default: strings_value(supported) });
+            }
+        }
+    }
+}
+
+pub(crate) fn option_entries(specs: &[OptionSpec]) -> Vec<OptionEntry> {
+    let mut entries = Vec::with_capacity(specs.len());
+    for &spec in specs {
+        spec.push_entries(&mut entries);
+    }
+    entries
 }
 
 pub(crate) const OPTION_TYPES: &str = "\"integer\", \"boolean\", \"string\" or \"strings\"";
@@ -247,36 +370,33 @@ impl Kind<'_> {
     }
 }
 
-pub(crate) fn type_name(value: &toml::Value) -> &'static str {
-    match value {
-        toml::Value::Integer(_) => "integer",
-        toml::Value::Boolean(_) => "boolean",
-        toml::Value::Array(_) => "strings",
-        _ => "string",
-    }
-}
-
 impl Options {
-    fn declare(&self, key: &str, kind: Kind, default: impl FnOnce() -> toml::Value) {
+    pub(crate) fn from_values(values: BTreeMap<String, toml::Value>) -> Self {
+        Self {
+            values,
+            #[cfg(test)]
+            read: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn record(&self, key: &str, kind: Kind<'_>, default: impl FnOnce() -> toml::Value) {
         let Some(read) = &self.read else { return };
         if let Ok(mut read) = read.lock() {
-            if read.iter().any(|(known, _)| known == key) {
+            if read.iter().any(|known| known.name == key) {
                 return;
             }
-            read.push((key.to_string(), default()));
-        }
-        if let (Some(errors), Some(value)) = (&self.errors, self.values.get(key))
-            && !kind.accepts(value)
-            && let Ok(mut errors) = errors.lock()
-        {
-            errors.push(kind.refusal(key, value));
+            read.push(RecordedOption {
+                name: key.to_string(),
+                kind: RecordedKind::from_kind(kind),
+                default: default(),
+            });
         }
     }
 
     pub(crate) fn strings<'a>(&'a self, key: &str, default: &[&'a str]) -> Vec<&'a str> {
-        self.declare(key, Kind::Texts, || {
-            toml::Value::Array(default.iter().map(|item| toml::Value::String(item.to_string())).collect())
-        });
+        #[cfg(test)]
+        self.record(key, Kind::Texts, || strings_value(default));
         match self.values.get(key) {
             Some(toml::Value::Array(items)) => items.iter().filter_map(toml::Value::as_str).collect(),
             _ => default.to_vec(),
@@ -284,9 +404,8 @@ impl Options {
     }
 
     pub(crate) fn string_or_strings<'a>(&'a self, key: &str, default: &[&'a str]) -> Vec<&'a str> {
-        self.declare(key, Kind::TextOrTexts, || {
-            toml::Value::Array(default.iter().map(|item| toml::Value::String(item.to_string())).collect())
-        });
+        #[cfg(test)]
+        self.record(key, Kind::TextOrTexts, || strings_value(default));
         match self.values.get(key) {
             Some(toml::Value::String(text)) => vec![text.as_str()],
             Some(toml::Value::Array(items)) => items.iter().filter_map(toml::Value::as_str).collect(),
@@ -295,7 +414,8 @@ impl Options {
     }
 
     pub(crate) fn string<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
-        self.declare(key, Kind::Text, || toml::Value::String(default.to_string()));
+        #[cfg(test)]
+        self.record(key, Kind::Text, || toml::Value::String(default.to_string()));
         match self.values.get(key) {
             Some(toml::Value::String(text)) => text,
             _ => default,
@@ -303,7 +423,8 @@ impl Options {
     }
 
     pub(crate) fn boolean(&self, key: &str, default: bool) -> bool {
-        self.declare(key, Kind::Boolean, || toml::Value::Boolean(default));
+        #[cfg(test)]
+        self.record(key, Kind::Boolean, || toml::Value::Boolean(default));
         match self.values.get(key) {
             Some(toml::Value::Boolean(value)) => *value,
             _ => default,
@@ -312,10 +433,12 @@ impl Options {
 
     pub(crate) fn style<'a>(&self, key: &str, supported_key: &str, supported: &[&'a str]) -> &'a str {
         let default = supported[0];
-        self.declare(key, Kind::Style { supported_key, supported }, || toml::Value::String(default.to_string()));
-        self.declare(supported_key, Kind::Texts, || {
-            toml::Value::Array(supported.iter().map(|style| toml::Value::String(style.to_string())).collect())
-        });
+        let _ = supported_key;
+        #[cfg(test)]
+        {
+            self.record(key, Kind::Style { supported_key, supported }, || toml::Value::String(default.to_string()));
+            self.record(supported_key, Kind::Texts, || strings_value(supported));
+        }
         let found = self
             .values
             .get(key)
@@ -325,7 +448,8 @@ impl Options {
     }
 
     pub(crate) fn integer(&self, key: &str, default: usize) -> usize {
-        self.declare(key, Kind::Integer, || toml::Value::Integer(default as i64));
+        #[cfg(test)]
+        self.record(key, Kind::Integer, || toml::Value::Integer(default as i64));
         match self.values.get(key) {
             Some(toml::Value::Integer(value)) if *value >= 0 => *value as usize,
             _ => default,
@@ -580,6 +704,12 @@ pub(crate) trait Norm {
     fn style_examples(&self) -> Vec<StyleExamples> {
         Vec::new()
     }
+    fn options(&self) -> &'static [OptionSpec] {
+        &[]
+    }
+    fn validate_options(&self, _options: &Options) -> Result<(), String> {
+        Ok(())
+    }
     fn declared_options(&self) -> Option<Vec<DeclaredOption>> {
         None
     }
@@ -674,6 +804,12 @@ macro_rules! norm_meta {
     (example_conformances: $value:expr $(, $($rest:tt)*)?) => {
         fn example_conformances(&self) -> &'static [(&'static str, &'static str)] {
             $value
+        }
+        $(norm_meta! { $($rest)* })?
+    };
+    (options: $value:expr $(, $($rest:tt)*)?) => {
+        fn options(&self) -> &'static [$crate::norm::OptionSpec] {
+            const { $value }
         }
         $(norm_meta! { $($rest)* })?
     };

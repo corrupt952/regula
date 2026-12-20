@@ -1,5 +1,5 @@
 use super::strings;
-use crate::norm::{Examples, Measured, Norm, Options, Reporter, StyleExamples, style_examples};
+use crate::norm::{Examples, Measured, Norm, OptionSpec, Options, Reporter, StyleExamples, style_examples};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::{Children, Decl, DeclKind, NodeKind, SourceFile};
 use std::cell::OnceCell;
@@ -200,6 +200,11 @@ impl Norm for FunctionBodyLength {
         description: "Keep a function's body short",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::integer("max", 50),
+            OptionSpec::boolean("count_comments", false),
+            OptionSpec::strings("count_as_one", &[]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let max = options.integer("max", 50);
@@ -236,6 +241,11 @@ impl Norm for TypeBodyLength {
         description: "Keep a type's body short",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::integer("max", 250),
+            OptionSpec::boolean("count_comments", false),
+            OptionSpec::strings("count_as_one", &[]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let max = options.integer("max", 250);
@@ -278,6 +288,10 @@ impl Norm for FileLength {
         description: "Keep a file short",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::integer("max", 400),
+            OptionSpec::boolean("count_comments", true),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let max = options.integer("max", 400);
@@ -533,6 +547,10 @@ impl Norm for CyclomaticComplexity {
         description: "Keep a function's decision points few: `mccabe` counts each branch, loop, `catch`, ternary, `&&` and `||`; `statements` counts only branching statements, every `case` included and `fallthrough` taken off, and only in functions and initializers; `conditions` also counts each further condition of an `if`, `guard` or `while`, `??`, each optional-chained receiver and each iterating closure (options: enforced_style, max)",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::style("enforced_style", "supported_styles", CYCLOMATIC_STYLES),
+            OptionSpec::integer("max", 10),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let style = options.style("enforced_style", "supported_styles", CYCLOMATIC_STYLES);
@@ -589,6 +607,7 @@ impl Norm for CognitiveComplexity {
         description: "Keep a function easy to understand",
         source: Community,
         on_by_default: false,
+        options: &[OptionSpec::integer("max", 15)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         check_functions(file, options, reporter, 15, "Cognitive", true, |file, node, decl| {
@@ -675,6 +694,11 @@ impl Norm for BlockNesting {
         description: "Avoid deeply nested conditions and loops; a function or type declared inside a block starts again from no nesting",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::integer("max", 4),
+            OptionSpec::boolean("count_blocks", false),
+            OptionSpec::style("enforced_style_for_guard", "supported_styles_for_guard", &["flat", "nested"]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let max = options.integer("max", 4);
@@ -775,6 +799,15 @@ impl Norm for ParameterCount {
         description: "Avoid long parameter lists; an `override`, whose parameters its superclass fixes, is left alone",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::integer("max", 5),
+            OptionSpec::style(
+                "enforced_style_for_default_parameters",
+                "supported_styles_for_default_parameters",
+                DEFAULT_PARAMETER_STYLES,
+            ),
+            OptionSpec::integer("max_default_parameters", 3),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let max = options.integer("max", 5);
@@ -1011,6 +1044,7 @@ impl Norm for LargeTuple {
         group: Metrics,
         description: "Use a struct instead of a tuple of four or more elements; a tuple of three stays (option: max)",
         source: Community,
+        options: &[OptionSpec::integer("max", 3)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let max = options.integer("max", 3);
@@ -1102,6 +1136,12 @@ impl Norm for ClosureBodyLength {
         description: "Keep a closure's body short",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::integer("max", 30),
+            OptionSpec::strings("allowed_methods", &[]),
+            OptionSpec::boolean("count_comments", false),
+            OptionSpec::strings("count_as_one", &[]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let max = options.integer("max", 30);
@@ -1157,12 +1197,12 @@ mod tests {
     fn run_with_export<N: Norm>(norm: &N, source: &str) -> (Vec<crate::norm::Finding>, Vec<String>) {
         let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let values = [(METRICS_EXPORT.to_string(), toml::Value::Boolean(true))].into_iter().collect();
-        let options = Options { values, read: Some(read.clone()), ..Options::default() };
+        let options = Options { values, read: Some(read.clone()) };
         let file = SourceFile::parse("A.swift", source.to_string());
         let mut reporter = Reporter::new(norm.id(), norm.default_severity());
         assert_eq!(norm.check(&file, &options, &mut reporter), Ok(()));
         let names =
-            read.lock().expect("option discovery lock is available").iter().map(|(name, _)| name.clone()).collect();
+            read.lock().expect("option discovery lock is available").iter().map(|entry| entry.name.clone()).collect();
         (reporter.findings, names)
     }
 
@@ -1182,8 +1222,8 @@ mod tests {
     }
 
     fn assert_export_is_private<N: Norm>(norm: &N, source: &str) {
-        let discovered = crate::engine::options_read(norm);
-        assert!(!discovered.iter().any(|(name, _)| name == METRICS_EXPORT), "{discovered:?}");
+        let declared = crate::norm::option_entries(norm.options());
+        assert!(!declared.iter().any(|entry| entry.name == METRICS_EXPORT), "{declared:?}");
 
         let (findings, read) = run_with_export(norm, source);
         assert!(!read.iter().any(|name| name == METRICS_EXPORT), "{read:?}");

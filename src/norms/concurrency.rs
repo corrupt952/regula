@@ -565,6 +565,7 @@ impl Norm for NoDispatchSyncInAsync {
         description: "Do not call `DispatchQueue.sync` or `asyncAndWait` in async code: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, or a closure such code runs before the call returns; it blocks a thread of the cooperative pool, which does not grow to cover it (option: report_main_sync_outside_async, also report `DispatchQueue.main.sync` or `asyncAndWait` where code is not async; default false)",
         references: &["https://developer.apple.com/videos/play/wwdc2021/10254/"],
         source: Community,
+        options: &[crate::norm::OptionSpec::boolean("report_main_sync_outside_async", false)],
     }
     fn pending(&self) -> bool {
         true

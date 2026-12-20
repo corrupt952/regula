@@ -4516,6 +4516,7 @@ impl Norm for DeprecatedSwiftUiApiNorm {
         ],
         source: Community,
         on_by_default: true,
+        options: &[crate::norm::OptionSpec::strings("apis", &DEPRECATED_SWIFTUI_APIS)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let selected = options.strings("apis", &DEPRECATED_SWIFTUI_APIS);

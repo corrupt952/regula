@@ -1,7 +1,7 @@
 use super::nodes::{code_slice, node_range, unquoted};
 use super::strings;
 use crate::module::Query;
-use crate::norm::{Examples, Norm, Options, Reporter, StyleExamples};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter, StyleExamples};
 use crate::syntax::{Context, Decl, DeclKind, NodeKind, SourceFile, TokenKind};
 
 fn in_composition(file: &SourceFile, decl: &Decl, names: &[&str]) -> bool {
@@ -226,7 +226,22 @@ impl Norm for NoSystemDefault {
             "The initial value of a `static` stored property, such as a singleton's `shared` or a value in a `Live` namespace, is where a singleton or a namespace builds the real value and is not reported.",
             "A repository whose job is the system value itself, such as one that wraps FileManager or URLSession, turns the point-of-use check off with `check_point_of_use = false` in an override, or carries a suppression that says so.",
         ],
-        description: "Take what reads the system, an expression in `expressions` and `extra_expressions` (the clock, a UUID, the locale, the time zone, a shared NotificationCenter, FileManager or UserDefaults, NSApp and NSEvent state, and the like) or a value built with a constructor `constructors` matches (by default a `System...` type or a `...Repository`), as a required argument: not as a parameter's default, an instance property's initial value or, unless `check_point_of_use = false`, a read in a function, an initializer or a computed property; build the real value in the composition (a declaration named in `composition_names` and what it contains) or a `Live` namespace; a constructor whose name starts with a prefix in `test_double_prefixes` builds a test double and stays (options: expressions, extra_expressions, constructors, system_types, composition_names, check_point_of_use, test_double_prefixes)"
+        description: "Take what reads the system, an expression in `expressions` and `extra_expressions` (the clock, a UUID, the locale, the time zone, a shared NotificationCenter, FileManager or UserDefaults, NSApp and NSEvent state, and the like) or a value built with a constructor `constructors` matches (by default a `System...` type or a `...Repository`), as a required argument: not as a parameter's default, an instance property's initial value or, unless `check_point_of_use = false`, a read in a function, an initializer or a computed property; build the real value in the composition (a declaration named in `composition_names` and what it contains) or a `Live` namespace; a constructor whose name starts with a prefix in `test_double_prefixes` builds a test double and stays (options: expressions, extra_expressions, constructors, system_types, composition_names, check_point_of_use, test_double_prefixes)",
+        options: &[
+            OptionSpec::strings("expressions", SYSTEM_EXPRESSIONS),
+            OptionSpec::strings("extra_expressions", &[]),
+            OptionSpec::strings("constructors", SYSTEM_CONSTRUCTORS),
+            OptionSpec::strings("composition_names", &[]),
+            OptionSpec::boolean("check_point_of_use", true),
+            OptionSpec::strings("system_types", SYSTEM_TYPES),
+            OptionSpec::strings("test_double_prefixes", &[]),
+        ],
+    }
+    fn validate_options(&self, options: &Options) -> Result<(), String> {
+        for pattern in options.strings("constructors", SYSTEM_CONSTRUCTORS) {
+            super::regex(pattern)?;
+        }
+        Ok(())
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let expressions = options.strings("expressions", SYSTEM_EXPRESSIONS);
@@ -405,7 +420,8 @@ impl Norm for NoDefaultDependency {
             "A class, actor or protocol type is told from a value type through the declarations of the run and the SDK; a parameter whose type regula cannot find is not reported.",
             "A function type behind a typealias counts only when the parameter is `@escaping` or its default is a closure literal, so a `= nil` default of such a type is not reported.",
         ],
-        description: "Take a dependency, a parameter whose type is a protocol (`any P`, `some P` or a protocol the run or the SDK declares), a class, an actor or a function type, as a required argument with no default value, `nil` included, and reach a `Live` namespace or a `live()` factory only from the composition, so that a test cannot reach the real one by leaving the argument out or by building the type; the composition is a declaration named in `composition_names` and what it contains, and a `static` member, such as a `Live` namespace's own, builds the real one too (option: composition_names)"
+        description: "Take a dependency, a parameter whose type is a protocol (`any P`, `some P` or a protocol the run or the SDK declares), a class, an actor or a function type, as a required argument with no default value, `nil` included, and reach a `Live` namespace or a `live()` factory only from the composition, so that a test cannot reach the real one by leaving the argument out or by building the type; the composition is a declaration named in `composition_names` and what it contains, and a `static` member, such as a `Live` namespace's own, builds the real one too (option: composition_names)",
+        options: &[OptionSpec::strings("composition_names", &[])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let names = options.strings("composition_names", &[]);

@@ -2,7 +2,7 @@ use super::nodes::{bare, code_slice, generic_shadows, node_range, node_text};
 use super::strings;
 use super::types::ungroup;
 use crate::module::Query;
-use crate::norm::{Examples, Norm, Options, Reporter};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter};
 use crate::resources::ResourceCache;
 use crate::syntax::{NodeKind, SourceFile};
 use std::collections::HashSet;
@@ -15,6 +15,7 @@ impl Norm for UttypeExportedDeclaration {
         group: Safety,
         description: "Declare every `UTType(exportedAs:)` identifier under `UTExportedTypeDeclarations` in Info.plist (option: info_plist)",
         references: &["https://developer.apple.com/documentation/uniformtypeidentifiers/uttype/init(exportedas:conformingto:)"],
+        options: &[OptionSpec::string_or_strings("info_plist", &[])],
     }
 
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {

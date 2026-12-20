@@ -4,7 +4,7 @@ use super::strings;
 use super::types::{ExpressionType, ungroup};
 use super::uttype_info_plist::{decode_static_swift_string, unescape_swift_segment, unindent_multiline};
 use crate::module::Query;
-use crate::norm::{Examples, Norm, Options, Reporter};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter};
 use crate::resources::ResourceCache;
 use crate::syntax::{NodeKind, SourceFile};
 use std::collections::HashMap;
@@ -23,6 +23,7 @@ impl Norm for XcstringsLocalization {
         group: Lint,
         description: "Validate `String(localized:)` keys, `defaultValue` strings, and plural variations against `.xcstrings` String Catalogs (option: catalog)",
         references: &["https://developer.apple.com/documentation/xcode/localizing-and-varying-text-with-a-string-catalog"],
+        options: &[OptionSpec::string_or_strings("catalog", &[])],
     }
 
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {

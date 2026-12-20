@@ -242,8 +242,10 @@ fn leave_out_options(built_in: &dyn Norm, skipped: &crate::lua::LuaNorm, config:
         let keys: Vec<String> = settings.options.values.keys().filter(|key| declared.contains(key)).cloned().collect();
         for key in keys {
             let known = known.get_or_insert_with(|| {
-                let read = options_read(built_in).into_iter().map(|(key, _)| key);
-                read.chain(built_in.declared_options().unwrap_or_default().into_iter().map(|option| option.name))
+                let builtin =
+                    crate::norm::option_entries(built_in.options()).into_iter().map(|entry| entry.name.to_string());
+                builtin
+                    .chain(built_in.declared_options().unwrap_or_default().into_iter().map(|option| option.name))
                     .collect()
             });
             if known.contains(&key) {
@@ -326,9 +328,9 @@ fn configure_norm(norm: Box<dyn Norm>, config: &Config, validating: bool) -> Res
     if norm.profile() == Profile::BuiltIn && !settings.options.values.is_empty() {
         let merging = |key: &str| config.merges_default(norm.id(), key);
         if settings.options.values.iter().any(|(key, value)| value.is_array() && merging(key)) {
-            for (key, default) in options_read(norm.as_ref()) {
+            for entry in crate::norm::option_entries(norm.options()) {
                 if let (true, toml::Value::Array(mut merged), Some(toml::Value::Array(configured))) =
-                    (merging(&key), default, settings.options.values.get_mut(&key))
+                    (merging(entry.name), entry.default, settings.options.values.get_mut(entry.name))
                 {
                     for item in configured.drain(..) {
                         if !merged.contains(&item) {
@@ -410,6 +412,22 @@ fn validate_options(norm: &dyn Norm, options: &Options, at: &str) -> Result<(), 
     if options.values.is_empty() {
         return Ok(());
     }
+    if norm.profile() == Profile::BuiltIn {
+        let entries = crate::norm::option_entries(norm.options());
+        let refused: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| entry.kind.refused(entry.name, options.values.get(entry.name)?))
+            .collect();
+        if !refused.is_empty() {
+            return Err(format!("{at}: {}", refused.join("; ")));
+        }
+        let known: Vec<String> = entries.iter().map(|entry| entry.name.to_string()).collect();
+        unknown_options(at, norm.id(), options, &known)?;
+        if let Err(error) = norm.validate_options(options) {
+            return Err(format!("{at}: {error}"));
+        }
+        return Ok(());
+    }
     if let Some(declared) = norm.declared_options() {
         let names: Vec<String> = declared.iter().map(|option| option.name.clone()).collect();
         unknown_options(at, norm.id(), options, &names)?;
@@ -419,16 +437,6 @@ fn validate_options(norm: &dyn Norm, options: &Options, at: &str) -> Result<(), 
             .collect();
         if !refused.is_empty() {
             return Err(format!("{at}: {}", refused.join("; ")));
-        }
-    }
-    if norm.profile() == Profile::BuiltIn {
-        let (errors, read) = options_errors(norm, options);
-        if !errors.is_empty() {
-            return Err(format!("{at}: {}", errors.join("; ")));
-        }
-        if options.values.keys().any(|key| !read.contains(key)) {
-            let known: Vec<String> = options_read(norm).into_iter().map(|(key, _)| key).collect();
-            unknown_options(at, norm.id(), options, &known)?;
         }
     }
     Ok(())
@@ -1676,13 +1684,6 @@ pub(crate) fn apply_in<'a>(text: &str, range: std::ops::Range<usize>, edits: imp
     out
 }
 
-pub(crate) fn options_read(norm: &dyn Norm) -> Vec<(String, toml::Value)> {
-    let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let options = Options { read: Some(read.clone()), ..Options::default() };
-    run_examples(norm, &options);
-    read.lock().map_or_default(|read| read.clone())
-}
-
 pub(crate) type OptionShape = (String, Option<&'static str>, Option<toml::Value>);
 
 pub(crate) fn option_shapes(norm: &dyn Norm) -> Vec<OptionShape> {
@@ -1694,39 +1695,10 @@ pub(crate) fn option_shapes(norm: &dyn Norm) -> Vec<OptionShape> {
             .map(|option| (option.name, option.kind.map(crate::norm::Kind::name), None))
             .collect();
     }
-    options_read(norm)
+    crate::norm::option_entries(norm.options())
         .into_iter()
-        .map(|(key, default)| {
-            let kind = crate::norm::type_name(&default);
-            (key, Some(kind), Some(default))
-        })
+        .map(|entry| (entry.name.to_string(), Some(entry.kind.name()), Some(entry.default)))
         .collect()
-}
-
-fn options_errors(norm: &dyn Norm, values: &Options) -> (Vec<String>, Vec<String>) {
-    let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let options = Options { values: values.values.clone(), errors: Some(errors.clone()), read: Some(read.clone()) };
-    let failed = run_examples(norm, &options);
-    let mut found: Vec<String> = errors.lock().map_or_default(|errors| errors.clone());
-    found.extend(failed);
-    let read = read.lock().map_or_default(|read| read.iter().map(|(key, _)| key.clone()).collect());
-    (found, read)
-}
-
-fn run_examples(norm: &dyn Norm, options: &Options) -> Option<String> {
-    let examples = norm.examples();
-    let path = examples.path.clone().unwrap_or_else(|| "Example.swift".to_string());
-    let sources = examples.valid.iter().chain(&examples.invalid).chain(examples.fixed.iter().map(|(input, _)| input));
-    let mut failed = None;
-    for source in sources {
-        let file = SourceFile::parse(&path, strip_marks(source));
-        let mut reporter = Reporter::new(norm.id(), norm.default_severity());
-        if let Err(error) = norm.check(&file, options, &mut reporter) {
-            failed.get_or_insert(error);
-        }
-    }
-    failed
 }
 
 pub fn test_norm(configured: &Configured) -> Vec<String> {
@@ -1814,7 +1786,7 @@ pub fn test_norm(configured: &Configured) -> Vec<String> {
         }
     }
     for (set, variant) in &configured.norm.style_examples() {
-        let options = Options { values: set.iter().cloned().collect(), ..Options::default() };
+        let options = Options::from_values(set.iter().cloned().collect());
         let label = set
             .iter()
             .map(|(key, value)| format!("{key} = {}", crate::todo::value(value)))
@@ -1849,6 +1821,7 @@ struct Mark {
     message: Option<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn strip_marks(source: &str) -> String {
     split_marks(source).0
 }
@@ -2044,7 +2017,7 @@ mod tests {
             };
             check(norm.examples(), &Options::default());
             for (values, examples) in norm.style_examples() {
-                check(examples, &Options { values: values.into_iter().collect(), ..Options::default() });
+                check(examples, &Options::from_values(values.into_iter().collect()));
             }
         }
     }
@@ -2349,15 +2322,104 @@ regula.norm {
     }
 
     fn options_of(values: &[(String, toml::Value)]) -> Options {
-        Options { values: values.iter().cloned().collect(), ..Options::default() }
+        Options::from_values(values.iter().cloned().collect())
+    }
+
+    fn record_options(
+        norm: &dyn Norm,
+        examples: &Examples,
+        values: BTreeMap<String, toml::Value>,
+    ) -> Vec<crate::norm::RecordedOption> {
+        let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let options = Options { values, read: Some(read.clone()) };
+        let path = examples.path.as_deref().unwrap_or("Example.swift");
+        let sources =
+            examples.valid.iter().chain(&examples.invalid).chain(examples.fixed.iter().map(|(input, _)| input));
+        for source in sources {
+            let file = SourceFile::parse(path, strip_marks(source));
+            let mut reporter = Reporter::new(norm.id(), norm.default_severity());
+            assert!(norm.check(&file, &options, &mut reporter).is_ok(), "{}: {source}", norm.id());
+        }
+        read.lock().map_or_default(|read| read.clone())
+    }
+
+    #[test]
+    fn everyBuiltInNorm_DeclaredOptions_HaveNoDuplicatesAndValidDefaults() {
+        for norm in crate::norms::all() {
+            for spec in norm.options() {
+                if let crate::norm::OptionSpec::Style { supported, .. } = spec {
+                    assert!(!supported.is_empty(), "{}: style option has empty supported list", norm.id());
+                }
+            }
+            let entries = crate::norm::option_entries(norm.options());
+            let mut seen = HashSet::new();
+            for entry in &entries {
+                assert!(seen.insert(entry.name), "{}: duplicate option {:?}", norm.id(), entry.name);
+                assert!(
+                    !SETTINGS.contains(&entry.name),
+                    "{}: option {:?} collides with a norm setting",
+                    norm.id(),
+                    entry.name
+                );
+                assert_ne!(entry.name, "_regula_metrics_export", "{}: internal export option was declared", norm.id());
+            }
+            let defaults: Vec<(String, toml::Value)> =
+                entries.into_iter().map(|entry| (entry.name.to_string(), entry.default)).collect();
+            assert_eq!(validate_options(norm.as_ref(), &options_of(&defaults), norm.id()), Ok(()), "{}", norm.id());
+        }
+    }
+
+    #[test]
+    fn everyBuiltInNorm_DeclaredOptions_MatchOptionsActuallyReadByCheck() {
+        for norm in crate::norms::all() {
+            let declared: Vec<crate::norm::RecordedOption> = crate::norm::option_entries(norm.options())
+                .into_iter()
+                .map(|entry| crate::norm::RecordedOption {
+                    name: entry.name.to_string(),
+                    kind: crate::norm::RecordedKind::from_kind(entry.kind),
+                    default: entry.default,
+                })
+                .collect();
+            let actual = record_options(norm.as_ref(), &norm.examples(), BTreeMap::new());
+            assert_eq!(
+                actual,
+                declared,
+                "{}: declared options do not match options actually read by check()",
+                norm.id()
+            );
+
+            for (set, examples) in norm.style_examples() {
+                let values: BTreeMap<String, toml::Value> = set.into_iter().collect();
+                let styled_read = record_options(norm.as_ref(), &examples, values);
+                for recorded in &styled_read {
+                    let matching = declared.iter().find(|entry| entry.name == recorded.name);
+                    assert!(
+                        matching.is_some(),
+                        "{}: style_examples read undeclared option {:?}",
+                        norm.id(),
+                        recorded.name
+                    );
+                    assert_eq!(
+                        matching.map(|entry| &entry.kind),
+                        Some(&recorded.kind),
+                        "{}: style_examples option {:?} kind mismatch",
+                        norm.id(),
+                        recorded.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
     fn validateOptions_WithEveryBuiltInDefault_AcceptsIt() {
         for norm in crate::norms::all() {
-            let read = options_read(norm.as_ref());
+            let defaults: Vec<(String, toml::Value)> = crate::norm::option_entries(norm.options())
+                .into_iter()
+                .map(|entry| (entry.name.to_string(), entry.default))
+                .collect();
 
-            let validated = validate_options(norm.as_ref(), &options_of(&read), norm.id());
+            let validated = validate_options(norm.as_ref(), &options_of(&defaults), norm.id());
 
             assert_eq!(validated, Ok(()), "{}", norm.id());
         }
@@ -2366,15 +2428,166 @@ regula.norm {
     #[test]
     fn validateOptions_WithAValueOfTheWrongTypeForEveryBuiltInOption_RefusesItByName() {
         for norm in crate::norms::all() {
-            for (key, default) in options_read(norm.as_ref()) {
-                let wrong = if default.is_integer() { toml::Value::Integer(-1) } else { toml::Value::Float(1.5) };
+            for entry in crate::norm::option_entries(norm.options()) {
+                let wrong = if entry.default.is_integer() { toml::Value::Integer(-1) } else { toml::Value::Float(1.5) };
                 let value = crate::todo::value(&wrong);
 
-                let validated = validate_options(norm.as_ref(), &options_of(&[(key.clone(), wrong)]), norm.id());
+                let validated =
+                    validate_options(norm.as_ref(), &options_of(&[(entry.name.to_string(), wrong)]), norm.id());
 
                 let error = validated.err().unwrap_or_default();
-                assert!(error.contains(&format!("{key} = {value} is not supported")), "{}: {error}", norm.id());
+                assert!(
+                    error.contains(&format!("{} = {value} is not supported", entry.name)),
+                    "{}: {error}",
+                    norm.id()
+                );
             }
         }
+    }
+
+    #[test]
+    fn validateOptions_WithCustomOptionValidators_RefusesInvalidValuesWithoutRunningExamples() {
+        let norms = crate::norms::all();
+        let find = |id: &str| norms.iter().find(|norm| norm.id() == id).unwrap().as_ref();
+
+        for (id, key, value, needle) in [
+            ("localization-key-shape", "pattern", toml::Value::String("(".to_string()), "invalid pattern"),
+            ("test-name-shape", "pattern", toml::Value::String("(".to_string()), "invalid pattern"),
+            (
+                "constant-naming",
+                "allowed",
+                toml::Value::Array(vec![toml::Value::String("(".to_string())]),
+                "invalid pattern",
+            ),
+            (
+                "identifier-case",
+                "allowed",
+                toml::Value::Array(vec![toml::Value::String("(".to_string())]),
+                "invalid pattern",
+            ),
+            (
+                "no-system-default",
+                "constructors",
+                toml::Value::Array(vec![toml::Value::String("(".to_string())]),
+                "invalid pattern",
+            ),
+            (
+                "member-order",
+                "order",
+                toml::Value::Array(vec![toml::Value::String("bogus".to_string())]),
+                "unknown type content",
+            ),
+        ] {
+            let error = validate_options(find(id), &options_of(&[(key.to_string(), value)]), id).unwrap_err();
+            assert!(error.contains(needle), "{id}: {error}");
+        }
+
+        let sections_error = validate_options(
+            find("member-order"),
+            &options_of(&[
+                ("enforced_style".to_string(), toml::Value::String("sections".to_string())),
+                ("order".to_string(), toml::Value::Array(vec![toml::Value::String("bogus".to_string())])),
+            ]),
+            "member-order",
+        )
+        .unwrap_err();
+        assert!(sections_error.contains("unknown category"), "{sections_error}");
+
+        // TextOrTexts options accept both a single string and a list of strings.
+        for (id, key) in [("uttype-exported-declaration", "info_plist"), ("xcstrings-localization", "catalog")] {
+            let norm = find(id);
+            assert_eq!(
+                validate_options(norm, &options_of(&[(key.to_string(), toml::Value::String("a".to_string()))]), id),
+                Ok(())
+            );
+            assert_eq!(
+                validate_options(
+                    norm,
+                    &options_of(&[(key.to_string(), toml::Value::Array(vec![toml::Value::String("a".to_string())]))]),
+                    id
+                ),
+                Ok(())
+            );
+            let error =
+                validate_options(norm, &options_of(&[(key.to_string(), toml::Value::Integer(42))]), id).unwrap_err();
+            assert!(error.contains("takes a string or a list of strings"), "{id}: {error}");
+        }
+    }
+
+    struct StaticOptionsOnly;
+
+    impl Norm for StaticOptionsOnly {
+        fn id(&self) -> &'static str {
+            "static-options-only"
+        }
+        fn description(&self) -> &'static str {
+            "A norm with declarative options and empty examples"
+        }
+        fn options(&self) -> &'static [crate::norm::OptionSpec] {
+            const {
+                &[
+                    crate::norm::OptionSpec::integer("limit", 10),
+                    crate::norm::OptionSpec::style("enforced_style", "supported_styles", &["a", "b"]),
+                ]
+            }
+        }
+        fn check(&self, _file: &SourceFile, _options: &Options, _reporter: &mut Reporter) -> Result<(), String> {
+            panic!("check must not be called for option discovery or validation")
+        }
+        fn examples(&self) -> Examples {
+            Examples::default()
+        }
+    }
+
+    #[test]
+    fn declarativeOptions_WithoutRunningCheckOrExamples_PowerShapesAndValidation() {
+        let shapes = option_shapes(&StaticOptionsOnly);
+        assert_eq!(
+            shapes,
+            vec![
+                ("limit".to_string(), Some("integer"), Some(toml::Value::Integer(10))),
+                ("enforced_style".to_string(), Some("string"), Some(toml::Value::String("a".to_string()))),
+                (
+                    "supported_styles".to_string(),
+                    Some("strings"),
+                    Some(toml::Value::Array(vec![
+                        toml::Value::String("a".to_string()),
+                        toml::Value::String("b".to_string()),
+                    ])),
+                ),
+            ]
+        );
+        assert_eq!(
+            validate_options(
+                &StaticOptionsOnly,
+                &options_of(&[
+                    ("limit".to_string(), toml::Value::Integer(5)),
+                    ("enforced_style".to_string(), toml::Value::String("b".to_string())),
+                ]),
+                "static-options-only",
+            ),
+            Ok(())
+        );
+        let bad_type = validate_options(
+            &StaticOptionsOnly,
+            &options_of(&[("limit".to_string(), toml::Value::Integer(-1))]),
+            "static-options-only",
+        )
+        .unwrap_err();
+        assert!(bad_type.contains("limit = -1 is not supported"), "{bad_type}");
+        let bad_style = validate_options(
+            &StaticOptionsOnly,
+            &options_of(&[("enforced_style".to_string(), toml::Value::String("c".to_string()))]),
+            "static-options-only",
+        )
+        .unwrap_err();
+        assert!(bad_style.contains("supported_styles are a, b"), "{bad_style}");
+        let unknown = validate_options(
+            &StaticOptionsOnly,
+            &options_of(&[("bogus".to_string(), toml::Value::Boolean(true))]),
+            "static-options-only",
+        )
+        .unwrap_err();
+        assert!(unknown.contains("bogus is not an option of static-options-only"), "{unknown}");
     }
 }

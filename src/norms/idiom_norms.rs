@@ -65,6 +65,7 @@ impl Norm for ForWhere {
         group: Idioms,
         description: "Move the condition of a `for` whose body is one `if` without `else` into a `where` clause; a binding, a pattern or `&&`/`||` stays an `if`, and so does a search loop that returns, breaks or throws anywhere in that `if` unless `allow_for_as_filter` is false (option: allow_for_as_filter)",
         source: Community,
+        options: &[crate::norm::OptionSpec::boolean("allow_for_as_filter", true)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let allow_filter = options.boolean("allow_for_as_filter", true);
@@ -616,6 +617,10 @@ impl Norm for SingletonDeclaration {
         description: "Do not declare a shared instance such as `static let shared`; pass the dependency in (options: names, allowed)",
         source: Community,
         on_by_default: false,
+        options: &[
+            crate::norm::OptionSpec::strings("names", SINGLETON_NAMES),
+            crate::norm::OptionSpec::strings("allowed", &[]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let names = options.strings("names", SINGLETON_NAMES);

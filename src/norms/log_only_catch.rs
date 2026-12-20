@@ -2,7 +2,7 @@ use super::control_flow::has_comment_between;
 use super::nodes::{accessed_member, bare, code_slice, node_range, node_text};
 use super::strings;
 use super::types::{Types, ungroup};
-use crate::norm::{Examples, Norm, Options, Reporter};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter};
 use crate::syntax::{NodeKind, SourceFile};
 
 const DEFAULT_LOGGERS: &[&str] = &["Logger", "log", "logger"];
@@ -18,6 +18,10 @@ impl Norm for LogOnlyCatch {
         description: "Flag `catch` clauses whose non-empty body only calls logging functions without propagating, returning, or changing state (empty `catch` clauses are handled by `empty-catch`)",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::strings("loggers", DEFAULT_LOGGERS),
+            OptionSpec::boolean("allow_comment", true),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let loggers = options.strings("loggers", DEFAULT_LOGGERS);
