@@ -986,7 +986,7 @@ fn norms_WithAnId_ShowsSettingsOptionsAndExamples() {
     assert!(text.contains("severity = \"error\" # default \"warning\"; from regula.toml\n"), "{text}");
     assert!(
         text.contains(
-            "calls = [\"dump\"] # default [\"print\", \"debugPrint\", \"dump\", \"_printChanges\"]; from regula.toml\n"
+            "calls = [\"dump\"] # default [\"print\", \"debugPrint\", \"dump\", \"_printChanges\", \"NSLog\"]; from regula.toml\n"
         ),
         "{text}"
     );
@@ -1759,14 +1759,12 @@ fn check_WithUndecidedPendingNorms_NamesThemOnStandardError() {
         "dispatch-global-async-in-loop",
         "no-userdefaults-synchronize",
         "array-copy-in-loop",
-        "stored-substring-property",
         "xcstrings-localization",
         "calayer-shadow-without-path",
         "regex-in-loop",
         "formatter-in-computed-property",
         "ephemeral-url-session",
         "unstable-identifiable-id",
-        "foreach-computed-data",
         "swiftui-conditional-modifier-extension",
         "uttype-exported-declaration",
     ] {

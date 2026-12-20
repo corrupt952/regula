@@ -6,7 +6,7 @@ use crate::norm::{Examples, Norm, Options, Reporter};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::{NodeKind, SourceFile, TokenKind};
 
-const FORMATTERS: [&str; 10] = [
+pub(super) const FOUNDATION_FORMATTERS: [&str; 10] = [
     "DateFormatter",
     "NumberFormatter",
     "ISO8601DateFormatter",
@@ -133,7 +133,7 @@ fn formatter_allocation(file: &SourceFile, call: usize) -> Option<FormatterMatch
     let written = without_init(&spelled);
     let (module, path) = split_foundation_prefix(written);
 
-    if let Some(formatter) = FORMATTERS.into_iter().find(|&name| name == path) {
+    if let Some(formatter) = FOUNDATION_FORMATTERS.into_iter().find(|&name| name == path) {
         if !has_empty_args_and_no_closure(file, call) {
             return None;
         }
@@ -237,7 +237,7 @@ fn formatter_from_type_text(raw: &str) -> Option<(&'static str, &'static str)> {
     }
     let compact: String = written.chars().filter(|c| !c.is_whitespace()).collect();
     let (module, path) = split_foundation_prefix(&compact);
-    let formatter = FORMATTERS.into_iter().find(|&name| name == path)?;
+    let formatter = FOUNDATION_FORMATTERS.into_iter().find(|&name| name == path)?;
     Some((formatter, module.unwrap_or(formatter)))
 }
 

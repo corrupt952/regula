@@ -694,7 +694,7 @@ impl Norm for NoBlockingSleepInAsync {
         id: "no-blocking-sleep-in-async",
         scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
         group: Concurrency,
-        description: "Do not call `sleep`, `usleep` or `nanosleep` in async code or on `@MainActor`: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, a closure such code runs before the call returns, or a synchronous `@MainActor` function, initializer, accessor, subscript, `isolated deinit`, closure or extension; the call blocks a thread of the cooperative pool (or the main thread) without suspending the task",
+        description: "Do not call `sleep`, `usleep`, `nanosleep` or `Thread.sleep` in async code or on `@MainActor`: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, a closure such code runs before the call returns, or a synchronous `@MainActor` function, initializer, accessor, subscript, `isolated deinit`, closure or extension; the call blocks a thread of the cooperative pool (or the main thread) without suspending the task",
         references: &["https://developer.apple.com/videos/play/wwdc2022/110350/"],
         source: Community,
     }
@@ -763,6 +763,7 @@ impl Norm for NoBlockingSleepInAsync {
                 "func wait() async throws {\n  try await Task.sleep(for: .seconds(1))\n}",
                 "func wait() {\n  sleep(1)\n}",
                 "func wait() {\n  usleep(1000)\n}",
+                "func wait() {\n  Thread.sleep(forTimeInterval: 1)\n}",
                 "func wait() async {\n  obj.sleep(1)\n}",
                 "func sleep(_ seconds: UInt32) {}\nfunc wait() async {\n  sleep(1)\n}",
                 "func wait() async {\n  DispatchQueue.global().async {\n    sleep(1)\n  }\n}",
@@ -773,6 +774,8 @@ impl Norm for NoBlockingSleepInAsync {
                 "func wait() async {\n  usleep(1000)\n}",
                 "func wait() async {\n  var ts = timespec(tv_sec: 0, tv_nsec: 1000)\n  nanosleep(&ts, nil)\n}",
                 "func wait() async {\n  Darwin.sleep(1)\n}",
+                "func wait() async {\n  Thread.sleep(forTimeInterval: 1)\n}",
+                "func wait() async {\n  Thread.sleep(until: .distantFuture)\n}",
                 "func wait() {\n  Task {\n    usleep(500)\n  }\n}",
                 "func wait() {\n  Task.detached {\n    sleep(1)\n  }\n}",
                 "@MainActor\nfunc wait() {\n  sleep(1)\n}",
@@ -781,6 +784,261 @@ impl Norm for NoBlockingSleepInAsync {
             ..Examples::default()
         }
     }
+}
+
+fn has_zero_args(file: &SourceFile, call: usize) -> bool {
+    let syntax = &file.syntax;
+    let parts = syntax.children(call);
+    if parts.iter().skip(1).any(|part| matches!(syntax.kind(part), NodeKind::ClosureExpr | NodeKind::TrailingClosure)) {
+        return false;
+    }
+    let Some(list) = parts.iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList) else {
+        return false;
+    };
+    !syntax.children(list).into_iter().any(|part| syntax.kind(part) == NodeKind::LabeledExpr)
+}
+
+pub(super) struct NoBlockingProcessInAsync;
+
+impl Norm for NoBlockingProcessInAsync {
+    norm_meta! {
+        id: "no-blocking-process-in-async",
+        scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
+        group: Concurrency,
+        description: "Do not call `Process.waitUntilExit()`, `Pipe.fileHandleForReading.readDataToEndOfFile()`, `Pipe.fileHandleForReading.readToEnd()`, `FileHandle.standardInput.readDataToEndOfFile()` or `FileHandle.standardInput.readToEnd()` in async code or on `@MainActor`: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, a closure such code runs before the call returns, or a synchronous `@MainActor` function, initializer, accessor, subscript, `isolated deinit`, closure or extension; the call blocks a thread of the cooperative pool (or the main thread) until the process exits or closes the pipe. Test files are left out by default",
+        references: &[
+            "https://developer.apple.com/documentation/foundation/process/waituntilexit()",
+            "https://developer.apple.com/documentation/foundation/filehandle/readdatatoendoffile()",
+            "https://developer.apple.com/documentation/foundation/filehandle/readtoend()",
+        ],
+        source: Community,
+    }
+    fn default_exclude(&self) -> Vec<String> {
+        strings(&["**/*Tests.swift", "**/Tests/**", "**/*Tests/**"])
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("waitUntilExit")
+            && !file.text.contains("readDataToEndOfFile")
+            && !file.text.contains("readToEnd")
+        {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let scan = Scan::new(file);
+        let main_actor = MainActorIndex::new(file);
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((label, callee_unless)) = blocking_process_call(file, &scan, call) else { continue };
+            let (mut asynchronous, mut on_main) = (None::<Cond>, None::<Cond>);
+            scan.contexts(call, |branch| {
+                if branch.asynchronous {
+                    asynchronous = Some(match asynchronous.take() {
+                        Some(cond) => cond.or(branch.cond),
+                        None => branch.cond,
+                    });
+                } else if let Some(scope) = branch.scope {
+                    let iso = main_actor.cond_of_scope(scope);
+                    let cond = branch.cond.and(iso);
+                    if !cond.is_never() {
+                        on_main = Some(match on_main.take() {
+                            Some(other) => other.or(cond),
+                            None => cond,
+                        });
+                    }
+                }
+            });
+            let (start, end) = node_range(file, call);
+            if let Some(cond) = asynchronous {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not call `{label}()` in async code; it blocks a thread of the cooperative pool until the process exits or reaches EOF. Read asynchronously via `readabilityHandler` or `FileHandle.bytes`, and wait via `terminationHandler` or a continuation."
+                    ),
+                );
+                for query in callee_unless.iter().cloned().chain(cond.unless()) {
+                    reporter.unless(query);
+                }
+            }
+            if let Some(cond) = on_main {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not call `{label}()` on `@MainActor`; it blocks the main thread until the process exits or reaches EOF. Move the work off the main actor or use async I/O (`readabilityHandler`, `terminationHandler`, or `FileHandle.bytes`)."
+                    ),
+                );
+                for query in callee_unless.into_iter().chain(cond.unless()) {
+                    reporter.unless(query);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import Foundation\nfunc run() {\n  let process = Process()\n  process.waitUntilExit()\n}",
+                "import Foundation\nfunc run() {\n  let pipe = Pipe()\n  _ = pipe.fileHandleForReading.readDataToEndOfFile()\n}",
+                "import Foundation\nfunc run(_ process: Process) async {\n  DispatchQueue.global().async {\n    process.waitUntilExit()\n  }\n}",
+                "struct Reader {\n  func readToEnd() -> [UInt8] { [] }\n}\nfunc run(_ reader: Reader) async {\n  _ = reader.readToEnd()\n}",
+                "struct Process {\n  func waitUntilExit() {}\n}\nfunc run() async {\n  let process = Process()\n  process.waitUntilExit()\n}",
+                "import Foundation\nfunc run(url: URL) async throws -> Data? {\n  let handle = try FileHandle(forReadingFrom: url)\n  return try handle.readToEnd()\n}",
+                "@MainActor\nfinal class Model {\n  nonisolated func wait(_ process: Process) {\n    process.waitUntilExit()\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "import Foundation\nfunc run() async {\n  let process = Process()\n  process.waitUntilExit()\n}",
+                "import Foundation\nfunc run(_ process: Process) async {\n  process.waitUntilExit()\n}",
+                "import Foundation\nfunc run() async -> Data {\n  let pipe = Pipe()\n  return pipe.fileHandleForReading.readDataToEndOfFile()\n}",
+                "import Foundation\nfunc run(_ pipe: Pipe) async throws -> Data? {\n  try pipe.fileHandleForReading.readToEnd()\n}",
+                "import Foundation\nfunc run() async throws -> Data? {\n  try FileHandle.standardInput.readToEnd()\n}",
+                "import Foundation\nfunc run(_ process: Process) {\n  Task {\n    process.waitUntilExit()\n  }\n}",
+                "import Foundation\nfunc run(_ process: Process) {\n  Task.detached {\n    process.waitUntilExit()\n  }\n}",
+                "import Foundation\n@MainActor\nfunc run(_ process: Process) {\n  process.waitUntilExit()\n}",
+                "import Foundation\n@MainActor\nfunc run(_ pipe: Pipe) {\n  _ = pipe.fileHandleForReading.readDataToEndOfFile()\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn blocking_process_call(file: &SourceFile, scan: &Scan<'_>, call: usize) -> Option<(String, Vec<Query>)> {
+    let syntax = &file.syntax;
+    let callee = syntax.children(call).first()?;
+    if syntax.kind(callee) != NodeKind::MemberAccessExpr {
+        return None;
+    }
+    let member = member_name(file, callee)?;
+    if !matches!(member, "waitUntilExit" | "readDataToEndOfFile" | "readToEnd") || !has_zero_args(file, call) {
+        return None;
+    }
+    let base = syntax.children(callee).first()?;
+    match member {
+        "waitUntilExit" => {
+            let queries = scan.process_of(base, DEPTH)?;
+            Some(("Process.waitUntilExit".to_string(), queries))
+        }
+        "readDataToEndOfFile" | "readToEnd" => {
+            let queries = scan.pipe_or_stdin_handle_of(base, DEPTH)?;
+            Some((format!("FileHandle.{member}"), queries))
+        }
+        _ => None,
+    }
+}
+
+pub(super) struct NoIsolationEscapeHatch;
+
+impl Norm for NoIsolationEscapeHatch {
+    norm_meta! {
+        id: "no-isolation-escape-hatch",
+        on_by_default: false,
+        group: Concurrency,
+        description: "Disallow Swift concurrency isolation escape hatches: `nonisolated(unsafe)` declarations, `MainActor.assumeIsolated` calls, and `@preconcurrency import` statements (options: check_nonisolated_unsafe, check_assume_isolated, check_preconcurrency_import; all default true)",
+        references: &[
+            "https://github.com/swiftlang/swift-evolution/blob/main/proposals/0412-strict-concurrency-for-global-variables.md",
+            "https://developer.apple.com/documentation/swift/mainactor/assumeisolated(_:file:line:)",
+            "https://github.com/swiftlang/swift-evolution/blob/main/proposals/0337-support-incremental-migration-to-concurrency-checking.md",
+        ],
+        source: Community,
+        options: &[
+            crate::norm::OptionSpec::boolean("check_nonisolated_unsafe", true),
+            crate::norm::OptionSpec::boolean("check_assume_isolated", true),
+            crate::norm::OptionSpec::boolean("check_preconcurrency_import", true),
+        ],
+    }
+    fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        let check_nonisolated_unsafe = options.boolean("check_nonisolated_unsafe", true);
+        let check_assume_isolated = options.boolean("check_assume_isolated", true);
+        let check_preconcurrency_import = options.boolean("check_preconcurrency_import", true);
+
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        let scan_decls = (check_nonisolated_unsafe && file.text.contains("nonisolated"))
+            || (check_preconcurrency_import && file.text.contains("@preconcurrency"));
+        if scan_decls {
+            for decl in &file.decls {
+                if check_nonisolated_unsafe && decl.modifiers.iter().any(|modifier| modifier == "nonisolated(unsafe)") {
+                    let (start, end) = nonisolated_unsafe_span(file, decl);
+                    reporter.report(
+                        start,
+                        end,
+                        "Avoid `nonisolated(unsafe)`; isolate the state with an actor, protect it with a lock/Mutex, or prove `Sendable` conformance instead.",
+                    );
+                }
+                if check_preconcurrency_import
+                    && decl.kind == DeclKind::Import
+                    && let Some(attr) = decl.attributes.iter().find(|attr| attr.name == "@preconcurrency")
+                {
+                    let start = file.tokens[attr.first].start();
+                    let end = file.tokens[attr.last].end();
+                    reporter.report(
+                        start,
+                        end,
+                        "Avoid `@preconcurrency import`; it silences Sendable diagnostics from the imported module. Adopt strict concurrency annotations or remove `@preconcurrency` once the dependency is updated.",
+                    );
+                }
+            }
+        }
+
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        let scan_assume = check_assume_isolated && file.text.contains("assumeIsolated");
+        if scan_assume {
+            for path in
+                ["MainActor.assumeIsolated", "_Concurrency.MainActor.assumeIsolated", "Swift.MainActor.assumeIsolated"]
+            {
+                for found in uses_of(file, path, false) {
+                    report_use(
+                        reporter,
+                        path,
+                        found,
+                        format!(
+                            "Avoid `{path}`; it traps at runtime if called off the main actor. Isolate the caller with `@MainActor` or hop asynchronously with `await MainActor.run {{ ... }}`."
+                        ),
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import Foundation\nnonisolated func helper() -> Int { 1 }",
+                "nonisolated(nonsending) func fetch() async -> Int { 1 }",
+                "@preconcurrency protocol Legacy {}",
+                "func run() async {\n  await MainActor.run { }\n}",
+            ]),
+            invalid: strings(&[
+                "nonisolated(unsafe) var globalCount = 0",
+                "func read() -> Int {\n  MainActor.assumeIsolated { 1 }\n}",
+                "@preconcurrency import Foundation",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn nonisolated_unsafe_span(file: &SourceFile, decl: &crate::syntax::Decl) -> (usize, usize) {
+    let mut non_comments =
+        file.tokens.get(decl.first..decl.keyword).unwrap_or(&[]).iter().filter(|token| !token.is_comment());
+    while let Some(first) = non_comments.next() {
+        if first.text(&file.text) != "nonisolated" {
+            continue;
+        }
+        let mut lookahead = non_comments.clone();
+        if let (Some(open), Some(arg), Some(close)) = (lookahead.next(), lookahead.next(), lookahead.next())
+            && open.text(&file.text) == "("
+            && arg.text(&file.text) == "unsafe"
+            && close.text(&file.text) == ")"
+        {
+            return (first.start(), close.end());
+        }
+    }
+    let keyword = &file.tokens[decl.keyword];
+    (keyword.start(), keyword.end())
 }
 
 const SLEEP_MODULES: [&str; 6] = ["Darwin", "Foundation", "Dispatch", "Glibc", "Musl", "Android"];
@@ -820,6 +1078,28 @@ fn has_unlabeled_args(file: &SourceFile, call: usize, expected: usize) -> bool {
     })
 }
 
+fn has_single_label(file: &SourceFile, call: usize, labels: &[&str]) -> bool {
+    let syntax = &file.syntax;
+    let parts = syntax.children(call);
+    if parts.iter().skip(1).any(|part| matches!(syntax.kind(part), NodeKind::ClosureExpr | NodeKind::TrailingClosure)) {
+        return false;
+    }
+    let Some(list) = parts.iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList) else {
+        return false;
+    };
+    let args: Vec<usize> =
+        syntax.children(list).into_iter().filter(|&part| syntax.kind(part) == NodeKind::LabeledExpr).collect();
+    let [arg] = args.as_slice() else { return false };
+    let Some(value) = syntax.children(*arg).last() else { return false };
+    matches!(
+        code_slice(file, *arg),
+        [label, colon, ..]
+            if file.code_text(*colon) == ":"
+                && file.code_token(*colon).end() <= syntax.nodes[value].start as usize
+                && labels.contains(&bare(file.code_text(*label)))
+    )
+}
+
 fn blocking_sleep_call(file: &SourceFile, scan: &Scan<'_>, call: usize) -> Option<(String, Vec<Query>)> {
     let syntax = &file.syntax;
     let callee = syntax.children(call).first()?;
@@ -845,6 +1125,16 @@ fn blocking_sleep_call(file: &SourceFile, scan: &Scan<'_>, call: usize) -> Optio
             let arity = sleep_arity(member)?;
             let base = syntax.children(callee).first()?;
             let module = spelled(file, base);
+            if member == "sleep" && matches!(module.as_str(), "Thread" | "Foundation.Thread") {
+                if !has_single_label(file, call, &["forTimeInterval", "until"]) {
+                    return None;
+                }
+                let root = if module == "Foundation.Thread" { "Foundation" } else { "Thread" };
+                if scan.shadowed(root, syntax.nodes[base].start as usize) {
+                    return None;
+                }
+                return Some((format!("{module}.sleep"), vec![Query::Global(root.to_string())]));
+            }
             if !SLEEP_MODULES.contains(&module.as_str()) {
                 return None;
             }
@@ -1795,6 +2085,143 @@ impl<'a> Scan<'a> {
         };
         let offset = file.syntax.nodes[spelling].start as usize;
         (members.contains(&rest) && !self.shadowed(root, offset)).then(|| vec![Query::Global(root.to_string())])
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`Foundation.` qualifies a name with the Foundation module, and a type's members follow its name after `.`"
+    )]
+    fn foundation_type(&self, spelling: usize, name: &str, members: &[&str]) -> Option<Vec<Query>> {
+        let file = self.file;
+        let spelled = spelled(file, spelling);
+        let (root, rest) = match spelled.strip_prefix("Foundation.") {
+            Some(qualified) => ("Foundation", qualified.strip_prefix(name)?),
+            None => (name, spelled.strip_prefix(name)?),
+        };
+        let offset = file.syntax.nodes[spelling].start as usize;
+        (members.contains(&rest) && !self.shadowed(root, offset)).then(|| vec![Query::Global(root.to_string())])
+    }
+
+    fn process_of(&self, base: usize, depth: usize) -> Option<Vec<Query>> {
+        let depth = depth.checked_sub(1)?;
+        let syntax = &self.file.syntax;
+        match self.source_of(base, depth)? {
+            Source::Written(written) => self.foundation_type(unwrapped(self.file, written), "Process", &[""]),
+            Source::Value(value) => {
+                let ungrouped = super::types::ungroup(self.file, value);
+                if ungrouped != value {
+                    return self.process_of(ungrouped, depth);
+                }
+                match syntax.kind(value) {
+                    NodeKind::TryExpr => self.process_of(syntax.children(value).last()?, depth),
+                    NodeKind::FunctionCallExpr => self.foundation_type(
+                        callee_of(self.file, value)?,
+                        "Process",
+                        &["", ".init", ".run", ".launchedProcess"],
+                    ),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn pipe_of(&self, base: usize, depth: usize) -> Option<Vec<Query>> {
+        let depth = depth.checked_sub(1)?;
+        let syntax = &self.file.syntax;
+        match self.source_of(base, depth)? {
+            Source::Written(written) => self.foundation_type(unwrapped(self.file, written), "Pipe", &[""]),
+            Source::Value(value) => {
+                let ungrouped = super::types::ungroup(self.file, value);
+                if ungrouped != value {
+                    return self.pipe_of(ungrouped, depth);
+                }
+                match syntax.kind(value) {
+                    NodeKind::TryExpr => self.pipe_of(syntax.children(value).last()?, depth),
+                    NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
+                        self.pipe_of(syntax.children(value).first()?, depth)
+                    }
+                    NodeKind::FunctionCallExpr => {
+                        self.foundation_type(callee_of(self.file, value)?, "Pipe", &["", ".init"])
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn pipe_or_stdin_handle_of(&self, base: usize, depth: usize) -> Option<Vec<Query>> {
+        let depth = depth.checked_sub(1)?;
+        let syntax = &self.file.syntax;
+        if let Some(bound) = self.bound_of_expr(base, depth)
+            && let Some(annotation) = bound.annotation
+            && let Some(queries) = self.foundation_type(unwrapped(self.file, annotation), "FileHandle", &[""])
+        {
+            let init = bound.value?;
+            return self.typed_stdin_or_pipe_handle_of(init, queries, depth);
+        }
+        let Source::Value(value) = self.source_of(base, depth)? else {
+            return None;
+        };
+        let ungrouped = super::types::ungroup(self.file, value);
+        if ungrouped != value {
+            return self.pipe_or_stdin_handle_of(ungrouped, depth);
+        }
+        match syntax.kind(value) {
+            NodeKind::TryExpr => self.pipe_or_stdin_handle_of(syntax.children(value).last()?, depth),
+            NodeKind::MemberAccessExpr => {
+                if let Some(queries) = self.foundation_type(value, "FileHandle", &[".standardInput"]) {
+                    return Some(queries);
+                }
+                if member_name(self.file, value) == Some("fileHandleForReading") {
+                    return self.pipe_of(syntax.children(value).first()?, depth);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn typed_stdin_or_pipe_handle_of(&self, value: usize, queries: Vec<Query>, depth: usize) -> Option<Vec<Query>> {
+        let depth = depth.checked_sub(1)?;
+        let syntax = &self.file.syntax;
+        let ungrouped = super::types::ungroup(self.file, value);
+        if ungrouped != value {
+            return self.typed_stdin_or_pipe_handle_of(ungrouped, queries, depth);
+        }
+        if syntax.kind(value) == NodeKind::TryExpr {
+            return self.typed_stdin_or_pipe_handle_of(syntax.children(value).last()?, queries, depth);
+        }
+        if syntax.kind(value) == NodeKind::MemberAccessExpr
+            && matches!(
+                code_slice(self.file, value),
+                [dot, member] if self.file.code_text(*dot) == "." && bare(self.file.code_text(*member)) == "standardInput"
+            )
+        {
+            return Some(queries);
+        }
+        self.pipe_or_stdin_handle_of(value, depth)
+    }
+
+    fn bound_of_expr(&self, expr: usize, depth: usize) -> Option<crate::syntax::Bound> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let declared = match syntax.kind(expr) {
+            NodeKind::DeclReferenceExpr => {
+                let name = bare(node_text(file, expr).trim());
+                let at = syntax.nodes[expr].start as usize;
+                file.bindings().declared_by(name, at)?
+            }
+            NodeKind::MemberAccessExpr => self.member_decl(expr, depth)?.0,
+            NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
+                return self.bound_of_expr(syntax.children(expr).first()?, depth);
+            }
+            _ => return None,
+        };
+        let decl = &file.decls[declared];
+        if !decl.kind.is_property() {
+            return None;
+        }
+        super::types::Types::bound_named(file, declared, bare(decl.name.as_deref()?)).copied()
     }
 
     fn shadowed(&self, name: &str, offset: usize) -> bool {
@@ -4657,11 +5084,38 @@ mod tests {
     fn noBlockingSleepInAsync_WithNonDarwinSleepCalls_ReportsNothing() {
         assert_sleep_nothing(&[
             "func f() async throws {\n  try await Task.sleep(for: .seconds(1))\n  try await Task.sleep(nanoseconds: 1_000)\n}\n",
-            "func f() async {\n  obj.sleep(1)\n  self.sleep(1)\n  clock.usleep(100)\n  timer.nanosleep(&ts, nil)\n  MyDarwin.sleep(1)\n}\n",
-            "func f() async {\n  Thread.sleep(forTimeInterval: 1)\n}\n",
-            "func f() async {\n  sleep(seconds: 1)\n  usleep(microseconds: 100)\n  nanosleep(&ts)\n  sleep()\n  sleep(1, 2)\n  let fn = sleep\n  use(fn)\n}\n",
-            "func f() async {\n  let text = \"sleep(1) usleep(1) nanosleep(&ts, nil)\"\n  // sleep(1)\n  /* usleep(1) */\n  use(text)\n}\n",
+            "func f() async {\n  obj.sleep(1)\n  self.sleep(1)\n  clock.usleep(100)\n  timer.nanosleep(&ts, nil)\n  MyDarwin.sleep(1)\n  obj.Thread.sleep(forTimeInterval: 1)\n}\n",
+            "func f() async {\n  sleep(seconds: 1)\n  usleep(microseconds: 100)\n  nanosleep(&ts)\n  sleep()\n  sleep(1, 2)\n  Thread.sleep(1)\n  Thread.sleep(seconds: 1)\n  Thread.sleep(forTimeInterval: 1, extra: 2)\n  Thread.sleep(forTimeInterval: 1) {}\n  let fn = sleep\n  let threadFn = Thread.sleep\n  use(fn, threadFn)\n}\n",
+            "func f() async {\n  let text = \"sleep(1) usleep(1) nanosleep(&ts, nil) Thread.sleep(forTimeInterval: 1)\"\n  // sleep(1)\n  /* usleep(1) */\n  use(text)\n}\n",
         ]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithThreadSleep_ReportsInAsyncAndMainActorOnly() {
+        let interval = "func f() async {\n  Thread.sleep(forTimeInterval: 1)\n}\n";
+        let until = "func f() async {\n  Thread.sleep(until: .distantFuture)\n}\n";
+        let qualified_interval = "func f() async {\n  Foundation.Thread.sleep(forTimeInterval: 1)\n}\n";
+        let qualified_until = "@MainActor\nfunc f() {\n  Foundation.Thread.sleep(until: .distantFuture)\n}\n";
+        let sync =
+            "func f() {\n  Thread.sleep(forTimeInterval: 1)\n  Foundation.Thread.sleep(until: .distantFuture)\n}\n";
+        let shadowed_same = "struct Thread {\n  static func sleep(forTimeInterval: Double) {}\n}\nfunc f() async {\n  Thread.sleep(forTimeInterval: 1)\n}\n";
+        let shadowed_other = "struct Thread {\n  static func sleep(forTimeInterval: Double) {}\n}\n";
+        let shadowed_foundation = "struct Foundation {\n  enum Thread {\n    static func sleep(forTimeInterval: Double) {}\n  }\n}\nfunc f() async {\n  Foundation.Thread.sleep(forTimeInterval: 1)\n}\n";
+
+        assert_sleep_async_only(&[interval], "Thread.sleep(forTimeInterval: 1)", "Thread.sleep");
+        assert_sleep_async_only(&[until], "Thread.sleep(until: .distantFuture)", "Thread.sleep");
+        assert_sleep_async_only(
+            &[qualified_interval],
+            "Foundation.Thread.sleep(forTimeInterval: 1)",
+            "Foundation.Thread.sleep",
+        );
+        assert_sleep_main_only(
+            &[qualified_until],
+            "Foundation.Thread.sleep(until: .distantFuture)",
+            "Foundation.Thread.sleep",
+        );
+        assert_sleep_nothing(&[sync, shadowed_same, shadowed_foundation]);
+        assert_eq!(sleep_in(&[interval, shadowed_other]), Found::new());
     }
 
     #[test]
@@ -4698,5 +5152,385 @@ mod tests {
 
         assert_eq!(sleep_in(&[cond]), [at(cond, "sleep(1)", &sleep_async_msg("sleep"))]);
         assert_eq!(sleep_in(&[interp]), [at(interp, "sleep(1)", &sleep_async_msg("sleep"))]);
+    }
+
+    fn process_in(sources: &[&str]) -> Found {
+        found_in(crate::module::settled(NoBlockingProcessInAsync, sources).remove(0))
+    }
+
+    fn process_async_msg(callee: &str) -> String {
+        format!(
+            "Do not call `{callee}()` in async code; it blocks a thread of the cooperative pool until the process exits or reaches EOF. Read asynchronously via `readabilityHandler` or `FileHandle.bytes`, and wait via `terminationHandler` or a continuation."
+        )
+    }
+
+    fn process_main_msg(callee: &str) -> String {
+        format!(
+            "Do not call `{callee}()` on `@MainActor`; it blocks the main thread until the process exits or reaches EOF. Move the work off the main actor or use async I/O (`readabilityHandler`, `terminationHandler`, or `FileHandle.bytes`)."
+        )
+    }
+
+    #[test]
+    fn noBlockingProcessInAsync_IsPendingAndExcludesTestFilesByDefault() {
+        assert!(NoBlockingProcessInAsync.pending());
+        assert_eq!(NoBlockingProcessInAsync.default_exclude(), ["**/*Tests.swift", "**/Tests/**", "**/*Tests/**"]);
+    }
+
+    #[test]
+    fn noBlockingProcessInAsync_ExamplesMatchExpectedFindings() {
+        let examples = NoBlockingProcessInAsync.examples();
+        assert!(!examples.valid.is_empty());
+        assert!(!examples.invalid.is_empty());
+        for valid in &examples.valid {
+            assert_eq!(process_in(&[valid]), Found::new(), "{valid}");
+        }
+        for invalid in &examples.invalid {
+            assert!(!process_in(&[invalid]).is_empty(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn noBlockingProcessInAsync_WaitUntilExit_ReportsInAsyncTaskAndMainActor() {
+        let local_async = "import Foundation\nfunc run() async {\n  let p = Process()\n  p.waitUntilExit()\n}\n";
+        let qualified_async =
+            "import Foundation\nfunc run() async {\n  let p = Foundation.Process()\n  p.waitUntilExit()\n}\n";
+        let direct_async = "import Foundation\nfunc run() async {\n  Process().waitUntilExit()\n}\n";
+        let param_async = "import Foundation\nfunc run(_ p: Process) async {\n  p.waitUntilExit()\n}\n";
+        let opt_param_async = "import Foundation\nfunc run(_ p: Process?) async {\n  p?.waitUntilExit()\n}\n";
+        let prop_async = "import Foundation\nfinal class Runner {\n  let p = Process()\n  func run() async {\n    self.p.waitUntilExit()\n  }\n}\n";
+        let in_task = "import Foundation\nfunc run(_ p: Process) {\n  Task {\n    p.waitUntilExit()\n  }\n}\n";
+        let in_detached =
+            "import Foundation\nfunc run(_ p: Process) {\n  Task.detached {\n    p.waitUntilExit()\n  }\n}\n";
+        let in_main = "import Foundation\n@MainActor\nfunc run(_ p: Process) {\n  p.waitUntilExit()\n}\n";
+        let in_group = "import Foundation\nfunc run(_ p: Process) async {\n  await withTaskGroup(of: Void.self) { group in\n    group.addTask {\n      p.waitUntilExit()\n    }\n  }\n}\n";
+        let grouped = "import Foundation\nfunc run() async {\n  let p = (Process())\n  p.waitUntilExit()\n}\n";
+        let process_run = "import Foundation\nfunc run(url: URL) async throws {\n  let p = try Process.run(url, arguments: [])\n  p.waitUntilExit()\n}\n";
+        let launched = "import Foundation\nfunc run() async {\n  let p = Process.launchedProcess(launchPath: \"/bin/ls\", arguments: [])\n  p.waitUntilExit()\n}\n";
+
+        let async_msg = process_async_msg("Process.waitUntilExit");
+        assert_eq!(process_in(&[local_async]), [at(local_async, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[qualified_async]), [at(qualified_async, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[direct_async]), [at(direct_async, "Process().waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[param_async]), [at(param_async, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[opt_param_async]), [at(opt_param_async, "p?.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[prop_async]), [at(prop_async, "self.p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[in_task]), [at(in_task, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[in_detached]), [at(in_detached, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[in_group]), [at(in_group, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[grouped]), [at(grouped, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[process_run]), [at(process_run, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(process_in(&[launched]), [at(launched, "p.waitUntilExit()", &async_msg)]);
+        assert_eq!(
+            process_in(&[in_main]),
+            [at(in_main, "p.waitUntilExit()", &process_main_msg("Process.waitUntilExit"))]
+        );
+    }
+
+    #[test]
+    fn noBlockingProcessInAsync_FileHandleReads_ReportsInAsyncTaskAndMainActor() {
+        let pipe_read = "import Foundation\nfunc run() async -> Data {\n  let pipe = Pipe()\n  return pipe.fileHandleForReading.readDataToEndOfFile()\n}\n";
+        let pipe_alias = "import Foundation\nfunc run() async throws -> Data? {\n  let pipe = Pipe()\n  let handle = pipe.fileHandleForReading\n  return try handle.readToEnd()\n}\n";
+        let pipe_direct =
+            "import Foundation\nfunc run() async throws -> Data? {\n  try Pipe().fileHandleForReading.readToEnd()\n}\n";
+        let pipe_qualified = "import Foundation\nfunc run() async -> Data {\n  let pipe = Foundation.Pipe()\n  return pipe.fileHandleForReading.readDataToEndOfFile()\n}\n";
+        let stdin_read =
+            "import Foundation\nfunc run() async -> Data {\n  FileHandle.standardInput.readDataToEndOfFile()\n}\n";
+        let stdin_qualified = "import Foundation\nfunc run() async throws -> Data? {\n  try Foundation.FileHandle.standardInput.readToEnd()\n}\n";
+        let pipe_main = "import Foundation\n@MainActor\nfunc run(_ pipe: Pipe) {\n  _ = pipe.fileHandleForReading.readDataToEndOfFile()\n}\n";
+        let pipe_task = "import Foundation\nfunc run(_ pipe: Pipe) {\n  Task {\n    _ = try pipe.fileHandleForReading.readToEnd()\n  }\n}\n";
+        let pipe_detached = "import Foundation\nfunc run(_ pipe: Pipe) {\n  Task.detached {\n    _ = pipe.fileHandleForReading.readDataToEndOfFile()\n  }\n}\n";
+
+        let data_async = process_async_msg("FileHandle.readDataToEndOfFile");
+        let end_async = process_async_msg("FileHandle.readToEnd");
+        let data_main = process_main_msg("FileHandle.readDataToEndOfFile");
+
+        assert_eq!(
+            process_in(&[pipe_read]),
+            [at(pipe_read, "pipe.fileHandleForReading.readDataToEndOfFile()", &data_async)]
+        );
+        assert_eq!(process_in(&[pipe_alias]), [at(pipe_alias, "handle.readToEnd()", &end_async)]);
+        assert_eq!(
+            process_in(&[pipe_direct]),
+            [at(pipe_direct, "Pipe().fileHandleForReading.readToEnd()", &end_async)]
+        );
+        assert_eq!(
+            process_in(&[pipe_qualified]),
+            [at(pipe_qualified, "pipe.fileHandleForReading.readDataToEndOfFile()", &data_async)]
+        );
+        assert_eq!(
+            process_in(&[stdin_read]),
+            [at(stdin_read, "FileHandle.standardInput.readDataToEndOfFile()", &data_async)]
+        );
+        assert_eq!(
+            process_in(&[stdin_qualified]),
+            [at(stdin_qualified, "Foundation.FileHandle.standardInput.readToEnd()", &end_async)]
+        );
+        assert_eq!(
+            process_in(&[pipe_main]),
+            [at(pipe_main, "pipe.fileHandleForReading.readDataToEndOfFile()", &data_main)]
+        );
+        assert_eq!(process_in(&[pipe_task]), [at(pipe_task, "pipe.fileHandleForReading.readToEnd()", &end_async)]);
+        assert_eq!(
+            process_in(&[pipe_detached]),
+            [at(pipe_detached, "pipe.fileHandleForReading.readDataToEndOfFile()", &data_async)]
+        );
+    }
+
+    #[test]
+    fn noBlockingProcessInAsync_ValidAndShadowedCases_ReportsNothing() {
+        let regular_file_handle = "import Foundation\nfunc run(url: URL) async throws -> Data? {\n  let handle = try FileHandle(forReadingFrom: url)\n  return try handle.readToEnd()\n}\n";
+        let unknown_file_handle_param =
+            "import Foundation\nfunc run(_ handle: FileHandle) async throws -> Data? {\n  try handle.readToEnd()\n}\n";
+        let null_device_read =
+            "import Foundation\nfunc run() async -> Data {\n  FileHandle.nullDevice.readDataToEndOfFile()\n}\n";
+        let sync_proc = "import Foundation\nfunc run() {\n  let p = Process()\n  p.waitUntilExit()\n}\n";
+        let sync_pipe = "import Foundation\nfunc run() -> Data {\n  let pipe = Pipe()\n  return pipe.fileHandleForReading.readDataToEndOfFile()\n}\n";
+        let dispatch_bg = "import Foundation\nfunc run(_ p: Process, _ h: FileHandle) async {\n  DispatchQueue.global().async {\n    p.waitUntilExit()\n    _ = h.readDataToEndOfFile()\n    _ = try? h.readToEnd()\n  }\n}\n";
+        let nonisolated_method = "import Foundation\n@MainActor\nfinal class M {\n  nonisolated func run(_ p: Process) {\n    p.waitUntilExit()\n  }\n}\n";
+        let custom_proc = "struct MyProcess {\n  func waitUntilExit() {}\n}\nfunc run() async {\n  let p = MyProcess()\n  p.waitUntilExit()\n}\n";
+        let custom_reader = "struct MyReader {\n  func readDataToEndOfFile() -> [UInt8] { [] }\n  func readToEnd() -> [UInt8] { [] }\n}\nfunc run(_ r: MyReader) async {\n  _ = r.readDataToEndOfFile()\n  _ = r.readToEnd()\n}\n";
+        let with_args = "import Foundation\nfunc run(_ p: Process, _ h: FileHandle) async {\n  p.waitUntilExit(1)\n  _ = h.readToEnd(limit: 10)\n}\n";
+        let shadowed_proc_same = "struct Process {\n  func waitUntilExit() {}\n}\nfunc run() async {\n  let p = Process()\n  p.waitUntilExit()\n}\n";
+        let shadowed_proc_other = "struct Process {\n  func waitUntilExit() {}\n}\n";
+        let proc_call = "import Foundation\nfunc run() async {\n  let p = Process()\n  p.waitUntilExit()\n}\n";
+        let shadowed_pipe_same = "struct Pipe {\n  struct H {\n    func readDataToEndOfFile() -> [UInt8] { [] }\n  }\n  let fileHandleForReading = H()\n}\nfunc run() async {\n  let pipe = Pipe()\n  _ = pipe.fileHandleForReading.readDataToEndOfFile()\n}\n";
+        let shadowed_pipe_other = "struct Pipe {\n  struct H {\n    func readDataToEndOfFile() -> [UInt8] { [] }\n  }\n  let fileHandleForReading = H()\n}\n";
+        let pipe_call = "import Foundation\nfunc run() async {\n  let pipe = Pipe()\n  _ = pipe.fileHandleForReading.readDataToEndOfFile()\n}\n";
+        let shadowed_handle_same = "struct FileHandle {\n  func readToEnd() -> [UInt8] { [] }\n}\nfunc run(_ h: FileHandle) async {\n  _ = h.readToEnd()\n}\n";
+        let shadowed_foundation_same = "enum Foundation {\n  struct Process {\n    func waitUntilExit() {}\n  }\n}\nfunc run() async {\n  Foundation.Process().waitUntilExit()\n}\n";
+        let inner_shadow = "import Foundation\nfunc run() {\n  let p = Process()\n  Task {\n    let p = Other()\n    p.waitUntilExit()\n  }\n}\n";
+        let in_string = "import Foundation\nfunc run() async {\n  let s = \"Process().waitUntilExit()\"\n  use(s)\n}\n";
+        let local_proc_still_flags_qualified = "struct Process {\n  func waitUntilExit() {}\n}\nfunc run() async {\n  Process().waitUntilExit()\n  Foundation.Process().waitUntilExit()\n}\n";
+
+        for src in [
+            regular_file_handle,
+            unknown_file_handle_param,
+            null_device_read,
+            sync_proc,
+            sync_pipe,
+            dispatch_bg,
+            nonisolated_method,
+            custom_proc,
+            custom_reader,
+            with_args,
+            shadowed_proc_same,
+            shadowed_pipe_same,
+            shadowed_handle_same,
+            shadowed_foundation_same,
+            inner_shadow,
+            in_string,
+        ] {
+            assert_eq!(process_in(&[src]), Found::new(), "{src}");
+        }
+        assert_eq!(process_in(&[proc_call, shadowed_proc_other]), Found::new());
+        assert_eq!(process_in(&[pipe_call, shadowed_pipe_other]), Found::new());
+        assert_eq!(
+            process_in(&[local_proc_still_flags_qualified]),
+            [at(
+                local_proc_still_flags_qualified,
+                "Foundation.Process().waitUntilExit()",
+                &process_async_msg("Process.waitUntilExit")
+            )]
+        );
+    }
+
+    fn escape_in(sources: &[&str]) -> Found {
+        found_in(crate::module::settled(NoIsolationEscapeHatch, sources).remove(0))
+    }
+
+    fn escape_with(options: &Options, sources: &[&str]) -> Found {
+        found_in(crate::module::settled_with(NoIsolationEscapeHatch, sources, Vec::new(), options).remove(0))
+    }
+
+    fn escape_options(nonisolated_unsafe: bool, assume_isolated: bool, preconcurrency_import: bool) -> Options {
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("check_nonisolated_unsafe".to_string(), toml::Value::Boolean(nonisolated_unsafe));
+        values.insert("check_assume_isolated".to_string(), toml::Value::Boolean(assume_isolated));
+        values.insert("check_preconcurrency_import".to_string(), toml::Value::Boolean(preconcurrency_import));
+        Options::from_values(values)
+    }
+
+    #[test]
+    fn noIsolationEscapeHatch_IsOffByDefaultAndNotPending() {
+        assert!(!NoIsolationEscapeHatch.on_by_default());
+        assert!(!NoIsolationEscapeHatch.pending());
+    }
+
+    #[test]
+    fn noIsolationEscapeHatch_ExamplesMatchExpectedFindings() {
+        let examples = NoIsolationEscapeHatch.examples();
+        assert!(!examples.valid.is_empty());
+        assert!(!examples.invalid.is_empty());
+        for valid in &examples.valid {
+            assert_eq!(escape_in(&[valid]), Found::new(), "{valid}");
+        }
+        for invalid in &examples.invalid {
+            assert!(!escape_in(&[invalid]).is_empty(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn noIsolationEscapeHatch_ReportsAllThreePatternsByDefault() {
+        let source = "@preconcurrency import Foundation\n\nnonisolated(unsafe) var globalCount = 0\n\nfinal class C {\n  nonisolated ( unsafe ) static var cache = 0\n}\n\nfunc read() -> Int {\n  let a = MainActor.assumeIsolated { 1 }\n  let b = _Concurrency.MainActor.assumeIsolated { 2 }\n  return a + b\n}\n";
+        let found = escape_in(&[source]);
+        let unqualified_start = source.find("= MainActor.assumeIsolated").unwrap() + 2;
+        let unqualified_end = unqualified_start + "MainActor.assumeIsolated".len();
+
+        assert_eq!(
+            found,
+            [
+                at(
+                    source,
+                    "@preconcurrency",
+                    "Avoid `@preconcurrency import`; it silences Sendable diagnostics from the imported module. Adopt strict concurrency annotations or remove `@preconcurrency` once the dependency is updated."
+                ),
+                at(
+                    source,
+                    "nonisolated(unsafe)",
+                    "Avoid `nonisolated(unsafe)`; isolate the state with an actor, protect it with a lock/Mutex, or prove `Sendable` conformance instead."
+                ),
+                at(
+                    source,
+                    "nonisolated ( unsafe )",
+                    "Avoid `nonisolated(unsafe)`; isolate the state with an actor, protect it with a lock/Mutex, or prove `Sendable` conformance instead."
+                ),
+                (
+                    unqualified_start,
+                    unqualified_end,
+                    "Avoid `MainActor.assumeIsolated`; it traps at runtime if called off the main actor. Isolate the caller with `@MainActor` or hop asynchronously with `await MainActor.run { ... }`.".to_string()
+                ),
+                at(
+                    source,
+                    "_Concurrency.MainActor.assumeIsolated",
+                    "Avoid `_Concurrency.MainActor.assumeIsolated`; it traps at runtime if called off the main actor. Isolate the caller with `@MainActor` or hop asynchronously with `await MainActor.run { ... }`."
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn noIsolationEscapeHatch_OptionsDisableEachCheckIndependently() {
+        let source = "@preconcurrency import Foundation\nnonisolated(unsafe) var x = 0\nfunc f() -> Int { MainActor.assumeIsolated { 1 } }\n";
+
+        let only_unsafe = escape_with(&escape_options(true, false, false), &[source]);
+        assert_eq!(
+            only_unsafe,
+            [at(
+                source,
+                "nonisolated(unsafe)",
+                "Avoid `nonisolated(unsafe)`; isolate the state with an actor, protect it with a lock/Mutex, or prove `Sendable` conformance instead."
+            )]
+        );
+
+        let only_assume = escape_with(&escape_options(false, true, false), &[source]);
+        assert_eq!(
+            only_assume,
+            [at(
+                source,
+                "MainActor.assumeIsolated",
+                "Avoid `MainActor.assumeIsolated`; it traps at runtime if called off the main actor. Isolate the caller with `@MainActor` or hop asynchronously with `await MainActor.run { ... }`."
+            )]
+        );
+
+        let only_preconcurrency = escape_with(&escape_options(false, false, true), &[source]);
+        assert_eq!(
+            only_preconcurrency,
+            [at(
+                source,
+                "@preconcurrency",
+                "Avoid `@preconcurrency import`; it silences Sendable diagnostics from the imported module. Adopt strict concurrency annotations or remove `@preconcurrency` once the dependency is updated."
+            )]
+        );
+
+        let none = escape_with(&escape_options(false, false, false), &[source]);
+        assert_eq!(none, Found::new());
+    }
+
+    #[test]
+    fn noIsolationEscapeHatch_ValidAndShadowedCases_ReportsNothing() {
+        let valid = "import Foundation\n\nnonisolated func plain() -> Int { 1 }\nnonisolated(nonsending) func nonsending() async -> Int { 2 }\n@preconcurrency protocol Legacy {}\n@preconcurrency func legacyFn() {}\n\nfunc run() async {\n  await MainActor.run { }\n}\n\nlet text = \"@preconcurrency import Foo nonisolated(unsafe) var a = 0 MainActor.assumeIsolated { }\"\n";
+        let shadowed_same = "struct MainActor {\n  static func assumeIsolated<T>(_ body: () -> T) -> T { body() }\n}\nfunc f() -> Int { MainActor.assumeIsolated { 1 } }\n";
+        let assume_call = "func f() -> Int { MainActor.assumeIsolated { 1 } }\n";
+        let shadowed_other =
+            "struct MainActor {\n  static func assumeIsolated<T>(_ body: () -> T) -> T { body() }\n}\n";
+
+        assert_eq!(escape_in(&[valid]), Found::new());
+        assert_eq!(escape_in(&[shadowed_same]), Found::new());
+        assert_eq!(escape_in(&[assume_call, shadowed_other]), Found::new());
+    }
+
+    #[test]
+    fn noBlockingProcessInAsync_TypeAnnotatedPipeHandleAndStdin_Reports() {
+        let annotated_pipe = "import Foundation\nfunc run() async throws -> Data? {\n  let pipe = Pipe()\n  let handle: FileHandle = pipe.fileHandleForReading\n  return try handle.readToEnd()\n}\n";
+        let annotated_stdin = "import Foundation\nfunc run() async -> Data {\n  let stdin: FileHandle = .standardInput\n  return stdin.readDataToEndOfFile()\n}\n";
+        let optional_pipe = "import Foundation\nfunc run(_ pipe: Pipe?) async throws -> Data? {\n  try pipe?.fileHandleForReading.readToEnd()\n}\n";
+        let annotated_regular = "import Foundation\nfunc run(url: URL) async throws -> Data? {\n  let fh: FileHandle = try FileHandle(forReadingFrom: url)\n  return try fh.readToEnd()\n}\n";
+
+        let end_async = process_async_msg("FileHandle.readToEnd");
+        let data_async = process_async_msg("FileHandle.readDataToEndOfFile");
+
+        assert_eq!(process_in(&[annotated_pipe]), [at(annotated_pipe, "handle.readToEnd()", &end_async)]);
+        assert_eq!(process_in(&[annotated_stdin]), [at(annotated_stdin, "stdin.readDataToEndOfFile()", &data_async)]);
+        assert_eq!(
+            process_in(&[optional_pipe]),
+            [at(optional_pipe, "pipe?.fileHandleForReading.readToEnd()", &end_async)]
+        );
+        assert_eq!(process_in(&[annotated_regular]), Found::new());
+    }
+
+    #[test]
+    fn noIsolationEscapeHatch_LocalNonisolatedUnsafeLetAndSwiftQualifiedMainActor_Reports() {
+        let source = "func run() -> Int {\n  nonisolated(unsafe) var localVar = 0\n  nonisolated(unsafe) let localLet = 1\n  localVar += localLet\n  return Swift.MainActor.assumeIsolated { localVar }\n}\n";
+        let found = escape_in(&[source]);
+        let first_unsafe = source.find("nonisolated(unsafe)").unwrap();
+        let second_unsafe = source[first_unsafe + 1..].find("nonisolated(unsafe)").unwrap() + first_unsafe + 1;
+        let unsafe_msg = "Avoid `nonisolated(unsafe)`; isolate the state with an actor, protect it with a lock/Mutex, or prove `Sendable` conformance instead.";
+
+        assert_eq!(
+            found,
+            [
+                (first_unsafe, first_unsafe + "nonisolated(unsafe)".len(), unsafe_msg.to_string()),
+                (second_unsafe, second_unsafe + "nonisolated(unsafe)".len(), unsafe_msg.to_string()),
+                at(
+                    source,
+                    "Swift.MainActor.assumeIsolated",
+                    "Avoid `Swift.MainActor.assumeIsolated`; it traps at runtime if called off the main actor. Isolate the caller with `@MainActor` or hop asynchronously with `await MainActor.run { ... }`."
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithManyChainedMemberCallsAndTaskSleep_StaysFast() {
+        let mut source =
+            String::from("func run(_ a: Builder) async throws {\n  try await Task.sleep(for: .seconds(1))\n");
+        for _ in 0..500 {
+            source.push_str("  _ = a.b().c().d().e().f().g()\n");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let found = crate::module::settled(NoBlockingSleepInAsync, &[&source]);
+        let elapsed = started.elapsed();
+
+        assert!(found[0].is_empty(), "{:?}", found[0]);
+        assert!(elapsed.as_secs() < 3, "took {elapsed:?}");
+    }
+
+    #[test]
+    fn noIsolationEscapeHatch_WithManyMainActorDeclsAndMemberAccesses_StaysFast() {
+        use std::fmt::Write as _;
+        let mut source = String::from("@MainActor final class Holder {\n");
+        for index in 0..1000 {
+            let _ = writeln!(source, "  func f{index}(_ x: A) {{ _ = x.a.b.c }}");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let found = escape_in(&[&source]);
+        let elapsed = started.elapsed();
+
+        assert_eq!(found, Found::new());
+        assert!(elapsed.as_secs() < 3, "took {elapsed:?}");
     }
 }

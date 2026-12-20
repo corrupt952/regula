@@ -1,3 +1,4 @@
+mod appkit_panel;
 mod architecture;
 mod array_contains_in_loop;
 mod array_copy_in_loop;
@@ -16,6 +17,7 @@ mod delegates;
 mod dictionary_default;
 mod dispatch_global_in_loop;
 mod ephemeral_url_session;
+mod event_monitor;
 mod fetch_in_loop;
 mod files;
 mod formatter_in_computed;
@@ -31,6 +33,8 @@ mod no_silent_try;
 mod nodes;
 mod numbers;
 mod order;
+mod privacy_manifest;
+mod process;
 mod references;
 mod regex_in_loop;
 mod safety;
@@ -107,6 +111,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(composition::NoDefaultDependency),
         Box::new(composition::NoSystemDefault),
         Box::new(concurrency::NoUncheckedSendable),
+        Box::new(concurrency::NoIsolationEscapeHatch),
         Box::new(concurrency::NoTaskDetached),
         Box::new(concurrency::TaskSleepNanoseconds),
         Box::new(concurrency::NoDispatchMainAsync),
@@ -115,6 +120,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(concurrency::NonisolatedExtension),
         Box::new(concurrency::NoDispatchSyncInAsync),
         Box::new(concurrency::NoBlockingSleepInAsync),
+        Box::new(concurrency::NoBlockingProcessInAsync),
         Box::new(safety::NoForceCast),
         Box::new(safety::NoForceTry),
         Box::new(no_silent_try::NoSilentTry),
@@ -140,14 +146,16 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(regex_in_loop::RegexInLoop),
         Box::new(ephemeral_url_session::EphemeralUrlSession),
         Box::new(calayer_shadow_path::CalayerShadowWithoutPath),
+        Box::new(process::ProcessPipeDeadlock),
+        Box::new(appkit_panel::NonactivatingPanelHidesOnDeactivate),
         Box::new(user_defaults::NoUserDefaultsSynchronize),
+        Box::new(privacy_manifest::PrivacyManifestUserDefaultsReason),
         Box::new(uttype_info_plist::UttypeExportedDeclaration),
         Box::new(xcstrings_localization::XcstringsLocalization),
         Box::new(safety::StateNonObservableClass),
         Box::new(swiftui::SwiftUiIdUuid),
         Box::new(swiftui::UnstableIdentifiableId),
         Box::new(swiftui::EnvironmentObjectNeverProvided),
-        Box::new(swiftui::AccessibilityImageLabel),
         Box::new(swiftui::DeprecatedSwiftUiApiNorm),
         Box::new(swiftui::SwiftUiTextBundle),
         Box::new(swiftui::PreferObservableMacro),
@@ -156,7 +164,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(swiftui::ForEachComputedData),
         Box::new(swiftui::SwiftUiConditionalModifierExtension),
         Box::new(swiftui::SwiftUiStoredViewClosure),
-        Box::new(swiftui::AccessibilityTapGesture),
+        Box::new(swiftui::EmptySwiftUiLocalizedLabel),
+        Box::new(swiftui::EmptyButtonAction),
         Box::new(swiftui::PreferPreviewMacro),
         Box::new(swiftui::ExpensiveInitInBody),
         Box::new(swiftui::SyncReadOnMain),
@@ -187,6 +196,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(dictionary_default::DictionaryDefaultSubscript),
         Box::new(lint::NotificationCenterDetachment),
         Box::new(lint::DiscardedNotificationObserver),
+        Box::new(event_monitor::EventMonitorTokenLeak),
         Box::new(idioms::DuplicateConditions),
         Box::new(idioms::ShorthandOptionalBinding),
         Box::new(idioms::UnavailableCondition),
@@ -388,11 +398,9 @@ mod tests {
     fn newlyAddedDefaultOnNorms_ArePending() {
         let pending_ids = [
             "unstable-identifiable-id",
-            "foreach-computed-data",
             "swiftui-conditional-modifier-extension",
             "no-userdefaults-synchronize",
             "regex-in-loop",
-            "stored-substring-property",
             "array-copy-in-loop",
             "dispatch-global-async-in-loop",
             "ephemeral-url-session",
@@ -400,6 +408,13 @@ mod tests {
             "xcstrings-localization",
             "uttype-exported-declaration",
             "formatter-in-computed-property",
+            "process-pipe-deadlock",
+            "event-monitor-token-leak",
+            "nonactivating-panel-hides-on-deactivate",
+            "privacy-manifest-userdefaults-reason",
+            "no-blocking-process-in-async",
+            "empty-swiftui-localized-label",
+            "empty-button-action",
         ];
         let norms = all();
         for id in pending_ids {

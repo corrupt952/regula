@@ -195,9 +195,10 @@ fn view_call(file: &SourceFile, call: usize, name: &'static str) -> Option<(usiz
         return None;
     }
     let callee = written_callee(file, call)?;
-    let tokens: Vec<u32> =
-        file.code_of(callee).iter().copied().take_while(|&token| file.code_text(token) != "<").collect();
-    let (token, root) = match tokens[..] {
+    let raw = file.code_of(callee);
+    let len = raw.iter().position(|&token| file.code_text(token) == "<").unwrap_or(raw.len());
+    let tokens = &raw[..len];
+    let (token, root) = match *tokens {
         [token] => (token, name),
         [module, dot, token] if unquoted(file.code_text(module)) == "SwiftUI" && file.code_text(dot) == "." => {
             (token, "SwiftUI")
@@ -1107,7 +1108,7 @@ impl Norm for PreferPreviewMacro {
     }
 }
 
-const BODY_FORMATTERS: [&str; 3] = ["DateFormatter", "NumberFormatter", "MeasurementFormatter"];
+use super::formatter_in_computed::FOUNDATION_FORMATTERS;
 
 pub(super) struct ExpensiveInitInBody;
 
@@ -1115,7 +1116,7 @@ impl Norm for ExpensiveInitInBody {
     norm_meta! {
         id: "expensive-init-in-body",
         group: Lint,
-        description: "Reuse a `DateFormatter`, `NumberFormatter` or `MeasurementFormatter` instead of creating one directly in a SwiftUI `View.body`; nested closures are ignored because they may run later",
+        description: "Reuse a `DateFormatter`, `NumberFormatter`, `ISO8601DateFormatter`, `MeasurementFormatter`, `DateComponentsFormatter`, `DateIntervalFormatter`, `ByteCountFormatter`, `RelativeDateTimeFormatter`, `ListFormatter` or `PersonNameComponentsFormatter` instead of creating one directly in a SwiftUI `View.body`; nested closures are ignored because they may run later",
         references: &[
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
             "https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/DataFormatting/Articles/dfDateFormatting10_4.html",
@@ -1126,10 +1127,7 @@ impl Norm for ExpensiveInitInBody {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !BODY_FORMATTERS.iter().any(|name| file.text.contains(name))
-            || !file.text.contains("View")
-            || !file.text.contains("body")
-        {
+        if !file.text.contains("Formatter") || !file.text.contains("View") || !file.text.contains("body") {
             return Ok(());
         }
         let syntax = &file.syntax;
@@ -1165,11 +1163,24 @@ impl Norm for ExpensiveInitInBody {
                 if !syntax.children(arguments).is_empty() {
                     continue;
                 }
-                let Some((name, token, root)) = BODY_FORMATTERS.iter().find_map(|&name| {
-                    framework_type_name(file, callee, name, "Foundation").map(|(token, root)| (name, token, root))
-                }) else {
+                let (token, qualified_foundation) = match *file.code_of(callee) {
+                    [token] => (token, false),
+                    [module, dot, token]
+                        if unquoted(file.code_text(module)) == "Foundation" && file.code_text(dot) == "." =>
+                    {
+                        (token, true)
+                    }
+                    _ => continue,
+                };
+                let candidate = unquoted(file.code_text(token));
+                let Some(&name) = FOUNDATION_FORMATTERS.iter().find(|&&formatter| formatter == candidate) else {
                     continue;
                 };
+                let root = if qualified_foundation { "Foundation" } else { name };
+                if file.bindings().hides(root, syntax.nodes[callee].start as usize) {
+                    continue;
+                }
+                let token = token as usize;
                 if root == name && generic_shadows(file, call, name) {
                     continue;
                 }
@@ -1201,6 +1212,9 @@ impl Norm for ExpensiveInitInBody {
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(Foundation.DateFormatter().string(from: Date()))\n                    ^^^^^^^^^^^^^\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(NumberFormatter().string(from: 1) ?? \"\")\n         ^^^^^^^^^^^^^^^\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(MeasurementFormatter().string(from: Measurement(value: 1, unit: UnitLength.meters)))\n         ^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(ISO8601DateFormatter().string(from: Date()))\n         ^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(ByteCountFormatter().string(fromByteCount: 1024))\n         ^^^^^^^^^^^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(ListFormatter().string(from: [\"a\", \"b\"]) ?? \"\")\n         ^^^^^^^^^^^^^\n  }\n}",
             ]),
             ..Examples::default()
         }
@@ -4021,7 +4035,10 @@ fn argument_value(file: &SourceFile, argument: usize) -> Option<usize> {
 
 fn closure_argument(file: &SourceFile, argument: usize) -> Option<usize> {
     let syntax = &file.syntax;
-    syntax.children(argument).into_iter().find(|&child| syntax.kind(child) == NodeKind::ClosureExpr)
+    syntax.children(argument).into_iter().find_map(|child| {
+        let unwrapped = unwrap_grouped_expr(file, child);
+        (syntax.kind(unwrapped) == NodeKind::ClosureExpr).then_some(unwrapped)
+    })
 }
 
 fn call_arguments(file: &SourceFile, call: usize) -> Option<usize> {
@@ -4057,189 +4074,10 @@ fn labeled_closure(file: &SourceFile, call: usize, label: &str, legacy_arguments
     None
 }
 
-fn closure_has_text(file: &SourceFile, closure: usize) -> bool {
-    let syntax = &file.syntax;
-    syntax
-        .of_kind_within(NodeKind::FunctionCallExpr, closure)
-        .any(|call| call_name(file, call, "Text").is_some() || call_name(file, call, "Label").is_some())
-        || syntax.of_kind_within(NodeKind::StringLiteralExpr, closure).any(|string| {
-            !syntax
-                .ancestors(string)
-                .take_while(|&ancestor| ancestor != closure)
-                .any(|ancestor| syntax.kind(ancestor) == NodeKind::FunctionCallExpr)
-        })
-}
-
-fn call_has_string_title(file: &SourceFile, call: usize) -> bool {
-    let Some(arguments) = call_arguments(file, call) else { return false };
-    file.syntax.children(arguments).first().is_some_and(|argument| unlabeled_string(file, argument).is_some())
-}
-
 fn unlabeled_string(file: &SourceFile, argument: usize) -> Option<usize> {
-    let value = argument_value(file, argument)?;
+    let value = unwrap_grouped_expr(file, argument_value(file, argument)?);
     (argument_label(file, argument).is_none() && file.syntax.kind(value) == NodeKind::StringLiteralExpr)
         .then_some(value)
-}
-
-fn hidden_is_literal_true(file: &SourceFile, call: usize, label: Option<&str>) -> bool {
-    let Some(arguments) = call_arguments(file, call) else { return false };
-    let values: Vec<_> = file.syntax.children(arguments).into_iter().collect();
-    let hidden = match label {
-        Some(label) => values.iter().copied().find(|&argument| argument_label(file, argument) == Some(label)),
-        None => values.first().copied(),
-    };
-    let Some(hidden) = hidden.and_then(|argument| argument_value(file, argument)) else { return false };
-    if file.syntax.kind(hidden) != NodeKind::BooleanLiteralExpr || node_text(file, hidden) != "true" {
-        return false;
-    }
-    let Some(enabled) = values.into_iter().find(|&argument| argument_label(file, argument) == Some("isEnabled")) else {
-        return true;
-    };
-    argument_value(file, enabled).is_some_and(|value| {
-        file.syntax.kind(value) == NodeKind::BooleanLiteralExpr && node_text(file, value) == "true"
-    })
-}
-
-fn accessibility_modifier_exempts(file: &SourceFile, call: usize) -> bool {
-    let Some((_, member)) = modifier_call(file, call) else { return false };
-    match unquoted(file.token_text(member)) {
-        "accessibilityLabel" => true,
-        "accessibilityHidden" => hidden_is_literal_true(file, call, None),
-        "accessibility" => {
-            let Some(arguments) = call_arguments(file, call) else { return false };
-            file.syntax.children(arguments).into_iter().any(|argument| match argument_label(file, argument) {
-                Some("label") => true,
-                Some("hidden") => hidden_is_literal_true(file, call, Some("hidden")),
-                _ => false,
-            })
-        }
-        _ => false,
-    }
-}
-
-fn modifier_chain_exempts(file: &SourceFile, receiver: usize) -> bool {
-    let mut current = receiver;
-    while let Some(call) = next_modifier(file, current) {
-        if accessibility_modifier_exempts(file, call) {
-            return true;
-        }
-        current = call;
-    }
-    false
-}
-
-fn inside_closure(file: &SourceFile, node: usize, closure: usize) -> bool {
-    file.syntax.ancestors(node).any(|ancestor| ancestor == closure)
-}
-
-fn container_context_exempts(file: &SourceFile, image_call: usize) -> bool {
-    let syntax = &file.syntax;
-    for container in
-        syntax.ancestors(image_call).filter(|&ancestor| syntax.kind(ancestor) == NodeKind::FunctionCallExpr)
-    {
-        if call_name(file, container, "NavigationLink").is_some() {
-            return true;
-        }
-        if call_name(file, container, "Label").is_some()
-            && labeled_closure(file, container, "icon", &[])
-                .is_some_and(|closure| inside_closure(file, image_call, closure))
-        {
-            return true;
-        }
-        if call_name(file, container, "Button").is_none() {
-            continue;
-        }
-        let Some(label) = labeled_closure(file, container, "label", &["action"]) else {
-            continue;
-        };
-        if !inside_closure(file, image_call, label) {
-            continue;
-        }
-        if modifier_chain_exempts(file, container)
-            || call_has_string_title(file, container)
-            || closure_has_text(file, label)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn image_chain_exempts(file: &SourceFile, call: usize) -> bool {
-    let mut current = call;
-    while let Some(modifier) = next_modifier(file, current) {
-        if accessibility_modifier_exempts(file, modifier) {
-            return true;
-        }
-        current = modifier;
-    }
-    false
-}
-
-pub(super) struct AccessibilityImageLabel;
-
-impl Norm for AccessibilityImageLabel {
-    norm_meta! {
-        id: "accessibility-image-label",
-        group: Safety,
-        description: "Give contextual SwiftUI images an accessibility label or mark them decorative. SwiftUI exposes images to accessibility by default, so this norm is enabled by default to prevent asset names from becoming their spoken labels",
-        references: &[
-            "https://developer.apple.com/documentation/swiftui/image",
-            "https://developer.apple.com/documentation/swiftui/view/accessibilitylabel(_:)",
-            "https://developer.apple.com/documentation/swiftui/view/accessibilityhidden(_:)",
-            "https://realm.github.io/SwiftLint/accessibility_label_for_image.html",
-            "https://biomejs.dev/linter/rules/use-alt-text/",
-        ],
-        source: Community,
-        // Apple exposes Image to accessibility by default; the local corpus scan found 466 findings in 15 OSS repositories.
-        on_by_default: true,
-    }
-    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the syntax tree decides")]
-        if !file.text.contains("Image") {
-            return Ok(());
-        }
-        let syntax = &file.syntax;
-        let has_swiftui_import = imports_swiftui(file);
-        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
-            let Some((callee, arguments)) = constructor(file, call) else { continue };
-            let Some((token, root)) = swiftui_name(file, callee, "Image") else { continue };
-            if root != "SwiftUI" && !has_swiftui_import {
-                continue;
-            }
-            let image_arguments = syntax.children(arguments);
-            if image_arguments.first().is_some_and(|argument| argument_label(file, argument) == Some("decorative"))
-                || image_arguments.iter().any(|argument| argument_label(file, argument) == Some("label"))
-                || image_chain_exempts(file, call)
-                || container_context_exempts(file, call)
-            {
-                continue;
-            }
-            let span = &file.tokens[token];
-            reporter.report(
-                span.start(),
-                span.end(),
-                "Give this SwiftUI image an accessibility label or mark it decorative.",
-            );
-            reporter.unless(Query::Global(root.to_string()));
-        }
-        Ok(())
-    }
-    fn examples(&self) -> Examples {
-        Examples {
-            valid: strings(&[
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Image(decorative: \"divider\")\n  }\n}",
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    SwiftUI.Image(\"avatar\", label: Text(\"Account avatar\"))\n  }\n}",
-                "import SwiftUI\n\nLabel {\n  Text(\"Connected\")\n} icon: {\n  Image(systemName: \"checkmark.circle\")\n}",
-                "import SwiftUI\n\nImage(\"spacer\")\n  .accessibilityHidden(true)",
-            ]),
-            invalid: strings(&[
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Image(\"banner\")\n    ^^^^^\n  }\n}",
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    SwiftUI.Image(systemName: \"bell\")\n            ^^^^^\n  }\n}",
-            ]),
-            ..Examples::default()
-        }
-    }
 }
 
 fn grouped_expression(file: &SourceFile, tuple: usize) -> Option<usize> {
@@ -4251,126 +4089,6 @@ fn grouped_expression(file: &SourceFile, tuple: usize) -> Option<usize> {
     let [value] = syntax.children(item).exact()?;
     let [_, inner @ .., _] = file.code_of(tuple) else { return None };
     (inner == file.code_of(value)).then_some(value)
-}
-
-fn next_modifier(file: &SourceFile, mut receiver: usize) -> Option<usize> {
-    let syntax = &file.syntax;
-    loop {
-        let parent = syntax.parent(receiver)?;
-        if syntax.children(parent).first() != Some(receiver) {
-            return None;
-        }
-        receiver = match syntax.kind(parent) {
-            NodeKind::MemberAccessExpr => {
-                let call = syntax.parent(parent)?;
-                return (syntax.children(call).first() == Some(parent) && modifier_call(file, call).is_some())
-                    .then_some(call);
-            }
-            NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => parent,
-            NodeKind::LabeledExpr => {
-                let tuple = syntax.parent(parent)?;
-                if grouped_expression(file, tuple) != Some(receiver) {
-                    return None;
-                }
-                tuple
-            }
-            _ => return None,
-        };
-    }
-}
-
-fn with_button_trait(file: &SourceFile, call: usize) -> bool {
-    let syntax = &file.syntax;
-    let Some([_, arguments]) = syntax.children(call).first_chunk() else { return false };
-    if syntax.kind(arguments) != NodeKind::ArgumentList {
-        return false;
-    }
-    let Some([argument]) = syntax.children(arguments).exact() else { return false };
-    let Some([value]) = syntax.children(argument).exact() else { return false };
-    let is_button = |expression| {
-        let [dot, name] = *file.code_of(expression) else { return false };
-        syntax.kind(expression) == NodeKind::MemberAccessExpr
-            && file.code_text(dot) == "."
-            && unquoted(file.code_text(name)) == "isButton"
-    };
-    is_button(value)
-        || syntax.kind(value) == NodeKind::CollectionExpr && syntax.children(value).into_iter().any(is_button)
-}
-
-fn accessible_chain(file: &SourceFile, tap: usize) -> bool {
-    let syntax = &file.syntax;
-    let mut call = std::iter::successors(Some(tap), |&node| next_modifier(file, node)).last().unwrap_or(tap);
-    while let Some((mut receiver, name)) = modifier_call(file, call) {
-        match unquoted(file.token_text(name)) {
-            "accessibilityAction" => return true,
-            "accessibilityAddTraits" if with_button_trait(file, call) => return true,
-            _ => {}
-        }
-        loop {
-            receiver = match syntax.kind(receiver) {
-                NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
-                    let Some(base) = syntax.children(receiver).first() else { return false };
-                    base
-                }
-                NodeKind::TupleExpr => {
-                    let Some(value) = grouped_expression(file, receiver) else { return false };
-                    value
-                }
-                _ => break,
-            };
-        }
-        call = receiver;
-    }
-    call_name(file, call, "Button").is_some()
-}
-
-pub(super) struct AccessibilityTapGesture;
-
-impl Norm for AccessibilityTapGesture {
-    norm_meta! {
-        id: "accessibility-tap-gesture",
-        group: Safety,
-        description: "Give a view with `.onTapGesture` the button trait using `.accessibilityAddTraits(.isButton)` or provide an `.accessibilityAction` on the same modifier chain",
-        references: &[
-            "https://realm.github.io/SwiftLint/accessibility_trait_for_button.html",
-            "https://biomejs.dev/linter/rules/use-key-with-click-events/javascript/",
-        ],
-        source: Community,
-        on_by_default: false,
-    }
-    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !file.text.contains("onTapGesture") {
-            return Ok(());
-        }
-        for call in file.syntax.of_kind(NodeKind::FunctionCallExpr) {
-            let Some((_, name)) = modifier_call(file, call) else { continue };
-            if unquoted(file.token_text(name)) == "onTapGesture" && !accessible_chain(file, call) {
-                let token = &file.tokens[name];
-                reporter.report(
-                    token.start(),
-                    token.end(),
-                    "Add `.accessibilityAddTraits(.isButton)` or `.accessibilityAction` to this view so assistive technologies can identify or activate it.",
-                );
-            }
-        }
-        Ok(())
-    }
-    fn examples(&self) -> Examples {
-        Examples {
-            valid: strings(&[
-                "import SwiftUI\n\nText(\"Open\")\n  .onTapGesture { open() }\n  .accessibilityAddTraits(.isButton)",
-                "import SwiftUI\n\nText(\"Open\")\n  .accessibilityAddTraits([.isHeader, .isButton])\n  .padding()\n  .onTapGesture { open() }",
-                "import SwiftUI\n\nText(\"Open\")\n  .accessibilityAction { open() }\n  .onTapGesture(perform: open)",
-                "import SwiftUI\n\nButton(\"Open\") { open() }\n  .padding()\n  .onTapGesture { track() }",
-            ]),
-            invalid: strings(&[
-                "import SwiftUI\n\nText(\"Open\")\n  .onTapGesture { open() }\n   ^^^^^^^^^^^^",
-                "import SwiftUI\n\nText(\"Open\")\n  .onTapGesture(perform: open)\n   ^^^^^^^^^^^^\n  .accessibilityAddTraits(.isHeader)",
-            ]),
-            ..Examples::default()
-        }
-    }
 }
 
 const DEPRECATED_SWIFTUI_APIS: [&str; 4] = ["foregroundColor", "cornerRadius", "NavigationView", "onChange"];
@@ -5098,7 +4816,7 @@ fn array_arg_rebuilds_collection(file: &SourceFile, arg_expr: usize) -> bool {
     }
     if syntax.kind(arg_expr) == NodeKind::FunctionCallExpr
         && let Some((_, name)) = modifier_call(file, arg_expr)
-        && matches!(unquoted(file.token_text(name)), "enumerated" | "reversed")
+        && unquoted(file.token_text(name)) == "reversed"
     {
         return true;
     }
@@ -5194,9 +4912,7 @@ impl Norm for ForEachComputedData {
             "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
         ],
         source: Community,
-    }
-    fn pending(&self) -> bool {
-        true
+        on_by_default: false,
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
@@ -5702,12 +5418,56 @@ impl Norm for SwiftUiConditionalModifierExtension {
     }
 }
 
-fn unwrap_optional_or_grouped_type(file: &SourceFile, mut ty: usize) -> Option<usize> {
+enum StoredViewClosureReturn {
+    Confirmed(Option<&'static str>),
+    Nominal(String),
+}
+
+struct EnclosingGenerics<'a> {
+    all: HashSet<&'a str>,
+    view_constrained: HashMap<&'a str, &'static str>,
+}
+
+fn type_attribute_view_builder_root(file: &SourceFile, attr: usize) -> Option<&'static str> {
+    let tokens: Vec<&str> = file
+        .code_of(attr)
+        .iter()
+        .copied()
+        .take_while(|&token| file.code_text(token) != "(")
+        .map(|token| unquoted(file.code_text(token)))
+        .collect();
+    match tokens[..] {
+        ["@ViewBuilder"] => Some("ViewBuilder"),
+        ["@SwiftUI", ".", "ViewBuilder"] => Some("SwiftUI"),
+        _ => None,
+    }
+}
+
+fn decl_view_builder_root(file: &SourceFile, decl: &crate::syntax::Decl) -> Option<&'static str> {
+    decl.attributes.iter().find_map(|attr| {
+        let path = attribute_path(file, attr)?;
+        if attribute_root(&path, "ViewBuilder", None).is_some() {
+            Some("ViewBuilder")
+        } else if attribute_root(&path, "ViewBuilder", Some("SwiftUI")).is_some() {
+            Some("SwiftUI")
+        } else {
+            None
+        }
+    })
+}
+
+fn unwrap_optional_or_grouped_type(file: &SourceFile, mut ty: usize) -> Option<(usize, Option<&'static str>)> {
     let syntax = &file.syntax;
+    let mut vb_root = None;
     loop {
         match syntax.kind(ty) {
-            NodeKind::FunctionType => return Some(ty),
+            NodeKind::FunctionType => return Some((ty, vb_root)),
             NodeKind::AttributedType => {
+                for child in syntax.children(ty) {
+                    if syntax.kind(child) == NodeKind::Attribute && vb_root.is_none() {
+                        vb_root = type_attribute_view_builder_root(file, child);
+                    }
+                }
                 ty = syntax.children(ty).into_iter().rev().find(|&child| syntax.kind(child) != NodeKind::Attribute)?;
             }
             NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
@@ -5747,6 +5507,204 @@ fn unwrap_optional_or_grouped_type(file: &SourceFile, mut ty: usize) -> Option<u
     }
 }
 
+fn unwrap_return_type(file: &SourceFile, mut ty: usize) -> usize {
+    let syntax = &file.syntax;
+    loop {
+        match syntax.kind(ty) {
+            NodeKind::AttributedType => {
+                let Some(inner) =
+                    syntax.children(ty).into_iter().rev().find(|&child| syntax.kind(child) != NodeKind::Attribute)
+                else {
+                    return ty;
+                };
+                ty = inner;
+            }
+            NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
+                let Some(inner) = syntax.children(ty).first() else { return ty };
+                ty = inner;
+            }
+            NodeKind::TupleType => {
+                let Some([element]) = syntax.children(ty).exact() else { return ty };
+                if syntax.kind(element) != NodeKind::TupleTypeElement {
+                    return ty;
+                }
+                let Some([inner]) = syntax.children(element).exact() else { return ty };
+                ty = inner;
+            }
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                let mut generic_clause = None;
+                for child in syntax.children(ty) {
+                    if syntax.kind(child) == NodeKind::GenericArgumentClause {
+                        generic_clause = Some(child);
+                    }
+                }
+                let Some(clause) = generic_clause else { return ty };
+                let prefix_tokens: Vec<&str> = file
+                    .code_of(ty)
+                    .iter()
+                    .copied()
+                    .take_while(|&token| file.code_text(token) != "<")
+                    .map(|token| unquoted(file.code_text(token)))
+                    .collect();
+                if !matches!(prefix_tokens[..], ["Optional"] | ["Swift", ".", "Optional"]) {
+                    return ty;
+                }
+                let Some([inner]) = syntax.children(clause).exact() else { return ty };
+                ty = inner;
+            }
+            _ => return ty,
+        }
+    }
+}
+
+fn view_protocol_root(file: &SourceFile, ty: usize) -> Option<&'static str> {
+    let syntax = &file.syntax;
+    match syntax.kind(ty) {
+        NodeKind::SomeOrAnyType => {
+            let [inner] = syntax.children(ty).exact()?;
+            view_protocol_root(file, inner)
+        }
+        NodeKind::CompositionType => {
+            syntax.children(ty).into_iter().find_map(|member| view_protocol_root(file, member))
+        }
+        NodeKind::IdentifierType | NodeKind::MemberType => swiftui_name(file, ty, "View").map(|(_, root)| root),
+        _ => None,
+    }
+}
+
+fn generic_param_name(file: &SourceFile, param: usize) -> Option<&str> {
+    for &token in file.code_of(param) {
+        let tok = file.code_token(token);
+        let raw = tok.text(&file.text);
+        if raw == ":" {
+            break;
+        }
+        if tok.kind == crate::syntax::TokenKind::Attribute || matches!(raw, "each" | "let") {
+            continue;
+        }
+        return Some(unquoted(raw));
+    }
+    None
+}
+
+fn single_identifier_type(file: &SourceFile, ty: usize) -> Option<&str> {
+    if file.syntax.kind(ty) != NodeKind::IdentifierType {
+        return None;
+    }
+    if file.syntax.children(ty).into_iter().any(|child| file.syntax.kind(child) == NodeKind::GenericArgumentClause) {
+        return None;
+    }
+    let [token] = *file.code_of(ty) else { return None };
+    Some(unquoted(file.code_text(token)))
+}
+
+fn collect_where_view_constraints<'a>(
+    file: &'a SourceFile,
+    where_clause: usize,
+    seen_params: &HashSet<&'a str>,
+    view_constrained: &mut HashMap<&'a str, &'static str>,
+) {
+    let syntax = &file.syntax;
+    for req in syntax.children(where_clause) {
+        if syntax.kind(req) != NodeKind::Requirement {
+            continue;
+        }
+        let children = syntax.children(req);
+        let (Some(subject), Some(constraint)) = (children.first(), children.last()) else { continue };
+        if subject == constraint {
+            continue;
+        }
+        let between_start = syntax.nodes[subject].end as usize;
+        let between_end = syntax.nodes[constraint].start as usize;
+        let is_conformance =
+            super::nodes::code_in(file, between_start, between_end).into_iter().any(|tok| file.token_text(tok) == ":");
+        if !is_conformance {
+            continue;
+        }
+        let Some(name) = single_identifier_type(file, subject) else { continue };
+        if seen_params.contains(name) {
+            continue;
+        }
+        if let Some(root) = view_protocol_root(file, constraint) {
+            view_constrained.entry(name).or_insert(root);
+        }
+    }
+}
+
+fn collect_enclosing_generics<'a>(
+    file: &'a SourceFile,
+    index: &mut DeclIndex<'a>,
+    mut owner: usize,
+) -> EnclosingGenerics<'a> {
+    let syntax = &file.syntax;
+    let mut all = HashSet::new();
+    let mut view_constrained = HashMap::new();
+    let mut seen_params = HashSet::new();
+    loop {
+        if matches!(
+            file.decls[owner].kind,
+            SourceDeclKind::Struct | SourceDeclKind::Class | SourceDeclKind::Enum | SourceDeclKind::Actor
+        ) && let Some(node) = index.syntax_node(owner)
+        {
+            let mut local_params = HashSet::new();
+            for child in syntax.children(node) {
+                match syntax.kind(child) {
+                    NodeKind::GenericParameterClause => {
+                        for item in syntax.children(child) {
+                            match syntax.kind(item) {
+                                NodeKind::GenericParameter => {
+                                    let Some(name) = generic_param_name(file, item) else { continue };
+                                    local_params.insert(name);
+                                    if seen_params.contains(name) {
+                                        continue;
+                                    }
+                                    all.insert(name);
+                                    if let Some(constraint) = syntax
+                                        .children(item)
+                                        .into_iter()
+                                        .rev()
+                                        .find(|&part| syntax.kind(part) != NodeKind::Attribute)
+                                        && let Some(root) = view_protocol_root(file, constraint)
+                                    {
+                                        view_constrained.entry(name).or_insert(root);
+                                    }
+                                }
+                                NodeKind::GenericWhereClause => {
+                                    collect_where_view_constraints(file, item, &seen_params, &mut view_constrained);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    NodeKind::GenericWhereClause => {
+                        collect_where_view_constraints(file, child, &seen_params, &mut view_constrained);
+                    }
+                    _ => {}
+                }
+            }
+            seen_params.extend(local_params);
+        }
+        let Some(parent) = file.decls[owner].parent else { break };
+        owner = parent;
+    }
+    EnclosingGenerics { all, view_constrained }
+}
+
+fn nominal_type_name(file: &SourceFile, ty: usize) -> Option<String> {
+    if !matches!(file.syntax.kind(ty), NodeKind::IdentifierType | NodeKind::MemberType) {
+        return None;
+    }
+    let parts: Vec<&str> = file
+        .code_of(ty)
+        .iter()
+        .copied()
+        .take_while(|&token| file.code_text(token) != "<")
+        .map(|token| unquoted(file.code_text(token)))
+        .filter(|&text| text != ".")
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
 fn is_void_or_never_type(file: &SourceFile, mut ty: usize) -> bool {
     let syntax = &file.syntax;
     loop {
@@ -5783,16 +5741,59 @@ fn is_void_or_never_type(file: &SourceFile, mut ty: usize) -> bool {
     }
 }
 
-fn is_zero_arg_returning_sync_closure_type(file: &SourceFile, ty: usize) -> bool {
-    let Some(fn_ty) = unwrap_optional_or_grouped_type(file, ty) else { return false };
+fn is_known_non_view_type(name: &str) -> bool {
+    let bare = match name.split_once('.') {
+        Some(("Swift" | "Foundation" | "CoreFoundation", rest)) => rest,
+        _ => name,
+    };
+    matches!(
+        bare,
+        "String"
+            | "Substring"
+            | "StaticString"
+            | "Int"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "UInt"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+            | "Bool"
+            | "Double"
+            | "Float"
+            | "Character"
+            | "Data"
+            | "Date"
+            | "URL"
+            | "UUID"
+            | "Decimal"
+            | "CGFloat"
+            | "CGPoint"
+            | "CGSize"
+            | "CGRect"
+            | "CGVector"
+            | "TimeInterval"
+            | "Error"
+            | "Never"
+            | "Void"
+            | "Any"
+            | "AnyObject"
+    )
+}
+
+fn zero_arg_sync_function_type(file: &SourceFile, ty: usize) -> Option<(usize, Option<&'static str>)> {
+    let (fn_ty, type_vb_root) = unwrap_optional_or_grouped_type(file, ty)?;
     let syntax = &file.syntax;
     let children = syntax.children(fn_ty);
-    let (Some(params), Some(ret)) = (children.first(), children.last()) else { return false };
+    let (Some(params), Some(ret)) = (children.first(), children.last()) else { return None };
     if params == ret || syntax.kind(params) != NodeKind::TupleType || !syntax.children(params).is_empty() {
-        return false;
+        return None;
     }
     if children.iter().any(|child| matches!(syntax.kind(child), NodeKind::EffectSpecifiers | NodeKind::ThrowsClause)) {
-        return false;
+        return None;
     }
     let between_start = syntax.nodes[params].end as usize;
     let between_end = syntax.nodes[ret].start as usize;
@@ -5800,9 +5801,47 @@ fn is_zero_arg_returning_sync_closure_type(file: &SourceFile, ty: usize) -> bool
         .into_iter()
         .any(|token| matches!(file.token_text(token), "async" | "throws" | "rethrows"))
     {
-        return false;
+        return None;
     }
-    !is_void_or_never_type(file, ret)
+    Some((ret, type_vb_root))
+}
+
+fn classify_zero_arg_view_closure_return(
+    file: &SourceFile,
+    decl: &crate::syntax::Decl,
+    ret: usize,
+    type_vb_root: Option<&'static str>,
+    generics: &EnclosingGenerics<'_>,
+) -> Option<StoredViewClosureReturn> {
+    if is_void_or_never_type(file, ret) {
+        return None;
+    }
+    let unwrapped_ret = unwrap_return_type(file, ret);
+    if is_void_or_never_type(file, unwrapped_ret) {
+        return None;
+    }
+    if let Some(proto_root) = view_protocol_root(file, unwrapped_ret) {
+        return Some(StoredViewClosureReturn::Confirmed(Some(proto_root)));
+    }
+    let ret_ident = single_identifier_type(file, unwrapped_ret);
+    if ret_ident == Some("Self") {
+        return Some(StoredViewClosureReturn::Confirmed(None));
+    }
+    if let Some(ident) = ret_ident
+        && let Some(&constraint_root) = generics.view_constrained.get(ident)
+    {
+        return Some(StoredViewClosureReturn::Confirmed(Some(constraint_root)));
+    }
+    if let Some(vb_root) = decl_view_builder_root(file, decl).or(type_vb_root) {
+        return Some(StoredViewClosureReturn::Confirmed(Some(vb_root)));
+    }
+    if let Some(ident) = ret_ident
+        && generics.all.contains(ident)
+    {
+        return None;
+    }
+    let ret_name = nominal_type_name(file, unwrapped_ret)?;
+    (!is_known_non_view_type(&ret_name)).then_some(StoredViewClosureReturn::Nominal(ret_name))
 }
 
 pub(super) struct SwiftUiStoredViewClosure;
@@ -5839,6 +5878,7 @@ impl Norm for SwiftUiStoredViewClosure {
                 }
             }
         }
+        let mut generics_cache: HashMap<usize, EnclosingGenerics<'_>> = HashMap::new();
         for decl in &file.decls {
             if decl.context != Context::TypeBody || !decl.is_stored_instance_property() {
                 continue;
@@ -5851,15 +5891,24 @@ impl Norm for SwiftUiStoredViewClosure {
                 continue;
             }
             let view_root = index.owner_view_root(file, owner).or_else(|| {
+                if ext_view_roots.is_empty() {
+                    return None;
+                }
                 let owner_name = super::qualified_name(file, owner);
                 ext_view_roots.get(owner_name.as_str()).copied()
             });
             let Some(view_root) = view_root else { continue };
             for bound in file.bound_of(decl) {
                 let Some(annotation) = bound.annotation else { continue };
-                if !is_zero_arg_returning_sync_closure_type(file, annotation) {
+                let Some((ret, type_vb_root)) = zero_arg_sync_function_type(file, annotation) else {
                     continue;
-                }
+                };
+                let generics =
+                    generics_cache.entry(owner).or_insert_with(|| collect_enclosing_generics(file, &mut index, owner));
+                let Some(classified) = classify_zero_arg_view_closure_return(file, decl, ret, type_vb_root, generics)
+                else {
+                    continue;
+                };
                 let token = &file.tokens[bound.token];
                 reporter.report(
                     token.start(),
@@ -5867,6 +5916,15 @@ impl Norm for SwiftUiStoredViewClosure {
                     "Evaluate this view-building closure in the initializer and store the resulting view instead of storing the closure on a `View`.",
                 );
                 reporter.unless(Query::Global(view_root.to_string()));
+                match classified {
+                    StoredViewClosureReturn::Confirmed(Some(extra_root)) if extra_root != view_root => {
+                        reporter.unless(Query::Global(extra_root.to_string()));
+                    }
+                    StoredViewClosureReturn::Confirmed(_) => {}
+                    StoredViewClosureReturn::Nominal(ret_name) => {
+                        reporter.unless(Query::Not(Box::new(Query::Conforms(ret_name, "View".to_string()))));
+                    }
+                }
             }
         }
         Ok(())
@@ -5875,11 +5933,331 @@ impl Norm for SwiftUiStoredViewClosure {
         Examples {
             valid: strings(&[
                 "import SwiftUI\n\nstruct Card<Content: View>: View {\n  let content: Content\n  init(@ViewBuilder content: () -> Content) {\n    self.content = content()\n  }\n  var body: some View { content }\n}",
-                "import SwiftUI\n\nstruct ActionRow<Row: View>: View {\n  let onTap: () -> Void\n  let row: (Item) -> Row\n  var body: some View { EmptyView() }\n}",
+                "import SwiftUI\n\nstruct ActionRow<Row: View>: View {\n  let onTap: () -> Void\n  let makeLabel: () -> String\n  let row: (Item) -> Row\n  var body: some View { EmptyView() }\n}",
             ]),
             invalid: strings(&[
                 "import SwiftUI\n\nstruct Card<Content: View>: View {\n  @ViewBuilder let content: () -> Content\n                   ^^^^^^^\n  var body: some View { content() }\n}",
                 "import SwiftUI\n\nstruct HeaderCard<Header: View>: View {\n  let header: (() -> Header)?\n      ^^^^^^\n  var body: some View { header?() }\n}",
+                "import SwiftUI\n\nstruct DynamicCard: View {\n  let content: () -> some View\n      ^^^^^^^\n  var body: some View { content() }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+const EMPTY_LABEL_CONTROLS: [&str; 6] = ["Text", "Toggle", "Picker", "Label", "Button", "TextField"];
+
+fn is_empty_string_literal(file: &SourceFile, node: usize) -> bool {
+    let syntax = &file.syntax;
+    if syntax.kind(node) != NodeKind::StringLiteralExpr {
+        return false;
+    }
+    if syntax.children(node).into_iter().any(|child| syntax.kind(child) == NodeKind::StringInterpolation) {
+        return false;
+    }
+    let trimmed = node_text(file, node).trim_matches('#');
+    if trimmed == "\"\"" || trimmed == "\"\"\"\"\"\"" {
+        return true;
+    }
+    if trimmed.len() >= 6 && trimmed.get(..3) == Some("\"\"\"") && trimmed.get(trimmed.len() - 3..) == Some("\"\"\"") {
+        let inner = &trimmed[3..trimmed.len() - 3];
+        return inner.split_once('\n').is_some_and(|(first, rest)| {
+            (first.is_empty() || first == "\r") && rest.bytes().all(|byte| byte == b' ' || byte == b'\t')
+        });
+    }
+    false
+}
+
+pub(super) struct EmptySwiftUiLocalizedLabel;
+
+impl Norm for EmptySwiftUiLocalizedLabel {
+    norm_meta! {
+        id: "empty-swiftui-localized-label",
+        group: Safety,
+        description: "Avoid passing an empty string literal to SwiftUI controls such as `Text`, `Toggle`, `Picker`, `Label`, `Button`, or `TextField` because it registers an empty key in String Catalogs; use `EmptyView()` or `Text(verbatim: \"\")` instead",
+        known_problems: &[
+            "`TextField(\"\", text: ..., prompt: ...)` is intentionally excluded to avoid false positives on prompt-only text fields.",
+        ],
+        references: &["https://developer.apple.com/documentation/xcode/localizing-and-varying-text-with-a-string-catalog"],
+        source: Community,
+        on_by_default: true,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the syntax tree decides")]
+        if !file.text.contains("\"\"") || !file.text.contains("SwiftUI") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let has_swiftui_import = imports_swiftui(file);
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the syntax tree decides")]
+        if !has_swiftui_import && !file.text.contains("SwiftUI.") {
+            return Ok(());
+        }
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((callee, arguments)) = constructor(file, call) else { continue };
+            let (token, qualified_swiftui) = match *file.code_of(callee) {
+                [token] => (token, false),
+                [module, dot, token] if unquoted(file.code_text(module)) == "SwiftUI" && file.code_text(dot) == "." => {
+                    (token, true)
+                }
+                _ => continue,
+            };
+            if !qualified_swiftui && !has_swiftui_import {
+                continue;
+            }
+            let candidate = unquoted(file.code_text(token));
+            let Some(&name) = EMPTY_LABEL_CONTROLS.iter().find(|&&control| control == candidate) else {
+                continue;
+            };
+            let root = if qualified_swiftui { "SwiftUI" } else { name };
+            if file.bindings().hides(root, syntax.nodes[callee].start as usize) {
+                continue;
+            }
+            let args = syntax.children(arguments);
+            let Some(first) = args.first() else { continue };
+            let Some(literal) = unlabeled_string(file, first) else { continue };
+            if !is_empty_string_literal(file, literal) {
+                continue;
+            }
+            if name == "TextField"
+                && args.iter().any(|arg| {
+                    argument_label(file, arg) == Some("prompt")
+                        && argument_value(file, arg).is_some_and(|value| {
+                            syntax.kind(unwrap_grouped_expr(file, value)) != NodeKind::NilLiteralExpr
+                        })
+                })
+            {
+                continue;
+            }
+            let span = syntax.nodes[literal];
+            reporter.report(
+                span.start as usize,
+                span.end as usize,
+                format!(
+                    "Avoid passing an empty string literal to `{name}`; it registers an empty key in String Catalogs—use `EmptyView()` or `Text(verbatim: \"\")` instead."
+                ),
+            );
+            reporter.unless(Query::Global(root.to_string()));
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nlet a = Text(verbatim: \"\")",
+                "import SwiftUI\n\nlet b = Text(\"Hello\")",
+                "import SwiftUI\n\nfunc field(_ query: Binding<String>) -> some View {\n  TextField(\"\", text: query, prompt: Text(\"Search\"))\n}",
+                "import SwiftUI\n\nfunc toggle(_ isOn: Binding<Bool>) -> some View {\n  Toggle(isOn: isOn) { EmptyView() }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nlet a = Text(\"\")\n             ^^",
+                "import SwiftUI\n\nfunc toggle(_ isOn: Binding<Bool>) -> some View {\n  Toggle(\"\", isOn: isOn)\n         ^^\n}",
+                "import SwiftUI\n\nfunc field(_ query: Binding<String>) -> some View {\n  TextField(\"\", text: query)\n            ^^\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn inside_preview_macro(file: &SourceFile, node: usize) -> bool {
+    let syntax = &file.syntax;
+    syntax.ancestors(node).any(|ancestor| {
+        matches!(syntax.kind(ancestor), NodeKind::Decl(DeclKind::MacroExpansion) | NodeKind::MacroExpansionExpr)
+            && file.code_of(ancestor).first().is_some_and(|&token| file.code_text(token) == "#Preview")
+    })
+}
+
+fn next_modifier(file: &SourceFile, mut receiver: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    loop {
+        let parent = syntax.parent(receiver)?;
+        if syntax.children(parent).first() != Some(receiver) {
+            return None;
+        }
+        receiver = match syntax.kind(parent) {
+            NodeKind::MemberAccessExpr => {
+                let call = syntax.parent(parent)?;
+                return (syntax.children(call).first() == Some(parent) && modifier_call(file, call).is_some())
+                    .then_some(call);
+            }
+            NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => parent,
+            NodeKind::LabeledExpr => {
+                let tuple = syntax.parent(parent)?;
+                if grouped_expression(file, tuple) != Some(receiver) {
+                    return None;
+                }
+                tuple
+            }
+            _ => return None,
+        };
+    }
+}
+
+fn has_disabled_true_modifier(file: &SourceFile, call: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut current = call;
+    while let Some(modifier) = next_modifier(file, current) {
+        if let Some((_, name)) = modifier_call(file, modifier)
+            && unquoted(file.token_text(name)) == "disabled"
+            && let Some(arguments) = call_arguments(file, modifier)
+            && let Some([arg]) = syntax.children(arguments).exact()
+            && argument_label(file, arg).is_none()
+            && let Some(value) = argument_value(file, arg)
+        {
+            let value = unwrap_grouped_expr(file, value);
+            if syntax.kind(value) == NodeKind::BooleanLiteralExpr && node_text(file, value).trim() == "true" {
+                return true;
+            }
+        }
+        current = modifier;
+    }
+    false
+}
+
+fn is_cancel_role(file: &SourceFile, call: usize) -> bool {
+    let Some(arguments) = call_arguments(file, call) else { return false };
+    file.syntax.children(arguments).into_iter().any(|arg| {
+        if argument_label(file, arg) != Some("role") {
+            return false;
+        }
+        let Some(value) = argument_value(file, arg) else { return false };
+        let value = unwrap_grouped_expr(file, value);
+        file.syntax.kind(value) == NodeKind::MemberAccessExpr
+            && last_code_token(file, value).is_some_and(|token| unquoted(file.token_text(token)) == "cancel")
+    })
+}
+
+fn closure_argument_labeled(file: &SourceFile, call: usize, label: &str) -> (bool, Option<usize>) {
+    let syntax = &file.syntax;
+    if let Some(arguments) = call_arguments(file, call)
+        && let Some(arg) = syntax.children(arguments).into_iter().find(|&arg| argument_label(file, arg) == Some(label))
+    {
+        return (true, closure_argument(file, arg));
+    }
+    let children = syntax.children(call);
+    if let Some(trailing) = children
+        .into_iter()
+        .find(|&child| syntax.kind(child) == NodeKind::TrailingClosure && argument_label(file, child) == Some(label))
+    {
+        return (true, closure_argument(file, trailing));
+    }
+    (false, None)
+}
+
+fn button_action_closure(file: &SourceFile, call: usize) -> Option<usize> {
+    let (has_action_arg, closure) = closure_argument_labeled(file, call, "action");
+    if has_action_arg {
+        return closure;
+    }
+    if has_argument_label(file, call, "intent") || has_argument_label(file, call, "configuration") {
+        return None;
+    }
+    file.syntax.children(call).into_iter().find(|&child| file.syntax.kind(child) == NodeKind::ClosureExpr)
+}
+
+fn tap_gesture_closure(file: &SourceFile, call: usize) -> Option<usize> {
+    let (has_perform_arg, closure) = closure_argument_labeled(file, call, "perform");
+    if has_perform_arg {
+        return closure;
+    }
+    file.syntax.children(call).into_iter().find(|&child| file.syntax.kind(child) == NodeKind::ClosureExpr)
+}
+
+fn is_empty_closure_without_comment(file: &SourceFile, closure: usize) -> bool {
+    let syntax = &file.syntax;
+    if syntax.kind(closure) != NodeKind::ClosureExpr {
+        return false;
+    }
+    if syntax.children(closure).into_iter().any(|child| syntax.kind(child) != NodeKind::ClosureSignature) {
+        return false;
+    }
+    let code = file.code_of(closure);
+    let (Some(&open), Some(&close)) = (code.first(), code.last()) else {
+        return false;
+    };
+    !has_comment_between(file, file.code_token(open).end(), file.code_token(close).start())
+}
+
+pub(super) struct EmptyButtonAction;
+
+impl Norm for EmptyButtonAction {
+    norm_meta! {
+        id: "empty-button-action",
+        group: Lint,
+        description: "Implement the action closure of a SwiftUI `Button` or `.onTapGesture`, or explain with a comment why it is intentionally empty",
+        references: &["https://developer.apple.com/documentation/swiftui/button"],
+        source: Community,
+        on_by_default: true,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the syntax tree decides")]
+        if (!file.text.contains("Button") && !file.text.contains("onTapGesture")) || !file.text.contains("SwiftUI") {
+            return Ok(());
+        }
+        let has_swiftui_import = imports_swiftui(file);
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the syntax tree decides")]
+        if !has_swiftui_import && !file.text.contains("SwiftUI.") {
+            return Ok(());
+        }
+        for call in file.syntax.of_kind(NodeKind::FunctionCallExpr) {
+            if let Some((_, root)) = view_call(file, call, "Button") {
+                if (root != "SwiftUI" && !has_swiftui_import)
+                    || inside_preview_macro(file, call)
+                    || is_cancel_role(file, call)
+                    || has_disabled_true_modifier(file, call)
+                {
+                    continue;
+                }
+                let Some(closure) = button_action_closure(file, call) else { continue };
+                if is_empty_closure_without_comment(file, closure) {
+                    let span = file.syntax.nodes[closure];
+                    reporter.report(
+                        span.start as usize,
+                        span.end as usize,
+                        "Implement this button's action or explain why it is intentionally empty with a comment.",
+                    );
+                    reporter.unless(Query::Global(root.to_string()));
+                }
+                continue;
+            }
+            if let Some((_, name)) = modifier_call(file, call)
+                && unquoted(file.token_text(name)) == "onTapGesture"
+            {
+                if !has_swiftui_import || inside_preview_macro(file, call) || has_disabled_true_modifier(file, call) {
+                    continue;
+                }
+                let Some(closure) = tap_gesture_closure(file, call) else { continue };
+                if is_empty_closure_without_comment(file, closure) {
+                    let span = file.syntax.nodes[closure];
+                    reporter.report(
+                        span.start as usize,
+                        span.end as usize,
+                        "Implement this tap gesture's action or explain why it is intentionally empty with a comment.",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nfunc view(go: @escaping () -> Void) -> some View {\n  Button(action: go) { Text(\"Go\") }\n}",
+                "import SwiftUI\n\nfunc view() -> some View {\n  Button(\"Cancel\", role: .cancel) {}\n}",
+                "import SwiftUI\n\nfunc view() -> some View {\n  Button(\"No history\") {}\n    .disabled(true)\n}",
+                "import SwiftUI\n\nfunc view() -> some View {\n  Button(action: { /* intentionally empty */ }) { Text(\"Go\") }\n}",
+                "import SwiftUI\n\n#Preview {\n  Button(\"Demo\") {}\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nfunc view() -> some View {\n  Button(action: {}) { Text(\"Go\") }\n                 ^^\n}",
+                "import SwiftUI\n\nfunc view() -> some View {\n  Button(\"Go\") {}\n               ^^\n}",
+                "import SwiftUI\n\nfunc view() -> some View {\n  Text(\"Tap\").onTapGesture {}\n                           ^^\n}",
             ]),
             ..Examples::default()
         }
@@ -6762,179 +7140,6 @@ struct Generic<SwiftUI> {
     }
 
     #[test]
-    fn accessibilityImageLabel_ReportsUnlabeledDirectQualifiedAndInitCalls() {
-        let source = r#"import SwiftUI
-struct Row: View {
-  var body: some View {
-    Image("banner")
-    SwiftUI.Image(systemName: "bell")
-    SwiftUI.Image.init("avatar")
-  }
-}
-"#;
-
-        let found = settled(AccessibilityImageLabel, &[source]);
-
-        assert_eq!(found[0].len(), 3);
-        assert!(found[0].iter().all(|finding| &source[finding.start..finding.end] == "Image"));
-        assert!(matches!(&found[0][0].unless, Some(Query::Global(root)) if root == "Image"));
-        assert!(
-            found[0][1..]
-                .iter()
-                .all(|finding| matches!(&finding.unless, Some(Query::Global(root)) if root == "SwiftUI"))
-        );
-    }
-
-    #[test]
-    fn accessibilityImageLabel_AllowsDecorativeAndLabeledInitializers() {
-        let source = r#"import SwiftUI
-struct Row: View {
-  var body: some View {
-    Image(decorative: "divider")
-    Image("save", bundle: nil, label: Text("Save"))
-    Image(cgImage, scale: 1, orientation: .up, label: Text("Photo"))
-    Image(nsImage: image)
-  }
-}
-"#;
-
-        let found = settled(AccessibilityImageLabel, &[source]);
-
-        assert_eq!(found[0].len(), 1);
-        assert_eq!(&source[found[0][0].start..found[0][0].end], "Image");
-        assert_eq!(Some(found[0][0].start), source.find("Image(nsImage:"));
-    }
-
-    #[test]
-    fn accessibilityImageLabel_RequiresLiteralEffectiveHidingOrAnAccessibilityLabel() {
-        let source = r#"import SwiftUI
-Image("labelled").accessibilityLabel(Text("Photo"))
-Image("hidden").resizable().accessibilityHidden(true)
-Image("legacy label").accessibility(label: Text("Photo"))
-Image("legacy hidden").accessibility(hidden: true)
-Image("visible").accessibilityHidden(false)
-Image("conditional").accessibilityHidden(isHidden)
-Image("disabled").accessibilityHidden(true, isEnabled: false)
-Image("enabled").accessibilityHidden(true, isEnabled: true)
-"#;
-
-        let found = settled(AccessibilityImageLabel, &[source]);
-        let actual: Vec<_> = found[0].iter().map(|finding| &source[finding.start..finding.end]).collect();
-
-        assert_eq!(actual, ["Image", "Image", "Image"]);
-        let expected: Vec<_> = ["visible", "conditional", "disabled"]
-            .iter()
-            .filter_map(|name| source.find(&format!("Image(\"{name}\")")))
-            .collect();
-        let starts: Vec<_> = found[0].iter().map(|finding| finding.start).collect();
-        assert_eq!(starts, expected);
-    }
-
-    #[test]
-    fn accessibilityImageLabel_UsesTextAndExplicitLabelsForControlContexts() {
-        let source = r#"import SwiftUI
-Button(action: save) {
-  HStack { Image("button text"); Text("Save") }
-}
-Button(action: save) { Image("button label") }
-  .accessibilityLabel(Text("Save"))
-Button(action: save) { Image("button only") }
-NavigationLink(destination: Detail()) {
-  HStack { Image("link text"); Text("Open") }
-}
-NavigationLink(destination: Detail()) { Image("link only") }
-NavigationLink(value: item) { Image("value only") }
-Label { Text("Connected") } icon: { Image("label icon") }
-Label { Image("label title") } icon: { Image("second icon") }
-"#;
-
-        let found = settled(AccessibilityImageLabel, &[source]);
-        let expected: Vec<_> = ["button only", "label title"]
-            .iter()
-            .filter_map(|name| source.find(&format!("Image(\"{name}\")")))
-            .collect();
-        let starts: Vec<_> = found[0].iter().map(|finding| finding.start).collect();
-
-        assert_eq!(starts, expected);
-    }
-
-    #[test]
-    fn accessibilityImageLabel_SkipsLocallyAndGloballyShadowedTypes() {
-        let source = r#"func localNames() {
-  let Image = 1
-  Image("not SwiftUI")
-  let SwiftUI = 1
-  SwiftUI.Image("not SwiftUI")
-}
-"#;
-        assert!(settled(AccessibilityImageLabel, &[source])[0].is_empty());
-
-        let source = "Image(\"asset\")\nSwiftUI.Image(\"asset\")\n";
-        let found = settled(AccessibilityImageLabel, &[source, "struct Image {}"]);
-        assert_eq!(found[0].len(), 1);
-        assert_eq!(Some(found[0][0].start), source.find("SwiftUI.Image").map(|start| start + "SwiftUI.".len()));
-        assert!(settled(AccessibilityImageLabel, &[source, "struct SwiftUI {}"])[0].is_empty());
-    }
-
-    #[test]
-    fn accessibilityImageLabel_RequiresSwiftUiImportForUnqualifiedImageButAllowsQualifiedImage() {
-        let unqualified = "import Nuke\nImage(\"remote-image\")";
-        assert!(settled(AccessibilityImageLabel, &[unqualified])[0].is_empty());
-
-        let qualified = "import Nuke\nSwiftUI.Image(\"remote-image\")";
-        let found = settled(AccessibilityImageLabel, &[qualified]);
-        assert_eq!(found[0].len(), 1);
-    }
-
-    #[test]
-    fn accessibilityTapGesture_WithButtonTraitsOrActionsInTheChain_ReportsNothing() {
-        let source = r"row.onTapGesture { tap() }.padding().accessibilityAddTraits(.isButton)
-row.accessibilityAddTraits([.isHeader, /* button */ .isButton,]).padding().onTapGesture(perform: tap)
-row.onTapGesture(count: 2) { tap() }.onTapGesture { tap() }.accessibilityAction(.default, tap)
-row.accessibilityAction { tap() }.onTapGesture { tap() }
-(row.onTapGesture { tap() }).accessibilityAction { tap() }
-(row.accessibilityAction { tap() }).onTapGesture { tap() }
-row?.accessibilityAddTraits(.isButton).onTapGesture { tap() }
-";
-
-        assert!(settled(AccessibilityTapGesture, &[source])[0].is_empty());
-    }
-
-    #[test]
-    fn accessibilityTapGesture_WithOtherTraitsOrNonCalls_ReportsOnlyTapCalls() {
-        let source = r#"row.onTapGesture { tap() }.accessibilityRemoveTraits(.isButton)
-row.onTapGesture(perform: tap).accessibilityAddTraits([.isHeader, .isLink])
-row.onTapGesture(count: 2) { tap() }.accessibilityAddTraits(transform(.isButton))
-row.onTapGesture { tap() }.accessibilityAction
-let modifier = row.onTapGesture(perform:)
-onTapGesture { tap() }
-let text = ".onTapGesture {}"
-// row.onTapGesture {}
-"#;
-
-        let found = settled(AccessibilityTapGesture, &[source]);
-
-        assert_eq!(found[0].len(), 4);
-        assert!(found[0].iter().all(|finding| &source[finding.start..finding.end] == "onTapGesture"));
-        assert!(found[0].iter().all(|finding| finding.fix.is_empty()));
-    }
-
-    #[test]
-    fn accessibilityTapGesture_WithAccessibilityOnOtherViews_ReportsEachUncoveredTap() {
-        let source = r"VStack { row.onTapGesture { tap() } }.accessibilityAction { tap() }
-row.onTapGesture { other.accessibilityAddTraits(.isButton) }
-wrapper(row.onTapGesture { tap() }).accessibilityAddTraits(.isButton)
-row.onTapGesture { tap() }.anotherView.accessibilityAction { tap() }
-other.accessibilityAction { tap() }
-";
-
-        let found = settled(AccessibilityTapGesture, &[source]);
-
-        assert_eq!(found[0].len(), 4);
-        assert!(found[0].iter().all(|finding| &source[finding.start..finding.end] == "onTapGesture"));
-    }
-
-    #[test]
     fn preferPreviewMacro_WithKnownSwiftModes_ReportsTheProtocolName() {
         let source = "import SwiftUI\nstruct Legacy_Previews: PreviewProvider {}";
         for mode in [LanguageMode::Swift5, LanguageMode::Swift5BareSlashRegex, LanguageMode::Swift6] {
@@ -7089,6 +7294,30 @@ extension Row {
         }
     }
 
+    #[test]
+    fn expensiveInitInBody_WithAllAlignedFoundationFormatters_ReportsEachBodyUseAndRespectsShadowing() {
+        for name in [
+            "ISO8601DateFormatter",
+            "ByteCountFormatter",
+            "ListFormatter",
+            "DateComponentsFormatter",
+            "DateIntervalFormatter",
+            "RelativeDateTimeFormatter",
+            "PersonNameComponentsFormatter",
+        ] {
+            let source = format!(
+                "import SwiftUI\nstruct Row: View {{\n  var body: some View {{\n    Text({name}().description)\n  }}\n}}\n"
+            );
+            let qualified = source.replace(&format!("{name}()"), &format!("Foundation.{name}()"));
+
+            assert_eq!(ranges(ExpensiveInitInBody, &[&source]), [name], "{name}");
+            assert_eq!(ranges(ExpensiveInitInBody, &[&qualified]), [name], "{name}");
+            let shadow = format!("struct {name} {{}}");
+            assert!(settled(ExpensiveInitInBody, &[&source, &shadow])[0].is_empty(), "{name}");
+            assert_eq!(settled(ExpensiveInitInBody, &[&source, "struct Unrelated {}"])[0].len(), 1, "{name}");
+        }
+    }
+
     fn ranges<N: Norm>(norm: N, sources: &[&str]) -> Vec<String> {
         settled(norm, sources)[0].iter().map(|finding| sources[0][finding.start..finding.end].to_string()).collect()
     }
@@ -7108,7 +7337,8 @@ extension Row {
         assert!(!GuardedLayoutWrite.pending());
         assert!(GuardedLayoutWrite.on_by_default());
         assert!(UnstableIdentifiableId.pending());
-        assert!(ForEachComputedData.pending());
+        assert!(!ForEachComputedData.pending());
+        assert!(!ForEachComputedData.on_by_default());
         assert!(SwiftUiConditionalModifierExtension.pending());
     }
 
@@ -9906,7 +10136,7 @@ extension Row {
             ("items.reduce(into: []) { $0.append($1) }", "items.reduce(into: []) { $0.append($1) }"),
             ("items.shuffled()", "items.shuffled()"),
             ("items.lazy.filter { $0.isActive }", "items.lazy.filter { $0.isActive }"),
-            ("Array(items.enumerated())", "Array(items.enumerated())"),
+            ("Array(items.filter { $0.isActive }.enumerated())", "Array(items.filter { $0.isActive }.enumerated())"),
             ("Array(items.reversed())", "Array(items.reversed())"),
             ("Array(dict.values)", "Array(dict.values)"),
             ("Array(dict.keys)", "Array(dict.keys)"),
@@ -9947,7 +10177,11 @@ extension Row {
                 "groupedKeys",
                 "groupedKeys",
             ),
-            ("var enumeratedItems: [(Int, Item)] { Array(items.enumerated()) }", "enumeratedItems", "enumeratedItems"),
+            (
+                "var filteredEnumerated: [(Int, Item)] { Array(items.filter { $0.isActive }.enumerated()) }",
+                "filteredEnumerated",
+                "filteredEnumerated",
+            ),
         ];
         for (prop, arg, expected) in cases {
             let source = format!(
@@ -9968,6 +10202,8 @@ extension Row {
             "import SwiftUI\nstruct Rows: View {\n  let _items: [Item]\n  var items: [Item] { _items }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  let a: [Item]\n  let b: [Item]\n  let flag: Bool\n  var items: [Item] { flag ? a : b }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.reversed()) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(Array(items.enumerated()), id: \\.offset) { _, item in Text(item.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var enumeratedItems: [(Int, Item)] { Array(items.enumerated()) }\n  var body: some View { ForEach(enumeratedItems, id: \\.offset) { _, item in Text(item.name) } }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.lazy.map { $0 }) { Text($0.name) } }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.indices, id: \\.self) { Text(items[$0].name) } }\n}\n",
             "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.prefix(5)) { Text($0.name) } }\n}\n",
@@ -10118,6 +10354,46 @@ extension Row {
                 "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: (@ViewBuilder () -> Content)?\n  var body: some View { content?() }\n}\n",
                 vec!["content"],
             ),
+            (
+                "import SwiftUI\nstruct Card<Content>: View where Content: View {\n  let content: () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content>: View where Content: SwiftUI.View & Sendable {\n  let content: () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content where Content: View>: View {\n  let content: () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card: View {\n  let content: () -> some View\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card: View {\n  let content: () -> some SwiftUI.View & Sendable\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Badge: View { var body: some View { EmptyView() } }\nstruct Card: View {\n  let makeBadge: () -> Badge\n  let makeOptionalBadge: () -> Badge?\n  var body: some View { makeBadge() }\n}\n",
+                vec!["makeBadge", "makeOptionalBadge"],
+            ),
+            (
+                "import SwiftUI\nstruct Card: View {\n  let copy: () -> Self\n  var body: some View { copy() }\n}\n",
+                vec!["copy"],
+            ),
+            (
+                "import SwiftUI\nstruct Outer<Content: View> {\n  struct Inner: View {\n    let content: () -> Content\n    var body: some View { content() }\n  }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<T>: View {\n  @ViewBuilder let content: () -> T\n  var body: some View { EmptyView() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<T>: View {\n  let content: @SwiftUI.ViewBuilder () -> T\n  var body: some View { EmptyView() }\n}\n",
+                vec!["content"],
+            ),
         ];
         for (source, expected) in cases {
             assert_eq!(ranges(SwiftUiStoredViewClosure, &[source]), expected, "{source}");
@@ -10127,7 +10403,14 @@ extension Row {
     #[test]
     fn swiftUiStoredViewClosure_WithExcludedClosuresAndTypes_ReportsNothing() {
         let valid_cases = [
-            "import SwiftUI\nstruct Card: View {\n  let onTap: () -> Void\n  let action: () -> ()\n  let swiftVoid: () -> Swift.Void\n  let optionalAction: (() -> Void)?\n  let fatal: () -> Never\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  let onTap: () -> Void\n  let action: () -> ()\n  let swiftVoid: () -> Swift.Void\n  let optionalAction: (() -> Void)?\n  let optionalVoidReturn: () -> Void?\n  let fatal: () -> Never\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\n@Observable final class ListNavigationController {}\nstruct ListScreen: View {\n  let makeController: () -> ListNavigationController\n  let makeOptionalController: () -> ListNavigationController?\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  let makeLabel: () -> String\n  let makeCount: () -> Int\n  let makeOptionalLabel: () -> String?\n  let makeItems: () -> [String]\n  let makePair: () -> (Int, String)\n  var body: some View { Text(makeLabel()) }\n}\n",
+            "import SwiftUI\nstruct Card<T>: View {\n  let makeValue: () -> T\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card<T: Hashable>: View {\n  let makeKey: () -> T\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card<T: Observable>: View {\n  let makeModel: () -> T\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  let makeAny: () -> any CustomProtocol\n  let makeSome: () -> some Equatable\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Outer<Content: View> {\n  struct Inner<Content>: View {\n    let makeValue: () -> Content\n    var body: some View { EmptyView() }\n  }\n}\n",
             "import SwiftUI\nstruct Card<Row: View>: View {\n  let row: (Item) -> Row\n  let keyed: (Int, String) -> Row\n  let unitParam: (()) -> Row\n  var body: some View { EmptyView() }\n}\n",
             "import SwiftUI\nstruct Card: View {\n  let fetch: () async -> String\n  let parse: () throws -> Int\n  var body: some View { EmptyView() }\n}\n",
             "import SwiftUI\nstruct Card: View {\n  var computed: () -> Text { { Text(\"hi\") } }\n  static let staticBuilder: () -> Text = { Text(\"hi\") }\n  var body: some View { computed() }\n}\n",
@@ -10140,5 +10423,200 @@ extension Row {
         let card = "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: () -> Content\n  var body: some View { content() }\n}\n";
         assert!(settled(SwiftUiStoredViewClosure, &[card, "protocol View {}\n"])[0].is_empty());
         assert_eq!(settled(SwiftUiStoredViewClosure, &[card, "struct Unrelated {}\n"])[0].len(), 1);
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_WithSdkTypes_ReportsViewsAndSkipsNonViews() {
+        let (facts, directory) = crate::sdk::member_facts(&[(
+            "SwiftUI",
+            "public protocol View {}\npublic struct Text : View {}\npublic struct EmptyView : View {}\n",
+        )]);
+        let source = "import SwiftUI\nstruct Card: View {\n  let makeText: () -> Text\n  let makeQualifiedText: () -> SwiftUI.Text\n  let makeEmpty: () -> EmptyView\n  let makeString: () -> String\n  var body: some View { makeText() }\n}\n";
+        let found = crate::module::settled_with_sdk(SwiftUiStoredViewClosure, &[source], facts);
+        std::fs::remove_dir_all(directory).unwrap();
+        let names: Vec<_> = found[0].iter().map(|f| &source[f.start..f.end]).collect();
+        assert_eq!(names, ["makeText", "makeQualifiedText", "makeEmpty"]);
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_WithShadowedViewBuilder_OnlySuppressesUnconstrainedCase() {
+        let unconstrained = "import SwiftUI\nstruct Card<T>: View {\n  @ViewBuilder let content: () -> T\n  var body: some View { EmptyView() }\n}\n";
+        let constrained = "import SwiftUI\nstruct Card<Content: View>: View {\n  @ViewBuilder let content: () -> Content\n  var body: some View { content() }\n}\n";
+        assert!(settled(SwiftUiStoredViewClosure, &[unconstrained, "struct ViewBuilder {}\n"])[0].is_empty());
+        assert_eq!(settled(SwiftUiStoredViewClosure, &[constrained, "struct ViewBuilder {}\n"])[0].len(), 1);
+    }
+
+    #[test]
+    fn emptySwiftUiLocalizedLabel_IsPendingDefaultOn() {
+        assert!(EmptySwiftUiLocalizedLabel.pending());
+        assert!(EmptySwiftUiLocalizedLabel.on_by_default());
+    }
+
+    #[test]
+    fn emptySwiftUiLocalizedLabel_FlagsEmptyStringLiterals() {
+        let cases = [
+            ("import SwiftUI\nlet v = Text(\"\")\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = Text(#\"\"#)\n", vec!["#\"\"#"]),
+            ("import SwiftUI\nlet v = Text(\"\"\"\n  \"\"\")\n", vec!["\"\"\"\n  \"\"\""]),
+            ("import SwiftUI\nlet v = Toggle(\"\", isOn: $on)\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = Toggle(\"\", isOn: $on).labelsHidden()\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = Picker(\"\", selection: $sel) {}\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = Button(\"\") {}\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = Label(\"\", systemImage: \"star\")\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = TextField(\"\", text: $q)\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = TextField(\"\", text: $q, prompt: nil)\n", vec!["\"\""]),
+            ("import SwiftUI\nlet v = Text((\"\"))\n", vec!["\"\""]),
+            ("let v = SwiftUI.Text(\"\")\n", vec!["\"\""]),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(EmptySwiftUiLocalizedLabel, &[source]), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn emptySwiftUiLocalizedLabel_AllowsNonEmptyVerbatimPromptAndShadowing() {
+        let valid_cases = [
+            "import SwiftUI\nlet v = Text(verbatim: \"\")\n",
+            "import SwiftUI\nlet v = Text(\"Hello\")\n",
+            "import SwiftUI\nlet v = Text(\"\\(name)\")\n",
+            "import SwiftUI\nlet v = Toggle(isOn: $on) { EmptyView() }\n",
+            "import SwiftUI\nlet v = TextField(\"\", text: $q, prompt: Text(\"Search\"))\n",
+            "import SwiftUI\nlet v = TextField(text: $q) { EmptyView() }\n",
+            "import SwiftUI\nlet v = Button(action: {}) { EmptyView() }\n",
+            "import SwiftUI\nlet v = Label(title: { EmptyView() }, icon: { Image(systemName: \"star\") })\n",
+            "import SwiftUI\nstruct Text { init(_ value: String) {} }\nlet v = Text(\"\")\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(EmptySwiftUiLocalizedLabel, &[source]).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn emptyButtonAction_IsPendingDefaultOn() {
+        assert!(EmptyButtonAction.pending());
+        assert!(EmptyButtonAction.on_by_default());
+    }
+
+    #[test]
+    fn emptyButtonAction_FlagsEmptyButtonAndTapGestureActions() {
+        let cases = [
+            ("import SwiftUI\nlet v = Button(action: {}) { Text(\"Go\") }\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Button(action: ({})) { Text(\"Go\") }\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Button(\"Go\") {}\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Button {} label: { Text(\"Go\") }\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Button(\"Go\", systemImage: \"star\") {}\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Button(\"Go\") {}.disabled(false)\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Button(\"Go\") {}.disabled(isLoading)\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Text(\"Tap\").onTapGesture {}\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Text(\"x\").onTapGesture {}.disabled(false)\n", vec!["{}"]),
+            ("import SwiftUI\nlet v = Text(\"Tap\").onTapGesture { _ in }\n", vec!["{ _ in }"]),
+            ("import SwiftUI\nlet v = Text(\"Tap\").onTapGesture(perform: {})\n", vec!["{}"]),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(EmptyButtonAction, &[source]), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn emptyButtonAction_AllowsCancelCommentedPreviewAndShadowing() {
+        let valid_cases = [
+            "import SwiftUI\nlet v = Button(\"Cancel\", role: .cancel) {}\n",
+            "import SwiftUI\nlet v = Button(\"Cancel\", role: ButtonRole.cancel) {}\n",
+            "import SwiftUI\nlet v = Button(\"No history\") {}.disabled(true)\n",
+            "import SwiftUI\nlet v = Button(\"No history\") {}.font(.caption).disabled(true)\n",
+            "import SwiftUI\nlet v = Text(\"x\").onTapGesture {}.disabled(true)\n",
+            "import SwiftUI\nlet v = Button(action: { /* intentionally empty */ }) { Text(\"Go\") }\n",
+            "import SwiftUI\nlet v = Button(\"Go\") {\n  // TODO: implement\n}\n",
+            "import SwiftUI\nlet v = Button(action: go) { Text(\"Go\") }\n",
+            "import SwiftUI\nlet v = Button(action: go) {}\n",
+            "import SwiftUI\n#Preview { Button(\"Demo\") {} }\n",
+            "import SwiftUI\n#Preview(\"Demo\") { Text(\"Tap\").onTapGesture {} }\n",
+            "import SwiftUI\nlet v = Text(\"Tap\").onTapGesture { handle() }\n",
+            "import SwiftUI\nlet v = Text(\"Tap\").onTapGesture { /* handled elsewhere */ }\n",
+            "import SwiftUI\nlet v = Button(intent: RefreshIntent()) {}\n",
+            "import SwiftUI\nlet v = Button(configuration: config) {}\n",
+            "let v = c.onTapGesture {}\n",
+            "import SwiftUI\nstruct Button { init(_ title: String, action: () -> Void) {} }\nlet v = Button(\"Go\") {}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(EmptyButtonAction, &[source]).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_WithNonViewStdlibReturns_EmitsNoFindingsAndNoQueries() {
+        let source = "\
+import SwiftUI
+struct Card: View {
+  let s: () -> String
+  let i: () -> Int
+  let b: () -> Bool
+  let d: () -> Date
+  let u: () -> URL
+  let id: () -> UUID
+  let qs: () -> Swift.String
+  let qd: () -> Foundation.Data
+  var body: some View { EmptyView() }
+}
+";
+        let file = SourceFile::parse("Card.swift", source.to_string());
+        let mut reporter = Reporter::new(SwiftUiStoredViewClosure.id(), SwiftUiStoredViewClosure.default_severity());
+        assert_eq!(SwiftUiStoredViewClosure.check(&file, &Options::default(), &mut reporter), Ok(()));
+        assert!(reporter.findings.is_empty(), "unexpected findings: {:?}", reporter.findings);
+    }
+
+    #[test]
+    fn emptySwiftUiLocalizedLabel_OnLargeNonSwiftUiFileWithEmptyStrings_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("import Foundation\nlet empty = \"\"\nfunc make() {\n");
+        for idx in 0..2000 {
+            let _ = writeln!(source, "  let l{idx} = Label(\"x\", value: {idx})");
+            let _ = writeln!(source, "  let b{idx} = Button(\"y\", tag: {idx})");
+        }
+        source.push_str("}\n");
+        let file = SourceFile::parse("Large.swift", source);
+        let mut reporter =
+            Reporter::new(EmptySwiftUiLocalizedLabel.id(), EmptySwiftUiLocalizedLabel.default_severity());
+        let started = std::time::Instant::now();
+        assert_eq!(EmptySwiftUiLocalizedLabel.check(&file, &Options::default(), &mut reporter), Ok(()));
+        let elapsed = started.elapsed();
+        assert!(reporter.findings.is_empty());
+        assert!(elapsed < std::time::Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn emptyButtonAction_OnLargeUiKitFileWithButtons_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::from("import UIKit\nfunc make() {\n  let base = UIButton()\n");
+        for idx in 0..4000 {
+            let _ = writeln!(source, "  let b{idx} = UIButton(type: .system)");
+        }
+        source.push_str("  _ = base\n}\n");
+        let file = SourceFile::parse("LargeUIKit.swift", source);
+        let mut reporter = Reporter::new(EmptyButtonAction.id(), EmptyButtonAction.default_severity());
+        let started = std::time::Instant::now();
+        assert_eq!(EmptyButtonAction.check(&file, &Options::default(), &mut reporter), Ok(()));
+        let elapsed = started.elapsed();
+        assert!(reporter.findings.is_empty());
+        assert!(elapsed < std::time::Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_OnLargeViewWithManyStoredProperties_StaysFast() {
+        use std::fmt::Write;
+        let mut source =
+            String::from("import SwiftUI\nstruct Outer<A> {\n  struct Mid<B> {\n    struct Card<C: View>: View {\n");
+        for idx in 0..500 {
+            let _ = writeln!(source, "      let p{idx}: Int = {idx}");
+        }
+        source.push_str("      let content: () -> C\n      var body: some View { content() }\n    }\n  }\n}\n");
+        let file = SourceFile::parse("LargeCard.swift", source.clone());
+        let mut reporter = Reporter::new(SwiftUiStoredViewClosure.id(), SwiftUiStoredViewClosure.default_severity());
+        let started = std::time::Instant::now();
+        assert_eq!(SwiftUiStoredViewClosure.check(&file, &Options::default(), &mut reporter), Ok(()));
+        let elapsed = started.elapsed();
+        let names: Vec<_> = reporter.findings.iter().map(|f| &source[f.start..f.end]).collect();
+        assert_eq!(names, ["content"]);
+        assert!(elapsed < std::time::Duration::from_secs(3), "took {elapsed:?}");
     }
 }

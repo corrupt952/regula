@@ -2124,17 +2124,7 @@ impl Norm for LockWithoutDeferUnlock {
     }
 }
 
-const LOOP_FORMATTERS: [&str; 9] = [
-    "DateIntervalFormatter",
-    "PersonNameComponentsFormatter",
-    "DateFormatter",
-    "ISO8601DateFormatter",
-    "NumberFormatter",
-    "ByteCountFormatter",
-    "DateComponentsFormatter",
-    "RelativeDateTimeFormatter",
-    "MeasurementFormatter",
-];
+use super::formatter_in_computed::FOUNDATION_FORMATTERS;
 const LOCALIZED_STRING_FORMATTERS: [(&str, &[&str]); 2] =
     [("DateFormatter", &["from", "dateStyle", "timeStyle"]), ("NumberFormatter", &["from", "number"])];
 
@@ -2163,7 +2153,7 @@ fn formatter_use(file: &SourceFile, call: usize, callee: usize) -> Option<(&'sta
         Some(("Foundation", rest)) => (Some("Foundation"), rest),
         _ => (None, written),
     };
-    if let Some(name) = LOOP_FORMATTERS.into_iter().find(|&name| name == path) {
+    if let Some(name) = FOUNDATION_FORMATTERS.into_iter().find(|&name| name == path) {
         return Some((
             module.unwrap_or(name),
             format!(
@@ -2190,7 +2180,7 @@ impl Norm for FormatterInLoop {
     norm_meta! {
         id: "formatter-in-loop",
         group: Safety,
-        description: "Hoist the allocation of a `DateFormatter`, `NumberFormatter`, `ISO8601DateFormatter`, `ByteCountFormatter`, `DateComponentsFormatter`, `RelativeDateTimeFormatter`, `MeasurementFormatter`, `DateIntervalFormatter` or `PersonNameComponentsFormatter`, and the calls `DateFormatter.localizedString(from:dateStyle:timeStyle:)` and `NumberFormatter.localizedString(from:number:)`, out of loops; each builds a Foundation formatter, which is expensive",
+        description: "Hoist the allocation of a `DateFormatter`, `NumberFormatter`, `ISO8601DateFormatter`, `ByteCountFormatter`, `DateComponentsFormatter`, `RelativeDateTimeFormatter`, `MeasurementFormatter`, `DateIntervalFormatter`, `ListFormatter` or `PersonNameComponentsFormatter`, and the calls `DateFormatter.localizedString(from:dateStyle:timeStyle:)` and `NumberFormatter.localizedString(from:number:)`, out of loops; each builds a Foundation formatter, which is expensive",
         references: &[
             "https://developer.apple.com/videos/play/wwdc2025/306/",
             "https://github.com/swiftlang/swift-corelibs-foundation/blob/main/Sources/Foundation/DateFormatter.swift",
@@ -3366,11 +3356,23 @@ mod tests {
                 "RelativeDateTimeFormatter",
                 "MeasurementFormatter",
                 "DateIntervalFormatter",
+                "ListFormatter",
                 "PersonNameComponentsFormatter",
                 "DateFormatter.localizedString(from:dateStyle:timeStyle:)",
                 "NumberFormatter.localizedString(from:number:)",
             ]
         );
+    }
+
+    #[test]
+    fn formatter_in_loop_reports_list_formatter_and_respects_shadowing() {
+        let source = in_loop("use(ListFormatter().string(from: dates))");
+        let qualified = in_loop("use(Foundation.ListFormatter().string(from: dates))");
+
+        assert_eq!(loop_ranges(&[&source]), ["ListFormatter()"]);
+        assert_eq!(loop_ranges(&[&qualified]), ["Foundation.ListFormatter()"]);
+        assert!(crate::module::settled(FormatterInLoop, &[&source, "struct ListFormatter {}"])[0].is_empty());
+        assert_eq!(crate::module::settled(FormatterInLoop, &[&source, "struct Unrelated {}"])[0].len(), 1);
     }
 
     #[test]

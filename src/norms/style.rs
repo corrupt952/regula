@@ -299,6 +299,8 @@ impl Norm for FileprivateAtFileScope {
     }
 }
 
+const DEFAULT_CALLS: &[&str] = &["print", "debugPrint", "dump", "_printChanges", "NSLog"];
+
 pub(super) struct NoPrint;
 
 impl Norm for NoPrint {
@@ -306,12 +308,12 @@ impl Norm for NoPrint {
         id: "no-print",
         known_problems: super::nodes::NAME_LOOKUP_PROBLEMS,
         group: Lint,
-        description: "Log through the app's logger instead of `print`, `debugPrint`, `dump` or `_printChanges`; a command-line program whose output is its job turns the norm off for those files (option: calls)",
+        description: "Log through the app's logger instead of `print`, `debugPrint`, `dump`, `_printChanges` or `NSLog`; a command-line program whose output is its job turns the norm off for those files (option: calls)",
         source: Community,
-        options: &[OptionSpec::strings("calls", &["print", "debugPrint", "dump", "_printChanges"])],
+        options: &[OptionSpec::strings("calls", DEFAULT_CALLS)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        let calls = options.strings("calls", &["print", "debugPrint", "dump", "_printChanges"]);
+        let calls = options.strings("calls", DEFAULT_CALLS);
         for call in &calls {
             for found in uses_of(file, call, true) {
                 report_use(reporter, call, found, format!("Log through a logger instead of calling `{call}`."));
@@ -324,11 +326,13 @@ impl Norm for NoPrint {
             valid: strings(&[
                 "logger.info(\"x\")",
                 "document.print(sender)",
+                "logger.NSLog(\"x\")",
                 "struct Node {\n  func dump(depth: Int) {\n    log(depth)\n  }\n}",
             ]),
             invalid: strings(&[
                 "print(\"x\")",
                 "debugPrint(value)",
+                "NSLog(\"x\")",
                 "@main\nstruct Color: ParsableCommand {\n  func run() {\n    print(\"red\")\n  }\n}",
             ]),
             ..Examples::default()
@@ -385,6 +389,18 @@ mod tests {
 
         let names: Vec<&str> = findings[0].iter().map(|finding| &caller[finding.start..finding.end]).collect();
         assert_eq!(names, ["dump"]);
+    }
+
+    #[test]
+    fn noPrint_WithNSLog_FlagsDirectCallAndSkipsShadowedOrMemberCalls() {
+        let direct = "func f() {\n  NSLog(\"x\")\n  logger.NSLog(\"y\")\n}\n";
+        let findings = crate::module::settled(NoPrint, &[direct]);
+        let names: Vec<&str> = findings[0].iter().map(|finding| &direct[finding.start..finding.end]).collect();
+        assert_eq!(names, ["NSLog"]);
+
+        let shadowed = "func NSLog(_ message: String) {}\nfunc f() {\n  NSLog(\"x\")\n}\n";
+        assert!(crate::module::settled(NoPrint, &[shadowed])[0].is_empty());
+        assert!(crate::module::settled(NoPrint, &[direct, "func NSLog(_ message: String) {}\n"])[0].is_empty());
     }
 
     #[test]

@@ -79,12 +79,24 @@ impl Norm for XcstringsLocalization {
                 }
             };
             let Some(key) = key else { continue };
+            let (start, end) = node_range(file, call);
             if key.is_empty() {
+                // Report directly at empty-key call sites (and note when a catalog also contains `""`).
+                let message = if let Some(with_empty) = selected.iter().find(|catalog| catalog.strings.contains_key(""))
+                {
+                    format!(
+                        "Localization key must not be empty; `{}` also contains an empty `\"\"` entry.",
+                        with_empty.path
+                    )
+                } else {
+                    "Localization key must not be empty; pass a non-empty key for String Catalog lookup.".to_string()
+                };
+                reporter.report(start, end, message);
+                reporter.unless(Query::Global(root.to_string()));
                 continue;
             }
 
             let matched = find_entry(&selected, &key, key_lit.has_interpolations);
-            let (start, end) = node_range(file, call);
 
             let Some((catalog, entry)) = matched else {
                 reporter.report(
@@ -621,7 +633,30 @@ fn parse_swift_string_literal(file: &SourceFile, node: usize) -> Option<ParsedLi
 
     if !has_interpolations {
         let inner = &file.text[content_start..content_end];
-        let body = if is_multiline { unindent_multiline(inner)? } else { inner.to_string() };
+        let body = if is_multiline {
+            match unindent_multiline(inner) {
+                Some(body) => body,
+                None => {
+                    // An empty multiline literal such as `"""\n  """` has only the opening newline
+                    // followed by the closing delimiter's horizontal whitespace.
+                    let bytes = inner.as_bytes();
+                    let after_open = if bytes.first() == Some(&b'\n') {
+                        &inner[1..]
+                    } else if bytes.len() >= 2 && bytes[0] == b'\r' && bytes[1] == b'\n' {
+                        &inner[2..]
+                    } else {
+                        return None;
+                    };
+                    if after_open.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+                        String::new()
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        } else {
+            inner.to_string()
+        };
         let decoded = unescape_swift_segment(&body, pounds)?;
         let has_static_text = !decoded.is_empty();
         let has_integer_format = text_has_integer_specifier(&decoded);
@@ -1024,4 +1059,44 @@ fn format_matches(dv: &ParsedLiteral, expected: &str) -> bool {
     }
     let _ = seq;
     true
+}
+
+#[cfg(test)]
+#[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+#[expect(clippy::disallowed_methods, reason = "tests assert on diagnostic messages")]
+mod tests {
+    use super::*;
+    use crate::norm::{Prepared, Severity};
+    use std::path::PathBuf;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("regula-xcstrings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn xcstringsLocalization_EmptyRawAndMultilineKeys_Reports() {
+        let root = temp_root("empty-raw-multiline");
+        std::fs::write(
+            root.join("Localizable.xcstrings"),
+            r#"{"sourceLanguage":"en","version":"1.0","strings":{"ok":{"localizations":{"en":{"stringUnit":{"state":"translated","value":"OK"}}}}}}"#,
+        )
+        .unwrap();
+        let resources = ResourceCache::new(root.clone());
+        let prepared = Prepared::default();
+        let source = "import Foundation\nlet a = String(localized: #\"\"#)\nlet b = String(localized: \"\"\"\n  \"\"\")\nlet c = String(localized: \"ok\")\n";
+        let file = SourceFile::parse("Sources/App.swift", source.to_string());
+        let mut reporter = Reporter::new(XcstringsLocalization.id(), Severity::Warning);
+        reporter.resources = Some(&resources);
+        reporter.prepared = Some(&prepared);
+
+        XcstringsLocalization.check(&file, &Options::default(), &mut reporter).unwrap();
+
+        let messages: Vec<String> = reporter.findings.into_iter().map(|f| f.message).collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages.iter().all(|m| m.contains("must not be empty")), "{messages:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

@@ -834,3 +834,238 @@ func search(_ items: [String], _ query: String) -> [String] {
     assert!(!text.contains("FalseHitsOnly.swift"), "{text}");
     assert_eq!(text.matches("warning[xcstrings-localization]").count(), 4, "{text}");
 }
+
+#[test]
+fn xcstringsLocalization_EmptyKeyLiteral_ReportsFindingIncludingWhenCatalogContainsEmptyKey() {
+    let project = Project::temporary("xcstrings-empty-key");
+    project.write(
+        "Resources/Localizable.xcstrings",
+        r#"{
+  "sourceLanguage" : "en",
+  "version" : "1.0",
+  "strings" : {
+    "welcome_title" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Welcome" } }
+      }
+    }
+  }
+}
+"#,
+    );
+    project.write(
+        "Sources/EmptyKey.swift",
+        r#"import Foundation
+
+func labels(_ dynamicKey: String) -> [String] {
+    [
+        String(localized: ""),
+        String(localized: "", defaultValue: "Fallback"),
+        String(localized: "\(dynamicKey)"),
+        String(localized: "welcome_title"),
+    ]
+}
+"#,
+    );
+
+    let output = project.run(&["check", "--only", "xcstrings-localization"]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("must not be empty"), "{text}");
+    assert!(!text.contains("dynamicKey"), "{text}");
+    assert!(!text.contains("welcome_title"), "{text}");
+    assert_eq!(text.matches("warning[xcstrings-localization]").count(), 2, "{text}");
+
+    let with_empty_entry = Project::temporary("xcstrings-empty-catalog-key");
+    with_empty_entry.write(
+        "Resources/Localizable.xcstrings",
+        r#"{
+  "sourceLanguage" : "en",
+  "version" : "1.0",
+  "strings" : {
+    "" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "" } }
+      }
+    }
+  }
+}
+"#,
+    );
+    with_empty_entry.write("Sources/EmptyKey.swift", "import Foundation\nlet label = String(localized: \"\")\n");
+
+    let output = with_empty_entry.run(&["check", "--only", "xcstrings-localization"]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("must not be empty"), "{text}");
+    assert!(text.contains("Resources/Localizable.xcstrings"), "{text}");
+    assert_eq!(text.matches("warning[xcstrings-localization]").count(), 1, "{text}");
+}
+
+fn privacy_manifest_plist(reasons: &[&str]) -> String {
+    let items: String = reasons.iter().map(|r| format!("<string>{r}</string>")).collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>NSPrivacyAccessedAPITypes</key>
+  <array>
+    <dict>
+      <key>NSPrivacyAccessedAPIType</key>
+      <string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+      <key>NSPrivacyAccessedAPITypeReasons</key>
+      <array>{items}</array>
+    </dict>
+  </array>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[test]
+fn privacyManifestUserDefaultsReason_AppStorageWithStandardStore_ReportsOnce() {
+    let project = Project::temporary("privacy-appstorage-double");
+    project.write("PrivacyInfo.xcprivacy", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n");
+    project.write(
+        "Sources/Settings.swift",
+        r#"import Foundation
+import SwiftUI
+
+struct SettingsView {
+    @AppStorage("k", store: UserDefaults.standard) var flag = false
+}
+"#,
+    );
+
+    let output = project.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert_eq!(text.matches("warning[privacy-manifest-userdefaults-reason]").count(), 1, "{text}");
+    assert!(text.contains("NSPrivacyAccessedAPICategoryUserDefaults"), "{text}");
+}
+
+#[test]
+fn privacyManifestUserDefaultsReason_C56D1_FlaggedByDefaultAndAllowedWithOption() {
+    let default_proj = Project::temporary("privacy-c56d1-default");
+    default_proj.write("PrivacyInfo.xcprivacy", &privacy_manifest_plist(&["C56D.1"]));
+    default_proj.write("Sources/Sdk.swift", "import Foundation\nlet d = UserDefaults.standard\n");
+
+    let output = default_proj.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert_eq!(text.matches("warning[privacy-manifest-userdefaults-reason]").count(), 1, "{text}");
+    assert!(text.contains("C56D.1") && text.contains("allow_sdk_reason = true"), "{text}");
+
+    let sdk_proj = Project::temporary("privacy-c56d1-allowed");
+    sdk_proj.write("regula.toml", "[norms.privacy-manifest-userdefaults-reason]\nallow_sdk_reason = true\n");
+    sdk_proj.write("PrivacyInfo.xcprivacy", &privacy_manifest_plist(&["C56D.1"]));
+    sdk_proj.write("Sources/Sdk.swift", "import Foundation\nlet d = UserDefaults.standard\n");
+
+    let sdk_output = sdk_proj.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(sdk_output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&sdk_output), stdout(&sdk_output));
+    assert_eq!(
+        stdout(&sdk_output).matches("warning[privacy-manifest-userdefaults-reason]").count(),
+        0,
+        "{}",
+        stdout(&sdk_output)
+    );
+}
+
+#[test]
+fn privacyManifestUserDefaultsReason_SuiteNameAppGroupAndNonAppGroup_RespectsCA921() {
+    let project = Project::temporary("privacy-suite-name");
+    project.write("PrivacyInfo.xcprivacy", &privacy_manifest_plist(&["CA92.1"]));
+    project.write(
+        "Sources/Store.swift",
+        r#"import Foundation
+
+func load() {
+    let _ = UserDefaults(suiteName: "group.example.app")
+    let _ = UserDefaults(suiteName: "test-suite")
+}
+"#,
+    );
+
+    let output = project.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert_eq!(text.matches("warning[privacy-manifest-userdefaults-reason]").count(), 1, "{text}");
+    assert!(text.contains("1C8F.1"), "{text}");
+}
+
+#[test]
+fn privacyManifestUserDefaultsReason_UnknownReasonCode_IsReported() {
+    let project = Project::temporary("privacy-unknown-reason");
+    project.write("PrivacyInfo.xcprivacy", &privacy_manifest_plist(&["CA92.2"]));
+    project.write("Sources/Store.swift", "import Foundation\nlet d = UserDefaults.standard\n");
+
+    let output = project.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert_eq!(text.matches("warning[privacy-manifest-userdefaults-reason]").count(), 1, "{text}");
+    assert!(text.contains("CA92.2") && text.contains("AC6B.1"), "{text}");
+}
+
+#[test]
+fn privacyManifestUserDefaultsReason_RootVsWidgetScoping_IsolatesTargets() {
+    let project = Project::temporary("privacy-root-widget-scope");
+    project.write("PrivacyInfo.xcprivacy", &privacy_manifest_plist(&["CA92.1"]));
+    project.write("Widget/PrivacyInfo.xcprivacy", &privacy_manifest_plist(&["1C8F.1"]));
+    project.write(
+        "Sources/App.swift",
+        "import Foundation\nlet appDefaults = UserDefaults(suiteName: \"group.example.app\")\n",
+    );
+    project.write(
+        "Widget/WidgetView.swift",
+        "import Foundation\nlet widgetDefaults = UserDefaults(suiteName: \"group.example.app\")\n",
+    );
+
+    let output = project.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert_eq!(text.matches("warning[privacy-manifest-userdefaults-reason]").count(), 1, "{text}");
+    assert!(text.contains("Sources/App.swift"), "{text}");
+    assert!(!text.contains("Widget/WidgetView.swift"), "{text}");
+    assert!(text.contains("`PrivacyInfo.xcprivacy`"), "{text}");
+}
+
+#[test]
+fn privacyManifestUserDefaultsReason_CrossFileShadowing_ProducesZeroFindings() {
+    let project = Project::temporary("privacy-cross-file-shadow");
+    project.write("PrivacyInfo.xcprivacy", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n");
+    project.write(
+        "Sources/Shadow.swift",
+        r#"struct UserDefaults {
+    static let standard = UserDefaults()
+}
+"#,
+    );
+    project.write("Sources/Use.swift", "let _ = UserDefaults.standard\n");
+
+    let output = project.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    assert_eq!(
+        stdout(&output).matches("warning[privacy-manifest-userdefaults-reason]").count(),
+        0,
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn privacyManifestUserDefaultsReason_TargetSubdirManifest_IgnoresSiblingPlatformTarget() {
+    let project = Project::temporary("privacy-ios-mac-sibling");
+    project.write("AppiOS/PrivacyInfo.xcprivacy", "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n");
+    project.write("AppMac/DesktopApp.swift", "import Foundation\nlet d = UserDefaults.standard\n");
+    project.write("AppiOS/MobileApp.swift", "import Foundation\nlet d = UserDefaults.standard\n");
+
+    let output = project.run(&["check", "--only", "privacy-manifest-userdefaults-reason"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert_eq!(text.matches("warning[privacy-manifest-userdefaults-reason]").count(), 1, "{text}");
+    assert!(text.contains("AppiOS/MobileApp.swift"), "{text}");
+    assert!(!text.contains("AppMac/DesktopApp.swift"), "{text}");
+}

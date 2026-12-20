@@ -9,6 +9,7 @@ use crate::syntax::{DeclKind, NodeKind, SourceFile, TokenKind};
 
 const FRONT_REMOVALS: &[&str] = &["removeFirst", "remove", "insert"];
 const ARRAYS: &[&str] = &["Array", "ContiguousArray"];
+const SMALL_COUNT_LIMIT: u64 = 8;
 
 pub(super) struct ArrayRemoveFirstInLoop;
 
@@ -45,7 +46,7 @@ impl Norm for ArrayRemoveFirstInLoop {
             if !inside_loop_in_same_scope(file, call) || !loop_outlives(file, call, declared_at) {
                 continue;
             }
-            if bounded_window(file, call, receiver) {
+            if bounded_window(file, call, receiver) || bounded_small_count(file, call, receiver) {
                 continue;
             }
             let diverging = diverging.get_or_insert_with(|| Diverging::of(file));
@@ -219,6 +220,79 @@ fn keeps_within_a_limit(file: &SourceFile, statement: usize, name: &[&str]) -> b
                     && texts.get(at - 1).is_some_and(|operator| reversed.contains(operator))
                     && fixed_limit(file, condition[at - 2]))
     })
+}
+
+fn bounded_small_count(file: &SourceFile, call: usize, receiver: usize) -> bool {
+    let syntax = &file.syntax;
+    let Some(nearest_loop) = syntax.ancestors(call).find(|&ancestor| {
+        matches!(
+            syntax.kind(ancestor),
+            NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt | NodeKind::ClosureExpr
+        )
+    }) else {
+        return false;
+    };
+    if syntax.kind(nearest_loop) != NodeKind::WhileStmt {
+        return false;
+    }
+    let Some(block) = syntax.children(nearest_loop).into_iter().find(|&part| syntax.kind(part) == NodeKind::CodeBlock)
+    else {
+        return false;
+    };
+    let (start, _) = node_range(file, nearest_loop);
+    let condition = code_in(file, start, node_range(file, block).0);
+    let texts: Vec<&str> = condition.iter().map(|&token| file.token_text(token)).collect();
+    if texts.iter().any(|&t| matches!(t, "||" | "!" | "?")) {
+        return false;
+    }
+    let raw_name: Vec<&str> = node_code(file, receiver).iter().map(|&token| file.token_text(token)).collect();
+    let bare_name = match raw_name.as_slice() {
+        ["self", ".", rest @ ..] if !rest.is_empty() => rest,
+        all => all,
+    };
+    let wanted = bare_name.len() + 2;
+    (0..texts.len()).any(|at| {
+        if !texts[at..].starts_with(bare_name) {
+            return false;
+        }
+        let boundary_ok = match at {
+            0 => true,
+            1 => texts[0] != ".",
+            _ => texts[at - 1] != "." || texts[at - 2] == "self",
+        };
+        if !boundary_ok {
+            return false;
+        }
+        let cmp_start = if at >= 2 && texts[at - 1] == "." && texts[at - 2] == "self" {
+            if at >= 3 && texts[at - 3] == "." {
+                return false;
+            }
+            at - 2
+        } else {
+            at
+        };
+        texts.get(at + bare_name.len()) == Some(&".")
+            && texts.get(at + bare_name.len() + 1) == Some(&"count")
+            && (texts.get(at + wanted).is_some_and(|&op| matches!(op, "<" | "<="))
+                && condition.get(at + wanted + 1).is_some_and(|&bound| small_integer_literal(file, bound))
+                || cmp_start >= 2
+                    && texts.get(cmp_start - 1).is_some_and(|&op| matches!(op, ">" | ">="))
+                    && small_integer_literal(file, condition[cmp_start - 2]))
+    })
+}
+
+fn small_integer_literal(file: &SourceFile, token: usize) -> bool {
+    if file.tokens[token].kind != TokenKind::Number {
+        return false;
+    }
+    let raw = file.token_text(token);
+    let value = if raw.as_bytes().contains(&b'_') {
+        let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
+        cleaned.parse::<u64>()
+    } else {
+        raw.parse::<u64>()
+    };
+    value.is_ok_and(|value| value <= SMALL_COUNT_LIMIT)
 }
 
 fn fixed_limit(file: &SourceFile, bound: usize) -> bool {
@@ -1048,5 +1122,55 @@ mod tests {
         assert_eq!(count(conditional), 1);
         let text = "func f() {\n  while ready {\n    let s = \"q.removeFirst()\"\n    // q.removeFirst()\n  }\n}\n";
         assert_eq!(count(text), 0);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithSmallConstantWhileCountBound_ReportsNothing() {
+        for source in [
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count < 2 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count <= 4 && ready {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f() {\n  var numbers: [Int] = []\n  while 8 > numbers.count {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+        for source in [
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count < 100 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f(_ limit: Int) {\n  var numbers: [Int] = []\n  while numbers.count < limit {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f(_ ready: Bool) {\n  var numbers: [Int] = []\n  while numbers.count < 2 || ready {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f(_ items: [Int]) {\n  var numbers: [Int] = []\n  while numbers.count < 2 {\n    for item in items {\n      numbers.insert(item, at: 0)\n    }\n  }\n}\n",
+        ] {
+            assert_eq!(count(source), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithNegatedTernaryAndOtherReceiverSmallCount_StillReports() {
+        for source in [
+            "func f() {\n  var numbers: [Int] = []\n  while !(numbers.count < 2) {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f(_ other: Box) {\n  var numbers: [Int] = []\n  while other.numbers.count < 2 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f(_ ready: Bool) {\n  var numbers: [Int] = []\n  while numbers.count < 2 ? true : ready {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+        ] {
+            assert_eq!(count(source), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithSelfQualifiedAndBoundarySmallCount_RespectsLimit() {
+        for source in [
+            "final class Holder {\n  var numbers: [Int] = []\n  func f() {\n    while self.numbers.count < 2 {\n      numbers.insert(0, at: 0)\n    }\n  }\n}\n",
+            "final class Holder {\n  var numbers: [Int] = []\n  func f() {\n    while numbers.count < 2 {\n      self.numbers.insert(0, at: 0)\n    }\n  }\n}\n",
+            "final class Holder {\n  var numbers: [Int] = []\n  func f() {\n    while 8 > self.numbers.count {\n      numbers.insert(0, at: 0)\n    }\n  }\n}\n",
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count < 8 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count <= 8 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count < 0_8 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+        ] {
+            assert_eq!(count(source), 0, "{source}");
+        }
+        for source in [
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count < 9 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+            "func f() {\n  var numbers: [Int] = []\n  while numbers.count <= 9 {\n    numbers.insert(0, at: 0)\n  }\n}\n",
+        ] {
+            assert_eq!(count(source), 1, "{source}");
+        }
     }
 }

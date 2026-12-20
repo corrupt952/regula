@@ -31,12 +31,15 @@ type ResourceSlot = Arc<OnceLock<CachedResource>>;
 pub(crate) struct DiscoveredResources {
     #[cfg(test)]
     pub(crate) xcstrings: Vec<String>,
+    #[cfg(test)]
+    pub(crate) xcprivacies: Vec<String>,
     pub(crate) info_plists: Vec<String>,
 }
 
 #[derive(Debug, Default)]
 struct WalkedResources {
     xcstrings: Vec<String>,
+    xcprivacies: Vec<String>,
     info_plists: Vec<String>,
     xcode_bundles: Vec<(String, String)>,
 }
@@ -204,6 +207,10 @@ impl ResourceCache {
         &self.walk_once().xcstrings
     }
 
+    pub(crate) fn discovered_xcprivacies(&self) -> &[String] {
+        &self.walk_once().xcprivacies
+    }
+
     pub(crate) fn discovered(&self) -> Arc<DiscoveredResources> {
         Arc::clone(self.discovered.get_or_init(|| Arc::new(self.discover_project_files())))
     }
@@ -219,6 +226,8 @@ impl ResourceCache {
             walk_resources(canonical_root, canonical_root, "", 0, &mut visited_dirs, &mut walked);
             walked.xcstrings.sort();
             walked.xcstrings.dedup();
+            walked.xcprivacies.sort();
+            walked.xcprivacies.dedup();
             walked
         })
     }
@@ -231,6 +240,8 @@ impl ResourceCache {
         let mut found = DiscoveredResources {
             #[cfg(test)]
             xcstrings: walked.xcstrings.clone(),
+            #[cfg(test)]
+            xcprivacies: walked.xcprivacies.clone(),
             info_plists: walked.info_plists.clone(),
         };
         for (parent_dir, bundle_rel) in &walked.xcode_bundles {
@@ -269,8 +280,10 @@ impl ResourceCache {
 }
 
 fn should_skip_dir(name: &str) -> bool {
-    matches!(name, ".git" | ".build" | "DerivedData" | "Pods" | "Carthage" | "node_modules" | ".swiftpm")
-        || name.ends_with(".xcworkspace")
+    matches!(
+        name,
+        ".git" | ".build" | "DerivedData" | "Pods" | "Carthage" | "SourcePackages" | "node_modules" | ".swiftpm"
+    ) || name.ends_with(".xcworkspace")
         || name.ends_with(".framework")
         || name.ends_with(".xcframework")
         || name.ends_with(".xcassets")
@@ -328,6 +341,9 @@ fn walk_resources(
             if name.ends_with(".xcstrings") {
                 let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
                 found.xcstrings.push(rel);
+            } else if name.ends_with(".xcprivacy") {
+                let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
+                found.xcprivacies.push(rel);
             } else if name == "Info.plist" || name.ends_with("-Info.plist") {
                 let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
                 found.info_plists.push(rel);
@@ -831,6 +847,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn discoveredXcprivacies_WithXcodeProject_SkipsPbxprojReadsUntilDiscoveredIsCalled() {
+        let root = temp_root("xcprivacies-skips-pbxproj");
+        std::fs::create_dir_all(root.join("App.xcodeproj")).unwrap();
+        std::fs::create_dir_all(root.join("App")).unwrap();
+        std::fs::create_dir_all(root.join("Config")).unwrap();
+        std::fs::write(
+            root.join("App/PrivacyInfo.xcprivacy"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("App.xcodeproj/project.pbxproj"),
+            r#"{
+                objects = {
+                    C1 = { isa = XCBuildConfiguration; buildSettings = { INFOPLIST_FILE = "Config/Custom.plist"; }; name = Release; };
+                };
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Config/Custom.plist"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
+
+        let cache = ResourceCache::new(root.clone());
+        assert_eq!(cache.discovered_xcprivacies(), ["App/PrivacyInfo.xcprivacy"]);
+        assert_eq!(cache.disk_reads(), 0);
+
+        let found = cache.discovered();
+        assert_eq!(found.xcprivacies, vec!["App/PrivacyInfo.xcprivacy"]);
+        assert_eq!(found.info_plists, vec!["Config/Custom.plist"]);
+        assert_eq!(cache.disk_reads(), 1);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn discoveredXcstrings_WithSymlinkedSubtreeAndLoop_VisitsEachCanonicalDirectoryOnce() {
@@ -844,6 +898,41 @@ mod tests {
         let cache = ResourceCache::new(root.clone());
         let found = cache.discovered_xcstrings();
         assert_eq!(found.len(), 1, "{found:?}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resourceCache_SkipsSourcePackagesDuringDiscovery() {
+        let root = temp_root("skip-source-packages");
+        std::fs::create_dir_all(root.join("SourcePackages/checkouts/Pkg")).unwrap();
+        std::fs::create_dir_all(root.join("App")).unwrap();
+        std::fs::write(
+            root.join("SourcePackages/checkouts/Pkg/PrivacyInfo.xcprivacy"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("SourcePackages/checkouts/Pkg/Localizable.xcstrings"),
+            r#"{"sourceLanguage":"en","strings":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("SourcePackages/checkouts/Pkg/Info.plist"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("App/PrivacyInfo.xcprivacy"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
+
+        let cache = ResourceCache::new(root.clone());
+        let found = cache.discovered();
+        assert_eq!(found.xcprivacies, vec!["App/PrivacyInfo.xcprivacy"]);
+        assert!(found.xcstrings.is_empty(), "{:?}", found.xcstrings);
+        assert!(found.info_plists.is_empty(), "{:?}", found.info_plists);
 
         let _ = std::fs::remove_dir_all(root);
     }

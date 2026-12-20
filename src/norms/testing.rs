@@ -1060,7 +1060,7 @@ impl Norm for TestsNoSharedState {
         scan_needs: crate::module::ScanNeeds::TEST_REFERENCES,
         known_problems: TEST_SCOPE_PROBLEMS,
         group: Testing,
-        description: "Reach no singleton (`Type.shared`), UserDefaults.standard or NotificationCenter.default from a test; inject a stand-in: Swift Testing runs tests in parallel in one process, so state shared across the process lets tests change each other's results; a test is a `@Test` function, a `@Suite` type, a type holding `@Test` functions or an `XCTestCase` subclass (options: members, paths)",
+        description: "Reach no singleton (`Type.shared`), UserDefaults.standard or NotificationCenter.default from a test, and declare no stored `static var` on a test type; inject a stand-in or use `static let` or an instance property: Swift Testing runs tests in parallel in one process, so state shared across the process lets tests change each other's results; a test is a `@Test` function, a `@Suite` type, a type holding `@Test` functions or an `XCTestCase` subclass (options: members, paths)",
         options: &[
             crate::norm::OptionSpec::strings("members", &["shared"]),
             crate::norm::OptionSpec::strings("paths", &["UserDefaults.standard", "NotificationCenter.default"]),
@@ -1111,6 +1111,48 @@ impl Norm for TestsNoSharedState {
                 }
             }
         }
+        let mut owner_scopes: Option<OwnerScopes> = None;
+        for decl in &file.decls {
+            if decl.kind != DeclKind::Var || !decl.is_static() || decl.computed || decl.has_attribute("@TaskLocal") {
+                continue;
+            }
+            let Some(parent) = decl.parent else { continue };
+            let Some(scope) =
+                owner_scopes.get_or_insert_with(|| OwnerScopes::build(file, scopes)).scope_for_owner(file, parent)
+            else {
+                continue;
+            };
+            let bounds = file.bound_of(decl);
+            if bounds.is_empty() {
+                let name = decl.name.as_deref().unwrap_or("property");
+                report_name(
+                    reporter,
+                    file,
+                    decl,
+                    format!(
+                        "Avoid stored `static var {name}` on a test type; mutable static state is shared across parallel tests. Use `static let` or an instance property."
+                    ),
+                );
+                if let Some(query) = scope {
+                    reporter.unless(query);
+                }
+            } else {
+                for bound in bounds {
+                    let token = &file.tokens[bound.token];
+                    let name = token.text(&file.text);
+                    reporter.report(
+                        token.start(),
+                        token.end(),
+                        format!(
+                            "Avoid stored `static var {name}` on a test type; mutable static state is shared across parallel tests. Use `static let` or an instance property."
+                        ),
+                    );
+                    if let Some(query) = &scope {
+                        reporter.unless(query.clone());
+                    }
+                }
+            }
+        }
         Ok(())
     }
     fn examples(&self) -> Examples {
@@ -1120,6 +1162,9 @@ impl Norm for TestsNoSharedState {
                 "@Test func reads() {\n  let shared = sut.shared\n}",
                 "final class AppDelegate {\n  let session = URLSession.shared\n}",
                 "final class Downloader: NSObject {\n  let session = URLSession.shared\n}",
+                "@Suite struct SettingsTests {\n  static let timeout = 5\n}",
+                "@Suite struct SettingsTests {\n  static var timeout: Int { 5 }\n}",
+                "struct Counter {\n  static var count = 0\n}",
             ]),
             invalid: strings(&[
                 "final class ReminderService {\n  static let shared = ReminderService()\n}\n@Test func loads() {\n  let service = ReminderService.shared\n}",
@@ -1127,9 +1172,107 @@ impl Norm for TestsNoSharedState {
                 "final class SessionTests: XCTestCase {\n  func testLoad() {\n    let defaults = UserDefaults.standard\n  }\n}",
                 "final class FileSystem {\n  static let shared = FileSystem()\n}\n@Test func path() {\n  let path = \"\\(FileSystem.shared)/a\"\n}",
                 "class BaseTestCase: XCTestCase {}\nfinal class LoadTests: BaseTestCase {\n  func testLoad() {\n    let defaults = UserDefaults.standard\n  }\n}",
+                "@Suite struct SettingsTests {\n  static var count = 0\n}",
+                "struct LoaderTests {\n  static var calls = 0\n  @Test func loads() {}\n}",
             ]),
             ..Examples::default()
         }
+    }
+}
+
+struct OwnerScopes {
+    tests_by_range: HashMap<(usize, usize), Option<Query>>,
+    subclasses_by_decl: HashMap<usize, Option<Query>>,
+    extension_targets: Option<HashMap<String, Option<Query>>>,
+}
+
+impl OwnerScopes {
+    fn build(file: &SourceFile, scopes: &ScopeRanges) -> Self {
+        let mut tests_by_range: HashMap<(usize, usize), Option<Query>> = HashMap::with_capacity(scopes.tests.len());
+        for &(first, last, ref condition) in &scopes.tests {
+            tests_by_range
+                .entry((first, last))
+                .and_modify(|existing| {
+                    if existing.is_some() {
+                        *existing = condition.clone();
+                    }
+                })
+                .or_insert_with(|| condition.clone());
+        }
+        let subclasses_by_decl: HashMap<usize, Option<Query>> = scopes
+            .subclasses
+            .iter()
+            .map(|&(_, _, class)| {
+                (class, superclass(&file.decls[class]).map(|name| Query::NotTestCase(name.to_string())))
+            })
+            .collect();
+        Self { tests_by_range, subclasses_by_decl, extension_targets: None }
+    }
+
+    fn direct_scope(&self, file: &SourceFile, decl_index: usize) -> Option<Option<Query>> {
+        let mut current = Some(decl_index);
+        let mut found_conditional = None;
+        while let Some(index) = current {
+            let decl = &file.decls[index];
+            if let Some(condition) = self.tests_by_range.get(&(file.decl_start(decl), file.decl_end(decl))) {
+                match condition {
+                    None => return Some(None),
+                    Some(cond) => found_conditional = Some(cond.clone()),
+                }
+            }
+            current = decl.parent;
+        }
+        if let Some(cond) = found_conditional {
+            return Some(Some(cond));
+        }
+        let mut current = Some(decl_index);
+        while let Some(index) = current {
+            if let Some(query) = self.subclasses_by_decl.get(&index) {
+                return Some(query.clone());
+            }
+            current = file.decls[index].parent;
+        }
+        None
+    }
+
+    fn extension_target_scope(&mut self, file: &SourceFile, raw_name: &str) -> Option<Option<Query>> {
+        if self.extension_targets.is_none() {
+            let mut map = HashMap::new();
+            for (index, candidate) in file.decls.iter().enumerate() {
+                if candidate.kind.is_type()
+                    && let Some(scope) = self.direct_scope(file, index)
+                {
+                    map.entry(super::qualified_name(file, index)).or_insert(scope);
+                }
+            }
+            self.extension_targets = Some(map);
+        }
+        self.extension_targets.as_ref()?.get(extension_target_name(raw_name)).cloned()
+    }
+
+    fn scope_for_owner(&mut self, file: &SourceFile, parent: usize) -> Option<Option<Query>> {
+        if let Some(scope) = self.direct_scope(file, parent) {
+            return Some(scope);
+        }
+        let owner = &file.decls[parent];
+        if owner.kind == DeclKind::Extension
+            && let Some(raw_name) = owner.name.as_deref()
+        {
+            return self.extension_target_scope(file, raw_name);
+        }
+        None
+    }
+}
+
+fn extension_target_name(raw_name: &str) -> &str {
+    let name = raw_name.split([':', '<']).next().unwrap_or(raw_name).trim();
+    if let Some((index, _)) = name.match_indices("where").find(|&(idx, _)| {
+        name[..idx].chars().next_back().is_some_and(char::is_whitespace)
+            && name[idx + "where".len()..].chars().next().is_some_and(char::is_whitespace)
+    }) {
+        name[..index].trim()
+    } else {
+        name
     }
 }
 
@@ -1169,6 +1312,82 @@ mod tests {
         let findings = crate::module::settled(TestsNoSharedState, &[USES, MIDDLE, BASE, "final class URLSession {}\n"]);
 
         assert_eq!(lines(&findings[0]), [3]);
+    }
+
+    #[test]
+    fn testsNoSharedState_WithStoredStaticVarOnTestType_ReportsOnlyMutableStoredProperties() {
+        let source = "@Suite struct SuiteTests {\n  static var count = 0\n  static var observed = 0 { didSet {} }\n  static let limit = 10\n  static var computed: Int { count }\n  var instance = 0\n}\nstruct TestHolder {\n  static var sharedFlag = false\n  @Test func runs() {}\n}\nfinal class LegacyTests: XCTestCase {\n  static var token: String?\n  func testRuns() {}\n}\nstruct Helper {\n  static var count = 0\n}\n";
+        let findings = crate::module::settled(TestsNoSharedState, &[source]);
+        let names: Vec<&str> = findings[0].iter().map(|finding| &source[finding.start..finding.end]).collect();
+
+        assert_eq!(names, ["count", "observed", "sharedFlag", "token"]);
+    }
+
+    #[test]
+    fn testsNoSharedState_WithMultipleStoredStaticVarBindings_ReportsEachName() {
+        let source = "@Suite struct SuiteTests {\n  static var first = 0, second = 1\n}\n";
+        let findings = crate::module::settled(TestsNoSharedState, &[source]);
+        let names: Vec<&str> = findings[0].iter().map(|finding| &source[finding.start..finding.end]).collect();
+
+        assert_eq!(names, ["first", "second"]);
+    }
+
+    #[test]
+    fn testsNoSharedState_WithStoredStaticVarOnIndirectXCTestCase_ReportsSameFileAndCrossFile() {
+        let same_file =
+            "class BaseTestCase: XCTestCase {}\nfinal class LoadTests: BaseTestCase {\n  static var count = 0\n}\n";
+        let same_findings = crate::module::settled(TestsNoSharedState, &[same_file]);
+        let same_names: Vec<&str> =
+            same_findings[0].iter().map(|finding| &same_file[finding.start..finding.end]).collect();
+        assert_eq!(same_names, ["count"]);
+
+        let base = "class BaseTestCase: XCTestCase {}\n";
+        let sub = "final class LoadTests: BaseTestCase {\n  static var count = 0\n}\n";
+        let cross_findings = crate::module::settled(TestsNoSharedState, &[sub, base]);
+        let cross_names: Vec<&str> = cross_findings[0].iter().map(|finding| &sub[finding.start..finding.end]).collect();
+        assert_eq!(cross_names, ["count"]);
+    }
+
+    #[test]
+    fn testsNoSharedState_WithStoredStaticVarInSameFileExtension_ReportsTestType() {
+        let source = "@Suite struct SuiteTests {}\nextension SuiteTests {\n  static var count = 0\n}\nextension SuiteTests: Sendable {\n  static var flag = false\n}\nstruct Helper {}\nextension Helper {\n  static var count = 0\n}\n";
+        let findings = crate::module::settled(TestsNoSharedState, &[source]);
+        let names: Vec<&str> = findings[0].iter().map(|finding| &source[finding.start..finding.end]).collect();
+        assert_eq!(names, ["count", "flag"]);
+    }
+
+    #[test]
+    fn testsNoSharedState_WithTaskLocalStaticVarOnTestType_Allows() {
+        let source =
+            "@Suite struct SuiteTests {\n  @TaskLocal static var requestID = \"\"\n  static var mutable = 0\n}\n";
+        let findings = crate::module::settled(TestsNoSharedState, &[source]);
+        let names: Vec<&str> = findings[0].iter().map(|finding| &source[finding.start..finding.end]).collect();
+        assert_eq!(names, ["mutable"]);
+    }
+
+    #[test]
+    fn testsNoSharedState_WithStaticVarInConstrainedExtension_Reports() {
+        let source =
+            "@Suite struct GenericTests<T> {}\nextension GenericTests where T == Int {\n  static var x = 0\n}\n";
+        let findings = crate::module::settled(TestsNoSharedState, &[source]);
+        let names: Vec<&str> = findings[0].iter().map(|finding| &source[finding.start..finding.end]).collect();
+        assert_eq!(names, ["x"]);
+    }
+
+    #[test]
+    fn testsNoSharedState_WithManyTypesAndExtensionStaticVars_StaysFast() {
+        use std::fmt::Write as _;
+        let mut source = String::from("class Base: NSObject {}\n");
+        for index in 0..300 {
+            let _ = writeln!(source, "struct Model{index} {{}}\nextension Model{index} {{ static var cache = 0 }}");
+        }
+
+        let started = std::time::Instant::now();
+        let findings = crate::module::settled(TestsNoSharedState, &[&source]);
+        let elapsed = started.elapsed();
+
+        assert!(findings[0].is_empty(), "{:?}", findings[0]);
+        assert!(elapsed.as_secs() < 3, "took {elapsed:?}");
     }
 
     #[test]
