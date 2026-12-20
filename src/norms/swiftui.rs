@@ -3802,10 +3802,13 @@ impl Norm for UnstableIdentifiableId {
         group: Safety,
         description: "Avoid returning a fresh value (such as `UUID()`, `Date()`, `Date.now`, `*.random(in:)`, `arc4random()`, `CFAbsoluteTimeGetCurrent()`, or `CACurrentMediaTime()`) from a computed `id` property on an `Identifiable` type; SwiftUI reads `id` repeatedly to track identity, so a changing value breaks animations, diffing, and view state",
         references: &[
-            "https://developer.apple.com/documentation/swift/identifiable/id-swift.associatedtype",
+            "https://developer.apple.com/documentation/swift/identifiable/id-swift.property",
             "https://developer.apple.com/videos/play/wwdc2021/10022/",
         ],
         source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
@@ -5182,6 +5185,9 @@ impl Norm for ForEachComputedData {
         ],
         source: Community,
     }
+    fn pending(&self) -> bool {
+        true
+    }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
         if !file.text.contains("ForEach") {
@@ -5608,6 +5614,9 @@ impl Norm for SwiftUiConditionalModifierExtension {
             "https://developer.apple.com/documentation/swiftui/view",
         ],
         source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
@@ -7085,6 +7094,9 @@ extension Row {
         assert!(ForEachConstantViews.pending());
         assert!(SyncReadOnMain.pending());
         assert!(GuardedLayoutWrite.pending());
+        assert!(UnstableIdentifiableId.pending());
+        assert!(ForEachComputedData.pending());
+        assert!(SwiftUiConditionalModifierExtension.pending());
     }
 
     #[test]

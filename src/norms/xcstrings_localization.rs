@@ -23,7 +23,12 @@ impl Norm for XcstringsLocalization {
         group: Lint,
         description: "Validate `String(localized:)` keys, `defaultValue` strings, and plural variations against `.xcstrings` String Catalogs (option: catalog)",
         references: &["https://developer.apple.com/documentation/xcode/localizing-and-varying-text-with-a-string-catalog"],
+        source: Community,
         options: &[OptionSpec::string_or_strings("catalog", &[])],
+    }
+
+    fn pending(&self) -> bool {
+        true
     }
 
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
@@ -87,7 +92,7 @@ impl Norm for XcstringsLocalization {
                 continue;
             };
 
-            // (2) defaultValue mismatch against sourceLanguage stringUnit / plural.other
+            // (1) defaultValue mismatch against sourceLanguage stringUnit / plural.other
             if let Some(dv) = &default_lit {
                 let expected = match &entry.source_default {
                     Some(SourceDefault::Plain(value)) | Some(SourceDefault::PluralOther(value)) => Some(value.as_str()),
@@ -110,7 +115,7 @@ impl Norm for XcstringsLocalization {
                 }
             }
 
-            // (1) Missing plural variations for plural-distinguishing languages
+            // (2) Missing plural variations for plural-distinguishing languages
             let target_lit = default_lit.as_ref().unwrap_or(&key_lit);
             let formats_integer =
                 target_lit.has_integer_format || (target_lit.has_interpolations && entry.catalog_has_integer_specifier);

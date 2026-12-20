@@ -16,13 +16,16 @@ impl Norm for DispatchGlobalAsyncInLoop {
     norm_meta! {
         id: "dispatch-global-async-in-loop",
         group: Concurrency,
-        description: "Avoid calling `.async` on `DispatchQueue.global(...)` or a concurrent `DispatchQueue` inside a loop; submitting unbounded work that may block can cause thread explosion with excessive threads, memory, and context-switch overhead. Use `DispatchQueue.concurrentPerform(iterations:)` or a Swift concurrency `TaskGroup` instead.",
+        description: "Avoid calling `.async` on `DispatchQueue.global(...)` or a concurrent `DispatchQueue` inside a loop; submitting unbounded work that may block can cause thread explosion with excessive threads, memory, and context-switch overhead. Use `DispatchQueue.concurrentPerform(iterations:)` or a Swift concurrency `TaskGroup` instead (option: min_iterations)",
         references: &[
             "https://developer.apple.com/videos/play/wwdc2021/10254/",
             "https://developer.apple.com/documentation/dispatch/dispatchqueue/2016088-concurrentperform",
         ],
         source: Community,
         options: &[OptionSpec::integer("min_iterations", DEFAULT_MIN_ITERATIONS)],
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let min_iterations = options.integer("min_iterations", DEFAULT_MIN_ITERATIONS);

@@ -16,6 +16,10 @@ impl Norm for StoredSubstringProperty {
         group: Safety,
         description: "Store `String` instead of `Substring` on types; a `Substring` keeps the entire original `String` buffer alive",
         references: &["https://developer.apple.com/documentation/swift/substring"],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]

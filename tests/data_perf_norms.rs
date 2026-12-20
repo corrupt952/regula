@@ -38,7 +38,7 @@ fn check_default(name: &str, config: &str, source: &str, norm: &str) -> Vec<serd
 }
 
 #[test]
-fn formatterInComputedProperty_IsOnByDefault() {
+fn formatterInComputedProperty_IsPendingAndRunsWhenEnabled() {
     let source = r#"
 import Foundation
 struct Event {
@@ -48,7 +48,11 @@ struct Event {
   }
 }
 "#;
-    let findings = check_default("fmt-computed-default-on", "", source, FORMATTER_IN_COMPUTED);
+    let undecided = check_default("fmt-computed-default-pending", "", source, FORMATTER_IN_COMPUTED);
+    assert!(undecided.is_empty(), "{undecided:#?}");
+
+    let findings =
+        check_default("fmt-computed-pending-enabled", "pending_norms = \"enable\"\n", source, FORMATTER_IN_COMPUTED);
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let msg = findings[0].get("message").and_then(|v| v.as_str()).unwrap_or("");
     assert!(msg.contains("static let"), "{msg}");

@@ -13,11 +13,15 @@ impl Norm for RegexInLoop {
     norm_meta! {
         id: "regex-in-loop",
         group: Safety,
-        description: "Hoist `NSRegularExpression(pattern:)`, `Regex(...)`, and regex literals (`/…/`, `#/…/#`) out of loops; compiling a regular expression on every iteration is expensive",
+        description: "Hoist `NSRegularExpression(pattern:)`, `Regex(...)`, and regex literals (`/…/`, `#/…/#`) out of loops; compiling or constructing a regular expression on every iteration is expensive",
         references: &[
             "https://developer.apple.com/documentation/foundation/nsregularexpression",
             "https://developer.apple.com/documentation/swift/regex",
         ],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]

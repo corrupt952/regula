@@ -15,7 +15,7 @@ impl Norm for LogOnlyCatch {
     norm_meta! {
         id: "log-only-catch",
         group: Lint,
-        description: "Flag `catch` clauses whose non-empty body only calls logging functions without propagating, returning, or changing state (empty `catch` clauses are handled by `empty-catch`)",
+        description: "Flag `catch` clauses whose non-empty body only calls logging functions without propagating, returning, or changing state; empty `catch` clauses are handled by `empty-catch` (options: loggers, allow_comment)",
         source: Community,
         on_by_default: false,
         options: &[
@@ -51,11 +51,12 @@ impl Norm for LogOnlyCatch {
                 continue;
             }
             let (keyword, _) = node_range(file, clause);
-            reporter.report(
-                keyword,
-                keyword + 5,
-                "Handle or propagate the error here instead of only logging it; if dropping it after logging is intentional, explain why in a comment.",
-            );
+            let message = if allow_comment {
+                "Handle or propagate the error here instead of only logging it; if dropping it after logging is intentional, explain why in a comment."
+            } else {
+                "Handle or propagate the error here instead of only logging it."
+            };
+            reporter.report(keyword, keyword + 5, message);
         }
         Ok(())
     }

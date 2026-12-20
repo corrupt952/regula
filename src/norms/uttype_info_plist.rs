@@ -15,7 +15,12 @@ impl Norm for UttypeExportedDeclaration {
         group: Safety,
         description: "Declare every `UTType(exportedAs:)` identifier under `UTExportedTypeDeclarations` in Info.plist (option: info_plist)",
         references: &["https://developer.apple.com/documentation/uniformtypeidentifiers/uttype/init(exportedas:conformingto:)"],
+        source: Community,
         options: &[OptionSpec::string_or_strings("info_plist", &[])],
+    }
+
+    fn pending(&self) -> bool {
+        true
     }
 
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {

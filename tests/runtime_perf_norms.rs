@@ -140,6 +140,20 @@ func load(_ telemetry: Telemetry) {
     let config = "[norms.log-only-catch]\nenabled = true\nloggers = [\"telemetry\"]\nallow_comment = false\n";
     let findings = check_only("log-catch-options", config, source, LOG_ONLY_CATCH);
     assert_eq!(findings.len(), 2, "{findings:#?}");
+    for finding in &findings {
+        let msg = finding.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(!msg.contains("comment"), "{msg}");
+    }
+
+    let default_findings = check_only(
+        "log-catch-default-msg",
+        "",
+        "func load() { do { try f() } catch { print(error) } }\n",
+        LOG_ONLY_CATCH,
+    );
+    assert_eq!(default_findings.len(), 1, "{default_findings:#?}");
+    let default_msg = default_findings[0].get("message").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(default_msg.contains("comment"), "{default_msg}");
 }
 
 #[test]
@@ -272,6 +286,28 @@ func fetch(_ url: URL) async throws {
     assert_eq!(findings.len(), 4, "{findings:#?}");
     let delegate_msg = findings[1].get("message").and_then(|v| v.as_str()).unwrap_or("");
     assert!(delegate_msg.contains("delegate"), "{delegate_msg}");
+}
+
+#[test]
+fn ephemeralUrlSession_WithNilOrParenNilDelegate_UsesConnectionReuseMessage() {
+    let source = r#"
+import Foundation
+
+func fetch(_ url: URL) async throws {
+  let s1 = URLSession(configuration: .default, delegate: nil, delegateQueue: nil)
+  let _ = try await s1.data(from: url)
+
+  let s2 = URLSession(configuration: .ephemeral, delegate: (nil), delegateQueue: nil)
+  let _ = try await s2.data(from: url)
+}
+"#;
+    let findings = check_only("ephemeral-session-nil-delegate", "", source, EPHEMERAL_URL_SESSION);
+    assert_eq!(findings.len(), 2, "{findings:#?}");
+    for finding in &findings {
+        let msg = finding.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(!msg.contains("delegate"), "{msg}");
+        assert!(msg.contains("URLSession.shared"), "{msg}");
+    }
 }
 
 #[test]

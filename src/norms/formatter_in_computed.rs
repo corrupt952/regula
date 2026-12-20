@@ -39,6 +39,9 @@ impl Norm for FormatterInComputedProperty {
         ],
         source: Community,
     }
+    fn pending(&self) -> bool {
+        true
+    }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
         if !file.text.contains("Formatter") {

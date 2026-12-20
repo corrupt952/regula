@@ -20,6 +20,7 @@ impl Norm for ArrayContainsInLoop {
             "https://developer.apple.com/documentation/swift/sequence/contains(_:)",
             "https://developer.apple.com/documentation/swift/set/contains(_:)",
         ],
+        source: Community,
         on_by_default: false,
         scan_needs: crate::module::ScanNeeds::NOMINALS,
     }

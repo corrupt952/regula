@@ -110,7 +110,7 @@ fn match_periodic_timer(file: &SourceFile, call: usize) -> Option<TimerMatch> {
             TimerCallKind::Publish => {
                 arg_value(&args, "every")?;
                 Some(TimerMatch {
-                    message: "Avoid `Timer.publish(every:)`; periodic polling wastes power—prefer event-driven updates.",
+                    message: "Avoid `Timer.publish(every:)`; periodic polling wastes power; prefer event-driven updates.",
                     unless_global: Some(root),
                 })
             }

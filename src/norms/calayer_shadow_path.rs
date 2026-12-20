@@ -23,9 +23,12 @@ impl Norm for CalayerShadowWithoutPath {
     norm_meta! {
         id: "calayer-shadow-without-path",
         group: Safety,
-        description: "Set `shadowPath` when configuring a `CALayer` shadow (`shadowOpacity`, `shadowRadius`, `shadowOffset`, or `shadowColor`); without `shadowPath`, Core Animation computes the shadow silhouette from the composited alpha channel.",
+        description: "Set `shadowPath` when configuring a `CALayer` shadow (`shadowOpacity`, `shadowRadius`, `shadowOffset`, or `shadowColor`); without `shadowPath`, Core Animation computes the shadow silhouette from the composited alpha channel",
         references: &["https://developer.apple.com/documentation/quartzcore/calayer/shadowpath"],
         source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]

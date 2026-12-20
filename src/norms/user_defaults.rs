@@ -17,6 +17,10 @@ impl Norm for NoUserDefaultsSynchronize {
         group: Lint,
         description: "Remove calls to `UserDefaults.synchronize()`; it is unnecessary and does not provide reliable synchronization on modern Apple platforms (verify callers that inspect its `Bool` return value)",
         references: &["https://developer.apple.com/documentation/foundation/userdefaults/synchronize()"],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]

@@ -260,7 +260,7 @@ struct Refined: View {
 #[test]
 fn check_WithSwiftUiIdentityNorms_ReportsVolatileIdsAndRespectsCrossFileShadowing() {
     let project = Project::temporary("swiftui-identity");
-    project.write("regula.toml", "");
+    project.write("regula.toml", "pending_norms = \"enable\"\n");
     project.write(
         "Identity.swift",
         "import SwiftUI
@@ -319,7 +319,7 @@ extension ExtItem: Identifiable {
 
 #[test]
 fn check_WithNewSwiftUiPerfNorms_RespectsDefaultsAndCrossFileShadowing() {
-    let project = Project::temporary("swiftui-wave3");
+    let project = Project::temporary("swiftui-performance-norms");
     project.write("regula.toml", "");
     project.write(
         "Perf.swift",
@@ -367,6 +367,12 @@ struct Card<Content: View>: View {
 ",
     );
 
+    let undecided_report = check(&project, &[]);
+    assert!(!undecided_report.contains("[foreach-computed-data]"), "{undecided_report}");
+    assert!(!undecided_report.contains("[swiftui-conditional-modifier-extension]"), "{undecided_report}");
+    assert!(!undecided_report.contains("[swiftui-stored-view-closure]"), "{undecided_report}");
+
+    project.write("regula.toml", "pending_norms = \"enable\"\n");
     let default_report = check(&project, &[]);
     assert!(default_report.contains("Perf.swift:10:15: warning[foreach-computed-data]"), "{default_report}");
     assert!(default_report.contains("Perf.swift:11:15: warning[foreach-computed-data]"), "{default_report}");
@@ -378,7 +384,7 @@ struct Card<Content: View>: View {
     assert!(!default_report.contains("Perf.swift:28:"), "{default_report}");
     assert!(!default_report.contains("[swiftui-stored-view-closure]"), "{default_report}");
 
-    project.write("regula.toml", "[norms.swiftui-stored-view-closure]\nenabled = true\n");
+    project.write("regula.toml", "pending_norms = \"enable\"\n[norms.swiftui-stored-view-closure]\nenabled = true\n");
     let enabled_report = check(&project, &[]);
     assert!(enabled_report.contains("Perf.swift:38:20: warning[swiftui-stored-view-closure]"), "{enabled_report}");
     assert!(!enabled_report.contains("Perf.swift:39:"), "{enabled_report}");

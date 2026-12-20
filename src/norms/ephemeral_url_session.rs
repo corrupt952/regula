@@ -16,9 +16,12 @@ impl Norm for EphemeralUrlSession {
     norm_meta! {
         id: "ephemeral-url-session",
         group: Safety,
-        description: "Reuse a long-lived `URLSession` instead of creating one inside a function or closure without invalidating or returning it; ephemeral sessions cannot reuse connections, and sessions with a delegate strongly retain the delegate until invalidated.",
+        description: "Reuse a long-lived `URLSession` instead of creating one inside a function or closure without invalidating or returning it; ephemeral sessions cannot reuse connections, and sessions with a delegate strongly retain the delegate until invalidated",
         references: &["https://developer.apple.com/documentation/foundation/urlsession"],
         source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
@@ -92,10 +95,8 @@ fn url_session_construction(file: &SourceFile, call: usize) -> Option<SessionMat
     if file.bindings().hides(root, at) || generic_shadows(file, call, root) {
         return None;
     }
-    if !has_labeled_arg(file, call, "configuration") {
-        return None;
-    }
-    let has_delegate = has_labeled_arg(file, call, "delegate");
+    labeled_arg_value(file, call, "configuration")?;
+    let has_delegate = labeled_arg_value(file, call, "delegate").is_some_and(|value| !is_nil_literal(file, value));
     Some(SessionMatch { root, has_delegate })
 }
 
@@ -135,18 +136,31 @@ fn implicit_member_url_session(file: &SourceFile, call: usize, callee: usize, at
     Some(root)
 }
 
-fn has_labeled_arg(file: &SourceFile, call: usize, wanted: &str) -> bool {
+fn labeled_arg_value(file: &SourceFile, call: usize, wanted: &str) -> Option<usize> {
     let syntax = &file.syntax;
-    let Some(list) = syntax.children(call).into_iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList) else {
-        return false;
-    };
-    syntax.children(list).into_iter().any(|part| {
+    let list = syntax.children(call).into_iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList)?;
+    let arg = syntax.children(list).into_iter().find(|&part| {
         syntax.kind(part) == NodeKind::LabeledExpr
             && matches!(
                 code_slice(file, part),
                 [label, colon, ..] if file.code_text(*colon) == ":" && bare(file.code_text(*label)) == wanted
             )
-    })
+    })?;
+    syntax.children(arg).last()
+}
+
+fn is_nil_literal(file: &SourceFile, expr: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut node = ungroup(file, expr);
+    while syntax.kind(node) == NodeKind::TupleExpr {
+        let Some([element]) = syntax.children(node).exact() else { break };
+        let Some([inner]) = syntax.children(element).exact() else { break };
+        if matches!(code_slice(file, element), [_, colon, ..] if file.code_text(*colon) == ":") {
+            break;
+        }
+        node = inner;
+    }
+    syntax.kind(node) == NodeKind::NilLiteralExpr
 }
 
 fn enclosing_function_or_closure_body(file: &SourceFile, node: usize) -> Option<usize> {

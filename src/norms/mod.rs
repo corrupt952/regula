@@ -378,3 +378,34 @@ pub(crate) fn removal_of(file: &SourceFile, index: usize) -> Edit {
     }
     Edit { start: line_start + trimmed.len(), end: token.end(), text: String::new() }
 }
+
+#[cfg(test)]
+#[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newlyAddedDefaultOnNorms_ArePending() {
+        let pending_ids = [
+            "unstable-identifiable-id",
+            "foreach-computed-data",
+            "swiftui-conditional-modifier-extension",
+            "no-userdefaults-synchronize",
+            "regex-in-loop",
+            "stored-substring-property",
+            "array-copy-in-loop",
+            "dispatch-global-async-in-loop",
+            "ephemeral-url-session",
+            "calayer-shadow-without-path",
+            "xcstrings-localization",
+            "uttype-exported-declaration",
+            "formatter-in-computed-property",
+        ];
+        let norms = all();
+        for id in pending_ids {
+            let norm = norms.iter().find(|n| n.id() == id).unwrap_or_else(|| panic!("missing norm {id}"));
+            assert!(norm.on_by_default(), "{id} should be on_by_default");
+            assert!(norm.pending(), "{id} should be pending");
+        }
+    }
+}
