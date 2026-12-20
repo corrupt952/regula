@@ -316,3 +316,76 @@ extension ExtItem: Identifiable {
     assert!(!shadowed.contains("Identity.swift:29:18: warning[unstable-identifiable-id]"), "{shadowed}");
     assert!(shadowed.contains("Identity.swift:19:18: warning[unstable-identifiable-id]"), "{shadowed}");
 }
+
+#[test]
+fn check_WithNewSwiftUiPerfNorms_RespectsDefaultsAndCrossFileShadowing() {
+    let project = Project::temporary("swiftui-wave3");
+    project.write("regula.toml", "");
+    project.write(
+        "Perf.swift",
+        "import SwiftUI
+
+struct Rows: View {
+  let items: [Item]
+  var filteredItems: [Item] { items.filter { $0.isActive } }
+  var lightItems: [Item] { items }
+
+  var body: some View {
+    VStack {
+      ForEach(items.sorted { $0.name < $1.name }) { Text($0.name) }
+      ForEach(filteredItems) { Text($0.name) }
+      ForEach(lightItems) { Text($0.name) }
+    }
+  }
+}
+
+extension View {
+  @ViewBuilder
+  func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
+    if condition {
+      transform(self)
+    } else {
+      self
+    }
+  }
+
+  @ViewBuilder
+  func adapted() -> some View {
+    if #available(iOS 17, *) {
+      self.padding()
+    } else {
+      self
+    }
+  }
+}
+
+struct Card<Content: View>: View {
+  @ViewBuilder let content: () -> Content
+  let onTap: () -> Void
+  var body: some View { content() }
+}
+",
+    );
+
+    let default_report = check(&project, &[]);
+    assert!(default_report.contains("Perf.swift:10:15: warning[foreach-computed-data]"), "{default_report}");
+    assert!(default_report.contains("Perf.swift:11:15: warning[foreach-computed-data]"), "{default_report}");
+    assert!(!default_report.contains("Perf.swift:12:"), "{default_report}");
+    assert!(
+        default_report.contains("Perf.swift:19:8: warning[swiftui-conditional-modifier-extension]"),
+        "{default_report}"
+    );
+    assert!(!default_report.contains("Perf.swift:28:"), "{default_report}");
+    assert!(!default_report.contains("[swiftui-stored-view-closure]"), "{default_report}");
+
+    project.write("regula.toml", "[norms.swiftui-stored-view-closure]\nenabled = true\n");
+    let enabled_report = check(&project, &[]);
+    assert!(enabled_report.contains("Perf.swift:38:20: warning[swiftui-stored-view-closure]"), "{enabled_report}");
+    assert!(!enabled_report.contains("Perf.swift:39:"), "{enabled_report}");
+
+    project.write("Shadow.swift", "struct ForEach<T> {}\nprotocol View {}\n");
+    let shadowed_report = check(&project, &[]);
+    assert!(!shadowed_report.contains("[foreach-computed-data]"), "{shadowed_report}");
+    assert!(!shadowed_report.contains("[swiftui-conditional-modifier-extension]"), "{shadowed_report}");
+    assert!(!shadowed_report.contains("[swiftui-stored-view-closure]"), "{shadowed_report}");
+}

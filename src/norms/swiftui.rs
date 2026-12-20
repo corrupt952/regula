@@ -5049,6 +5049,823 @@ impl Norm for PreferObservableMacro {
     }
 }
 
+const FOREACH_EXPENSIVE_METHODS: [&str; 9] =
+    ["filter", "map", "compactMap", "flatMap", "sorted", "reduce", "shuffled", "split", "components"];
+
+fn unwrap_grouped_expr(file: &SourceFile, mut node: usize) -> usize {
+    while let Some(inner) = grouped_expression(file, node) {
+        node = inner;
+    }
+    node
+}
+
+fn is_lazy_map_receiver(file: &SourceFile, node: usize) -> bool {
+    let node = unwrap_grouped_expr(file, node);
+    let syntax = &file.syntax;
+    if syntax.kind(node) == NodeKind::MemberAccessExpr {
+        return super::nodes::accessed_member(file, node) == Some("lazy");
+    }
+    if syntax.kind(node) == NodeKind::FunctionCallExpr
+        && let Some((receiver, name)) = modifier_call(file, node)
+        && unquoted(file.token_text(name)) == "map"
+    {
+        return is_lazy_map_receiver(file, receiver);
+    }
+    false
+}
+
+fn array_arg_rebuilds_collection(file: &SourceFile, arg_expr: usize) -> bool {
+    let arg_expr = unwrap_grouped_expr(file, arg_expr);
+    let syntax = &file.syntax;
+    if syntax.kind(arg_expr) == NodeKind::MemberAccessExpr
+        && matches!(super::nodes::accessed_member(file, arg_expr), Some("values" | "keys"))
+    {
+        return true;
+    }
+    if syntax.kind(arg_expr) == NodeKind::FunctionCallExpr
+        && let Some((_, name)) = modifier_call(file, arg_expr)
+        && matches!(unquoted(file.token_text(name)), "enumerated" | "reversed")
+    {
+        return true;
+    }
+    expr_rebuilds_collection(file, arg_expr)
+}
+
+fn is_expensive_collection_call(file: &SourceFile, call: usize) -> bool {
+    if let Some((receiver, name_tok)) = modifier_call(file, call) {
+        let name = unquoted(file.token_text(name_tok));
+        if FOREACH_EXPENSIVE_METHODS.contains(&name) {
+            return !(name == "map" && is_lazy_map_receiver(file, receiver));
+        }
+    }
+    let Some((callee, arguments)) = constructor(file, call) else { return false };
+    if framework_type_name(file, callee, "Dictionary", "Swift").is_some() && has_argument_label(file, call, "grouping")
+    {
+        return true;
+    }
+    if framework_type_name(file, callee, "Array", "Swift").is_some()
+        && let Some([arg]) = file.syntax.children(arguments).exact()
+        && argument_label(file, arg).is_none()
+        && let Some(arg_expr) = argument_value(file, arg)
+    {
+        return array_arg_rebuilds_collection(file, arg_expr);
+    }
+    false
+}
+
+fn direct_within(file: &SourceFile, root: usize, node: usize) -> bool {
+    if node == root {
+        return true;
+    }
+    let syntax = &file.syntax;
+    !syntax
+        .ancestors(node)
+        .take_while(|&ancestor| ancestor != root)
+        .any(|ancestor| matches!(syntax.kind(ancestor), NodeKind::ClosureExpr | NodeKind::Decl(_)))
+}
+
+fn expr_rebuilds_collection(file: &SourceFile, root: usize) -> bool {
+    let syntax = &file.syntax;
+    std::iter::once(root)
+        .filter(|&node| syntax.kind(node) == NodeKind::FunctionCallExpr)
+        .chain(syntax.of_kind_within(NodeKind::FunctionCallExpr, root))
+        .any(|call| direct_within(file, root, call) && is_expensive_collection_call(file, call))
+}
+
+fn computed_property_rebuilds_collection(file: &SourceFile, block: usize) -> bool {
+    let syntax = &file.syntax;
+    let has_loop = [NodeKind::ForStmt, NodeKind::WhileStmt, NodeKind::RepeatStmt]
+        .into_iter()
+        .any(|kind| syntax.of_kind_within(kind, block).any(|stmt| direct_within(file, block, stmt)));
+    if has_loop {
+        return true;
+    }
+    syntax
+        .of_kind_within(NodeKind::FunctionCallExpr, block)
+        .any(|call| direct_within(file, block, call) && is_expensive_collection_call(file, call))
+}
+
+fn simple_property_reference(file: &SourceFile, node: usize) -> Option<(&str, bool)> {
+    let syntax = &file.syntax;
+    let node = unwrap_grouped_expr(file, node);
+    match syntax.kind(node) {
+        NodeKind::DeclReferenceExpr => {
+            let name = unquoted(node_text(file, node).trim());
+            (name != "self").then_some((name, false))
+        }
+        NodeKind::MemberAccessExpr => {
+            let [base] = syntax.children(node).exact()?;
+            if syntax.kind(base) == NodeKind::DeclReferenceExpr
+                && node_text(file, base).trim() == "self"
+                && let Some(member) = super::nodes::accessed_member(file, node)
+            {
+                return Some((member, true));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(super) struct ForEachComputedData;
+
+impl Norm for ForEachComputedData {
+    norm_meta! {
+        id: "foreach-computed-data",
+        group: Lint,
+        description: "Precompute derived collections before passing them to `ForEach`. Inline collection transformations (such as `filter`, `map`, `compactMap`, `flatMap`, `sorted`, or `reduce`) and computed properties on the same type that rebuild a collection run on every SwiftUI body evaluation",
+        references: &[
+            "https://developer.apple.com/videos/play/wwdc2023/10160/",
+            "https://developer.apple.com/documentation/swiftui/foreach",
+            "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
+        ],
+        source: Community,
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("ForEach") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let mut decl_index: Option<DeclIndex<'_>> = None;
+        let mut computed_props: Option<HashMap<(String, &str), Vec<usize>>> = None;
+        let mut expensive_cache: HashMap<usize, bool> = HashMap::new();
+
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((_, foreach_root)) = view_call(file, call, "ForEach") else { continue };
+            let Some(arguments) = call_arguments(file, call) else { continue };
+            let Some(first_arg) = syntax.children(arguments).first() else { continue };
+            if argument_label(file, first_arg).is_some() {
+                continue;
+            }
+            let Some(data_expr) = argument_value(file, first_arg) else { continue };
+
+            if expr_rebuilds_collection(file, data_expr) {
+                let (start, end) = super::nodes::node_range(file, data_expr);
+                reporter.report(
+                    start,
+                    end,
+                    "Avoid transforming collections inline in `ForEach`; precompute the derived collection outside `body` so SwiftUI does not rebuild it on every update.",
+                );
+                reporter.unless(Query::Global(foreach_root.to_string()));
+                continue;
+            }
+
+            let Some((prop_name, via_self)) = simple_property_reference(file, data_expr) else { continue };
+            let (start, end) = super::nodes::node_range(file, data_expr);
+            if !via_self
+                && file
+                    .bindings()
+                    .declared_by(prop_name, start)
+                    .is_some_and(|decl_idx| file.decls[decl_idx].context == Context::CodeBody)
+            {
+                continue;
+            }
+            let Some(owner_node) = syntax.ancestors(call).find(|&ancestor| {
+                matches!(
+                    syntax.kind(ancestor),
+                    NodeKind::Decl(
+                        DeclKind::Struct | DeclKind::Class | DeclKind::Enum | DeclKind::Actor | DeclKind::Extension
+                    )
+                )
+            }) else {
+                continue;
+            };
+            let Some(owner_decl) = decl_at_node(file, owner_node) else { continue };
+            let owner_name = super::qualified_name(file, owner_decl);
+            if owner_name.is_empty() {
+                continue;
+            }
+
+            let index = decl_index.get_or_insert_with(|| DeclIndex::new(file));
+            let props = computed_props.get_or_insert_with(|| {
+                let mut map: HashMap<(String, &str), Vec<usize>> = HashMap::new();
+                for (decl_idx, decl) in file.decls.iter().enumerate() {
+                    if decl.kind != SourceDeclKind::Var
+                        || !decl.computed
+                        || decl.is_static()
+                        || decl.context != Context::TypeBody
+                    {
+                        continue;
+                    }
+                    let (Some(parent), Some(name)) = (decl.parent, decl.name.as_deref()) else { continue };
+                    if !matches!(
+                        file.decls[parent].kind,
+                        SourceDeclKind::Struct
+                            | SourceDeclKind::Class
+                            | SourceDeclKind::Enum
+                            | SourceDeclKind::Actor
+                            | SourceDeclKind::Extension
+                    ) {
+                        continue;
+                    }
+                    map.entry((super::qualified_name(file, parent), name)).or_default().push(decl_idx);
+                }
+                map
+            });
+
+            let Some(candidates) = props.get(&(owner_name, prop_name)) else { continue };
+            let is_expensive = candidates.iter().copied().any(|prop_idx| {
+                *expensive_cache.entry(prop_idx).or_insert_with(|| {
+                    index
+                        .syntax_node(prop_idx)
+                        .and_then(|var_node| getter_block(file, var_node))
+                        .is_some_and(|block| computed_property_rebuilds_collection(file, block))
+                })
+            });
+            if is_expensive {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Avoid passing computed property `{prop_name}` that rebuilds a collection to `ForEach`; precompute and cache the derived collection outside `body`."
+                    ),
+                );
+                reporter.unless(Query::Global(foreach_root.to_string()));
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nstruct Rows: View {\n  let visibleItems: [Item]\n  var body: some View {\n    ForEach(visibleItems) { item in\n      Text(item.name)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let model: Model\n  var items: [Item] { model.items }\n  var body: some View {\n    ForEach(items) { item in\n      Text(item.name)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    ForEach(items.reversed()) { item in\n      Text(item.name)\n    }\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    ForEach(items.filter { $0.isActive }) { item in\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n      Text(item.name)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var filteredItems: [Item] { items.filter { $0.isActive } }\n  var body: some View {\n    ForEach(filteredItems) { item in\n            ^^^^^^^^^^^^^\n      Text(item.name)\n    }\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn extension_view_root(file: &SourceFile, extension: usize) -> Option<&'static str> {
+    let syntax = &file.syntax;
+    let extended_type = syntax
+        .children(extension)
+        .into_iter()
+        .find(|&child| matches!(syntax.kind(child), NodeKind::IdentifierType | NodeKind::MemberType))?;
+    let (_, root) = swiftui_name(file, extended_type, "View")?;
+    (!generic_shadows(file, extension, root)).then_some(root)
+}
+
+fn view_or_erased_returned(file: &SourceFile, decl: &crate::syntax::Decl, func_node: usize) -> bool {
+    if decl.has_attribute("@ViewBuilder") {
+        return true;
+    }
+    let syntax = &file.syntax;
+    let Some(signature) =
+        syntax.children(func_node).into_iter().find(|&part| syntax.kind(part) == NodeKind::FunctionSignature)
+    else {
+        return false;
+    };
+    let Some(clause) = syntax.children(signature).into_iter().find(|&part| syntax.kind(part) == NodeKind::ReturnClause)
+    else {
+        return false;
+    };
+    let Some(ret_ty) = syntax.children(clause).last() else { return false };
+    let tokens: Vec<&str> = file.code_of(ret_ty).iter().copied().map(|token| unquoted(file.code_text(token))).collect();
+    matches!(
+        tokens[..],
+        ["some", "View"]
+            | ["some", "SwiftUI", ".", "View"]
+            | ["any", "View"]
+            | ["any", "SwiftUI", ".", "View"]
+            | ["AnyView"]
+            | ["SwiftUI", ".", "AnyView"]
+    )
+}
+
+fn unwrap_any_view_expr(file: &SourceFile, mut expr: usize) -> usize {
+    let syntax = &file.syntax;
+    loop {
+        expr = unwrap_grouped_expr(file, expr);
+        if syntax.kind(expr) == NodeKind::FunctionCallExpr {
+            if view_call(file, expr, "AnyView").is_some()
+                && let Some(arguments) = call_arguments(file, expr)
+                && let Some([arg]) = syntax.children(arguments).exact()
+                && let Some(inner) = argument_value(file, arg)
+            {
+                expr = inner;
+                continue;
+            }
+            if let Some((receiver, name)) = modifier_call(file, expr)
+                && unquoted(file.token_text(name)) == "eraseToAnyView"
+            {
+                expr = receiver;
+                continue;
+            }
+        }
+        return expr;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModifierOutcome {
+    PlainSelf,
+    TransformedSelf,
+    Other,
+}
+
+fn classify_modifier_outcome(file: &SourceFile, expr: usize) -> ModifierOutcome {
+    let inner = unwrap_any_view_expr(file, expr);
+    let syntax = &file.syntax;
+    if syntax.kind(inner) == NodeKind::DeclReferenceExpr && node_text(file, inner).trim() == "self" {
+        return ModifierOutcome::PlainSelf;
+    }
+    let mentions_self =
+        syntax.of_kind_within(NodeKind::DeclReferenceExpr, inner).any(|node| node_text(file, node).trim() == "self");
+    if mentions_self { ModifierOutcome::TransformedSelf } else { ModifierOutcome::Other }
+}
+
+fn collect_expr_conditional_outcomes(
+    file: &SourceFile,
+    expr: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let expr = unwrap_grouped_expr(file, expr);
+    let syntax = &file.syntax;
+    match syntax.kind(expr) {
+        NodeKind::FunctionCallExpr => {
+            if let Some((_, group_root)) = view_call(file, expr, "Group")
+                && let Some(content) = foreach_content(file, expr)
+            {
+                let before_branch = *has_runtime_branch;
+                let before_out = out.len();
+                collect_modifier_block_outcomes(file, content, out, has_runtime_branch, group_roots);
+                if (*has_runtime_branch && !before_branch) || out.len() > before_out {
+                    if !group_roots.contains(&group_root) {
+                        group_roots.push(group_root);
+                    }
+                    return;
+                }
+            }
+            out.push(expr);
+        }
+        NodeKind::IfExpr => {
+            if availability_conditions(file, expr).is_some() {
+                for child in syntax.children(expr) {
+                    match syntax.kind(child) {
+                        NodeKind::CodeBlock => {
+                            collect_modifier_block_outcomes(file, child, out, has_runtime_branch, group_roots);
+                        }
+                        NodeKind::IfExpr | NodeKind::ElseClause => {
+                            collect_modifier_else_outcomes(file, child, out, has_runtime_branch, group_roots);
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            *has_runtime_branch = true;
+            for child in syntax.children(expr) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        collect_modifier_block_outcomes(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => {
+                        collect_modifier_else_outcomes(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::SwitchExpr => {
+            *has_runtime_branch = true;
+            for child in syntax.children(expr) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    collect_modifier_block_outcomes(file, child, out, has_runtime_branch, group_roots);
+                }
+            }
+        }
+        NodeKind::SequenceExpr => {
+            let parts: Vec<usize> = syntax.children(expr).into_iter().collect();
+            if let Some(pos) = parts.iter().position(|&part| syntax.kind(part) == NodeKind::TernaryExpr)
+                && let Some(then_expr) = syntax.children(parts[pos]).first()
+                && let Some(&else_expr) = parts.get(pos + 1)
+            {
+                *has_runtime_branch = true;
+                collect_expr_conditional_outcomes(file, then_expr, out, has_runtime_branch, group_roots);
+                collect_expr_conditional_outcomes(file, else_expr, out, has_runtime_branch, group_roots);
+                return;
+            }
+            out.push(expr);
+        }
+        _ => out.push(expr),
+    }
+}
+
+fn collect_modifier_returns(
+    file: &SourceFile,
+    stmt: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let syntax = &file.syntax;
+    match syntax.kind(stmt) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(stmt).first() {
+                collect_expr_conditional_outcomes(file, expr, out, has_runtime_branch, group_roots);
+            }
+        }
+        NodeKind::IfExpr => {
+            let runtime = availability_conditions(file, stmt).is_none();
+            let before = out.len();
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                        }
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => {
+                        collect_modifier_returns(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+            if runtime && out.len() > before {
+                *has_runtime_branch = true;
+            }
+        }
+        NodeKind::ElseClause => {
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                        }
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => {
+                        collect_modifier_returns(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::GuardStmt => {
+            let runtime = availability_conditions(file, stmt).is_none();
+            let before = out.len();
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                        }
+                    }
+                    NodeKind::ElseClause => {
+                        collect_modifier_returns(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+            if runtime && out.len() > before {
+                *has_runtime_branch = true;
+            }
+        }
+        NodeKind::SwitchExpr => {
+            let before = out.len();
+            for child in syntax.children(stmt) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    for inner in block_statements(file, child) {
+                        collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                    }
+                }
+            }
+            if out.len() > before {
+                *has_runtime_branch = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_modifier_else_outcomes(
+    file: &SourceFile,
+    node: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let syntax = &file.syntax;
+    match syntax.kind(node) {
+        NodeKind::ElseClause => {
+            for child in syntax.children(node) {
+                collect_modifier_else_outcomes(file, child, out, has_runtime_branch, group_roots);
+            }
+        }
+        NodeKind::CodeBlock => collect_modifier_block_outcomes(file, node, out, has_runtime_branch, group_roots),
+        NodeKind::IfExpr => collect_expr_conditional_outcomes(file, node, out, has_runtime_branch, group_roots),
+        _ => {}
+    }
+}
+
+fn collect_modifier_block_outcomes(
+    file: &SourceFile,
+    block: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let syntax = &file.syntax;
+    let statements: Vec<usize> = block_statements(file, block).collect();
+    let Some((&last, rest)) = statements.split_last() else { return };
+    for &stmt in rest {
+        collect_modifier_returns(file, stmt, out, has_runtime_branch, group_roots);
+    }
+    match syntax.kind(last) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(last).first() {
+                collect_expr_conditional_outcomes(file, expr, out, has_runtime_branch, group_roots);
+            }
+        }
+        NodeKind::FunctionCallExpr | NodeKind::IfExpr | NodeKind::SwitchExpr | NodeKind::SequenceExpr => {
+            collect_expr_conditional_outcomes(file, last, out, has_runtime_branch, group_roots);
+        }
+        NodeKind::GuardStmt => {
+            collect_modifier_returns(file, last, out, has_runtime_branch, group_roots);
+        }
+        _ => out.push(last),
+    }
+}
+
+pub(super) struct SwiftUiConditionalModifierExtension;
+
+impl Norm for SwiftUiConditionalModifierExtension {
+    norm_meta! {
+        id: "swiftui-conditional-modifier-extension",
+        group: Safety,
+        description: "Avoid `extension View` methods that branch with `if` between `self` and a transformed view. Switching branches changes SwiftUI's structural view identity and resets child `@State` and animations",
+        references: &[
+            "https://developer.apple.com/videos/play/wwdc2021/10022/",
+            "https://developer.apple.com/documentation/swiftui/view",
+        ],
+        source: Community,
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("extension") || !file.text.contains("View") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let mut decl_index: Option<DeclIndex<'_>> = None;
+        for ext_node in syntax.of_kind(NodeKind::Decl(DeclKind::Extension)) {
+            let Some(view_root) = extension_view_root(file, ext_node) else { continue };
+            let Some(ext_decl) = decl_at_node(file, ext_node) else { continue };
+            let index = decl_index.get_or_insert_with(|| DeclIndex::new(file));
+            for &child_decl in &file.decls[ext_decl].children {
+                let decl = &file.decls[child_decl];
+                if decl.kind != SourceDeclKind::Func || decl.context != Context::TypeBody || decl.is_static() {
+                    continue;
+                }
+                let Some(func_node) = index.syntax_node(child_decl) else { continue };
+                if !view_or_erased_returned(file, decl, func_node) {
+                    continue;
+                }
+                let Some(body) =
+                    syntax.children(func_node).into_iter().rev().find(|&part| syntax.kind(part) == NodeKind::CodeBlock)
+                else {
+                    continue;
+                };
+                let mut outcomes = Vec::new();
+                let mut has_runtime_branch = false;
+                let mut group_roots = Vec::new();
+                collect_modifier_block_outcomes(file, body, &mut outcomes, &mut has_runtime_branch, &mut group_roots);
+                if !has_runtime_branch || outcomes.len() < 2 {
+                    continue;
+                }
+                let mut plain_self = 0usize;
+                let mut transformed_self = 0usize;
+                for outcome in outcomes {
+                    match classify_modifier_outcome(file, outcome) {
+                        ModifierOutcome::PlainSelf => plain_self += 1,
+                        ModifierOutcome::TransformedSelf => transformed_self += 1,
+                        ModifierOutcome::Other => {}
+                    }
+                }
+                if transformed_self >= 1 && (plain_self >= 1 || transformed_self >= 2) {
+                    let token = &file.tokens[decl.name_token.unwrap_or(decl.keyword)];
+                    reporter.report(
+                        token.start(),
+                        token.end(),
+                        "Avoid conditionally applying modifiers in a `View` extension; branching between `self` and a modified view changes structural identity and resets child `@State` and animations. Prefer passing the condition to an inert modifier parameter instead.",
+                    );
+                    reporter.unless(Query::Global(view_root.to_string()));
+                    for group_root in group_roots {
+                        if group_root != view_root {
+                            reporter.unless(Query::Global(group_root.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nextension View {\n  func dimmed(_ isDimmed: Bool) -> some View {\n    self.opacity(isDimmed ? 0.5 : 1)\n  }\n}",
+                "import SwiftUI\n\nextension View {\n  @ViewBuilder\n  func adaptedPadding() -> some View {\n    if #available(iOS 17, *) {\n      self.padding()\n    } else {\n      self\n    }\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nextension View {\n  @ViewBuilder\n  func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {\n       ^^^^\n    if condition {\n      transform(self)\n    } else {\n      self\n    }\n  }\n}",
+                "import SwiftUI\n\nextension View {\n  func applyIf<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> AnyView {\n       ^^^^^^^\n    if condition {\n      return AnyView(transform(self))\n    } else {\n      return AnyView(self)\n    }\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn unwrap_optional_or_grouped_type(file: &SourceFile, mut ty: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    loop {
+        match syntax.kind(ty) {
+            NodeKind::FunctionType => return Some(ty),
+            NodeKind::AttributedType => {
+                ty = syntax.children(ty).into_iter().rev().find(|&child| syntax.kind(child) != NodeKind::Attribute)?;
+            }
+            NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
+                ty = syntax.children(ty).first()?;
+            }
+            NodeKind::TupleType => {
+                let [element] = syntax.children(ty).exact()?;
+                if syntax.kind(element) != NodeKind::TupleTypeElement {
+                    return None;
+                }
+                let [inner] = syntax.children(element).exact()?;
+                ty = inner;
+            }
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                let mut generic_clause = None;
+                for child in syntax.children(ty) {
+                    if syntax.kind(child) == NodeKind::GenericArgumentClause {
+                        generic_clause = Some(child);
+                    }
+                }
+                let clause = generic_clause?;
+                let prefix_tokens: Vec<&str> = file
+                    .code_of(ty)
+                    .iter()
+                    .copied()
+                    .take_while(|&token| file.code_text(token) != "<")
+                    .map(|token| unquoted(file.code_text(token)))
+                    .collect();
+                if !matches!(prefix_tokens[..], ["Optional"] | ["Swift", ".", "Optional"]) {
+                    return None;
+                }
+                let [inner] = syntax.children(clause).exact()?;
+                ty = inner;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn is_void_or_never_type(file: &SourceFile, mut ty: usize) -> bool {
+    let syntax = &file.syntax;
+    loop {
+        match syntax.kind(ty) {
+            NodeKind::AttributedType => {
+                let Some(inner) =
+                    syntax.children(ty).into_iter().rev().find(|&child| syntax.kind(child) != NodeKind::Attribute)
+                else {
+                    return false;
+                };
+                ty = inner;
+            }
+            NodeKind::TupleType => {
+                let children = syntax.children(ty);
+                if children.is_empty() {
+                    return true;
+                }
+                if let Some([element]) = children.exact()
+                    && syntax.kind(element) == NodeKind::TupleTypeElement
+                    && let Some([inner]) = syntax.children(element).exact()
+                {
+                    ty = inner;
+                    continue;
+                }
+                return false;
+            }
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                let tokens: Vec<&str> =
+                    file.code_of(ty).iter().copied().map(|token| unquoted(file.code_text(token))).collect();
+                return matches!(tokens[..], ["Void"] | ["Swift", ".", "Void"] | ["Never"] | ["Swift", ".", "Never"]);
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn is_zero_arg_returning_sync_closure_type(file: &SourceFile, ty: usize) -> bool {
+    let Some(fn_ty) = unwrap_optional_or_grouped_type(file, ty) else { return false };
+    let syntax = &file.syntax;
+    let children = syntax.children(fn_ty);
+    let (Some(params), Some(ret)) = (children.first(), children.last()) else { return false };
+    if params == ret || syntax.kind(params) != NodeKind::TupleType || !syntax.children(params).is_empty() {
+        return false;
+    }
+    if children.iter().any(|child| matches!(syntax.kind(child), NodeKind::EffectSpecifiers | NodeKind::ThrowsClause)) {
+        return false;
+    }
+    let between_start = syntax.nodes[params].end as usize;
+    let between_end = syntax.nodes[ret].start as usize;
+    if super::nodes::code_in(file, between_start, between_end)
+        .into_iter()
+        .any(|token| matches!(file.token_text(token), "async" | "throws" | "rethrows"))
+    {
+        return false;
+    }
+    !is_void_or_never_type(file, ret)
+}
+
+pub(super) struct SwiftUiStoredViewClosure;
+
+impl Norm for SwiftUiStoredViewClosure {
+    norm_meta! {
+        id: "swiftui-stored-view-closure",
+        group: Lint,
+        description: "Evaluate zero-argument view-building closures in the initializer and store the resulting view instead of storing the closure on a SwiftUI `View`",
+        references: &[
+            "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
+            "https://developer.apple.com/documentation/swiftui/viewbuilder",
+        ],
+        source: Community,
+        on_by_default: false,
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("->") || !file.text.contains("View") {
+            return Ok(());
+        }
+        let mut index = DeclIndex::new(file);
+        let mut ext_view_roots: HashMap<String, &'static str> = HashMap::new();
+        for (decl_idx, decl) in file.decls.iter().enumerate() {
+            if decl.kind != SourceDeclKind::Extension {
+                continue;
+            }
+            if let Some(ext_node) = index.syntax_node(decl_idx)
+                && let Some(root) = view_conformance(file, ext_node)
+            {
+                let name = super::qualified_name(file, decl_idx);
+                if !name.is_empty() {
+                    ext_view_roots.entry(name).or_insert(root);
+                }
+            }
+        }
+        for decl in &file.decls {
+            if decl.context != Context::TypeBody || !decl.is_stored_instance_property() {
+                continue;
+            }
+            let Some(owner) = decl.parent else { continue };
+            if !matches!(
+                file.decls[owner].kind,
+                SourceDeclKind::Struct | SourceDeclKind::Class | SourceDeclKind::Enum | SourceDeclKind::Actor
+            ) {
+                continue;
+            }
+            let view_root = index.owner_view_root(file, owner).or_else(|| {
+                let owner_name = super::qualified_name(file, owner);
+                ext_view_roots.get(owner_name.as_str()).copied()
+            });
+            let Some(view_root) = view_root else { continue };
+            for bound in file.bound_of(decl) {
+                let Some(annotation) = bound.annotation else { continue };
+                if !is_zero_arg_returning_sync_closure_type(file, annotation) {
+                    continue;
+                }
+                let token = &file.tokens[bound.token];
+                reporter.report(
+                    token.start(),
+                    token.end(),
+                    "Evaluate this view-building closure in the initializer and store the resulting view instead of storing the closure on a `View`.",
+                );
+                reporter.unless(Query::Global(view_root.to_string()));
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nstruct Card<Content: View>: View {\n  let content: Content\n  init(@ViewBuilder content: () -> Content) {\n    self.content = content()\n  }\n  var body: some View { content }\n}",
+                "import SwiftUI\n\nstruct ActionRow<Row: View>: View {\n  let onTap: () -> Void\n  let row: (Item) -> Row\n  var body: some View { EmptyView() }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nstruct Card<Content: View>: View {\n  @ViewBuilder let content: () -> Content\n                   ^^^^^^^\n  var body: some View { content() }\n}",
+                "import SwiftUI\n\nstruct HeaderCard<Header: View>: View {\n  let header: (() -> Header)?\n      ^^^^^^\n  var body: some View { header?() }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
 #[cfg(test)]
 #[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
 #[expect(clippy::disallowed_methods, reason = "tests assert on the text of messages and sources")]
@@ -9047,5 +9864,254 @@ extension Row {
         assert!(ranges(UnstableIdentifiableId, &[item, "protocol Identifiable {}\n"]).is_empty());
         assert!(ranges(UnstableIdentifiableId, &[item, "struct UUID {}\n"]).is_empty());
         assert_eq!(ranges(UnstableIdentifiableId, &[item, "struct Unrelated {}\n"]), ["UUID()"]);
+    }
+
+    #[test]
+    fn forEachComputedData_WithInlineTransformations_ReportsDataArgument() {
+        let cases = [
+            ("items.filter { $0.isActive }", "items.filter { $0.isActive }"),
+            ("items.sorted { $0.name < $1.name }", "items.sorted { $0.name < $1.name }"),
+            ("items.sorted(by: { $0.name < $1.name })", "items.sorted(by: { $0.name < $1.name })"),
+            ("items.sorted(using: KeyPathComparator(\\.name))", "items.sorted(using: KeyPathComparator(\\.name))"),
+            ("items.map { $0.name }", "items.map { $0.name }"),
+            ("items.compactMap { $0.isActive ? $0 : nil }", "items.compactMap { $0.isActive ? $0 : nil }"),
+            ("items.flatMap { $0.children }", "items.flatMap { $0.children }"),
+            ("items.reduce(into: []) { $0.append($1) }", "items.reduce(into: []) { $0.append($1) }"),
+            ("items.shuffled()", "items.shuffled()"),
+            ("items.lazy.filter { $0.isActive }", "items.lazy.filter { $0.isActive }"),
+            ("Array(items.enumerated())", "Array(items.enumerated())"),
+            ("Array(items.reversed())", "Array(items.reversed())"),
+            ("Array(dict.values)", "Array(dict.values)"),
+            ("Array(dict.keys)", "Array(dict.keys)"),
+            (
+                "Array(Dictionary(grouping: items, by: \\.group).keys)",
+                "Array(Dictionary(grouping: items, by: \\.group).keys)",
+            ),
+            ("items.filter(\\.isActive).sorted(by: <)", "items.filter(\\.isActive).sorted(by: <)"),
+            ("(items.filter { $0.isActive })", "(items.filter { $0.isActive })"),
+        ];
+        for (expr, expected) in cases {
+            let source = format!(
+                "import SwiftUI\nstruct Rows: View {{\n  let items: [Item]\n  var body: some View {{\n    ForEach({expr}, id: \\.id) {{ item in Text(item.name) }}\n  }}\n}}\n"
+            );
+            assert_eq!(ranges(ForEachComputedData, &[&source]), [expected], "{expr}");
+        }
+        let qualified = "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    SwiftUI.ForEach(items.filter { $0.ok }) { Text($0.name) }\n  }\n}\n";
+        assert_eq!(ranges(ForEachComputedData, &[qualified]), ["items.filter { $0.ok }"]);
+    }
+
+    #[test]
+    fn forEachComputedData_WithExpensiveComputedProperty_ReportsPropertyReference() {
+        let cases = [
+            ("var filteredItems: [Item] { items.filter { $0.isActive } }", "filteredItems", "filteredItems"),
+            (
+                "var sortedItems: [Item] { get { items.sorted { $0.name < $1.name } } }",
+                "self.sortedItems",
+                "self.sortedItems",
+            ),
+            ("var mappedItems: [String] { items.map(\\.name) }", "mappedItems", "mappedItems"),
+            (
+                "var loopedItems: [Item] {\n    var out: [Item] = []\n    for item in items where item.isActive { out.append(item) }\n    return out\n  }",
+                "loopedItems",
+                "loopedItems",
+            ),
+            (
+                "var groupedKeys: [String] { Array(Dictionary(grouping: items, by: \\.group).keys) }",
+                "groupedKeys",
+                "groupedKeys",
+            ),
+            ("var enumeratedItems: [(Int, Item)] { Array(items.enumerated()) }", "enumeratedItems", "enumeratedItems"),
+        ];
+        for (prop, arg, expected) in cases {
+            let source = format!(
+                "import SwiftUI\nstruct Rows: View {{\n  let items: [Item]\n  {prop}\n  var body: some View {{\n    ForEach({arg}, id: \\.id) {{ Text($0.name) }}\n  }}\n}}\n"
+            );
+            assert_eq!(ranges(ForEachComputedData, &[&source]), [expected], "{prop}");
+        }
+        let in_extension = "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    ForEach(activeItems) { Text($0.name) }\n  }\n}\nextension Rows {\n  var activeItems: [Item] { items.filter { $0.isActive } }\n}\n";
+        assert_eq!(ranges(ForEachComputedData, &[in_extension]), ["activeItems"]);
+    }
+
+    #[test]
+    fn forEachComputedData_WithLightweightOrSafeSources_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  @Binding var items: [Item]\n  var body: some View { ForEach($items) { $item in Text(item.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let model: Model\n  var items: [Item] { model.items }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let _items: [Item]\n  var items: [Item] { _items }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let a: [Item]\n  let b: [Item]\n  let flag: Bool\n  var items: [Item] { flag ? a : b }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.reversed()) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.lazy.map { $0 }) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.indices, id: \\.self) { Text(items[$0].name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.prefix(5)) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View { ForEach(0..<10, id: \\.self) { Text(\"\\($0)\") } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var filteredItems: [Item] { items.filter { $0.isActive } }\n  var body: some View {\n    let filteredItems = items\n    return ForEach(filteredItems) { Text($0.name) }\n  }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    ForEach(subviews: content) { subview in subview }\n  }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(ForEachComputedData, &[source]).is_empty(), "{source}");
+        }
+        let inline = "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.filter { $0.ok }) { Text($0.name) } }\n}\n";
+        assert!(settled(ForEachComputedData, &[inline, "struct ForEach<T> {}\n"])[0].is_empty());
+        assert_eq!(settled(ForEachComputedData, &[inline, "struct Unrelated {}\n"])[0].len(), 1);
+    }
+
+    #[test]
+    fn swiftUiConditionalModifierExtension_WithBranchingModifiers_ReportsMethodName() {
+        let cases = [
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {\n    if condition {\n      transform(self)\n    } else {\n      self\n    }\n  }\n}\n",
+                "`if`",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func ifLet<T, Content: View>(_ value: T?, transform: (Self, T) -> Content) -> some View {\n    if let value {\n      transform(self, value)\n    } else {\n      self\n    }\n  }\n}\n",
+                "ifLet",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func ifElse<T: View, F: View>(_ cond: Bool, if t: (Self) -> T, else f: (Self) -> F) -> some View {\n    if cond { t(self) } else { f(self) }\n  }\n}\n",
+                "ifElse",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func applyIf<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    if cond {\n      return AnyView(transform(self))\n    } else {\n      return AnyView(self)\n    }\n  }\n}\n",
+                "applyIf",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func earlyReturn<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    if cond { return AnyView(transform(self)) }\n    return AnyView(self)\n  }\n}\n",
+                "earlyReturn",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func guardReturn<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    guard cond else { return AnyView(self) }\n    return AnyView(transform(self))\n  }\n}\n",
+                "guardReturn",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func highlighted(_ isHighlighted: Bool) -> some View {\n    if isHighlighted {\n      self.bold()\n    } else {\n      self\n    }\n  }\n}\n",
+                "highlighted",
+            ),
+            (
+                "import SwiftUI\nextension SwiftUI.View {\n  func ternaryIf<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    cond ? AnyView(transform(self)) : AnyView(self)\n  }\n}\n",
+                "ternaryIf",
+            ),
+            (
+                "import SwiftUI\nextension View where Self: Equatable {\n  @ViewBuilder\n  func when(_ cond: Bool, transform: (Self) -> some View) -> some View {\n    if cond { transform(self) } else { self }\n  }\n}\n",
+                "when",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func mixedAvail(_ cond: Bool) -> some View {\n    if #available(iOS 17, *), cond {\n      self.padding()\n    } else {\n      self\n    }\n  }\n}\n",
+                "mixedAvail",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func groupedIf<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> some View {\n    Group {\n      if cond { transform(self) } else { self }\n    }\n  }\n}\n",
+                "groupedIf",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func switched(_ style: Int) -> some View {\n    switch style {\n    case 1: self.bold()\n    default: self\n    }\n  }\n}\n",
+                "switched",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(SwiftUiConditionalModifierExtension, &[source]), [expected], "{source}");
+        }
+    }
+
+    #[test]
+    fn swiftUiConditionalModifierExtension_WithExcludedPatterns_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func adapted() -> some View {\n    if #available(iOS 17, *) { self.padding() } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func legacyAdapted() -> some View {\n    if #unavailable(iOS 17) { self.padding() } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func compileTime() -> some View {\n    #if DEBUG\n    self.border(.red)\n    #else\n    self\n    #endif\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  func dimmed(_ flag: Bool) -> some View {\n    self.opacity(flag ? 0.5 : 1.0)\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func showOnlyIf(_ flag: Bool) -> some View {\n    if flag { self } else { EmptyView() }\n  }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  let flag: Bool\n  var body: some View {\n    if flag { Text(\"A\") } else { Text(\"B\") }\n  }\n}\n",
+            "import SwiftUI\nextension MyType {\n  func `if`(_ cond: Bool, transform: (Self) -> Self) -> Self {\n    if cond { transform(self) } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension Other.View {\n  @ViewBuilder\n  func `if`<T: View>(_ cond: Bool, transform: (Self) -> T) -> some View {\n    if cond { transform(self) } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  func check(_ cond: Bool) -> Bool {\n    if cond { return true } else { return false }\n  }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(SwiftUiConditionalModifierExtension, &[source]).is_empty(), "{source}");
+        }
+        let ext = "import SwiftUI\nextension View {\n  @ViewBuilder\n  func `if`<T: View>(_ cond: Bool, transform: (Self) -> T) -> some View {\n    if cond { transform(self) } else { self }\n  }\n}\n";
+        assert!(settled(SwiftUiConditionalModifierExtension, &[ext, "protocol View {}\n"])[0].is_empty());
+        assert_eq!(settled(SwiftUiConditionalModifierExtension, &[ext, "struct Unrelated {}\n"])[0].len(), 1);
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_IsOffByDefaultAndNotPending() {
+        assert!(!SwiftUiStoredViewClosure.on_by_default());
+        assert!(!SwiftUiStoredViewClosure.pending());
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_WithZeroArgReturningClosuresOnView_ReportsPropertyName() {
+        let cases = [
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  @ViewBuilder let content: () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: @ViewBuilder () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: (() -> Content)?\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: (() -> Content)!\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: Optional<() -> Content>\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: Swift.Optional<() -> Content>\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: @MainActor () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card: SwiftUI.View {\n  var content: () -> any View\n  var body: some View { EmptyView() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let header, footer: () -> Content\n  var body: some View { VStack { header(); footer() } }\n}\n",
+                vec!["header", "footer"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View> {\n  let content: () -> Content\n}\nextension Card: View {\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: (@ViewBuilder () -> Content)?\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(SwiftUiStoredViewClosure, &[source]), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_WithExcludedClosuresAndTypes_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nstruct Card: View {\n  let onTap: () -> Void\n  let action: () -> ()\n  let swiftVoid: () -> Swift.Void\n  let optionalAction: (() -> Void)?\n  let fatal: () -> Never\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card<Row: View>: View {\n  let row: (Item) -> Row\n  let keyed: (Int, String) -> Row\n  let unitParam: (()) -> Row\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  let fetch: () async -> String\n  let parse: () throws -> Int\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  var computed: () -> Text { { Text(\"hi\") } }\n  static let staticBuilder: () -> Text = { Text(\"hi\") }\n  var body: some View { computed() }\n}\n",
+            "import SwiftUI\nstruct NotAView<Content> {\n  let content: () -> Content\n}\n",
+            "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: Content\n  init(@ViewBuilder content: () -> Content) { self.content = content() }\n  var body: some View { content }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(SwiftUiStoredViewClosure, &[source]).is_empty(), "{source}");
+        }
+        let card = "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: () -> Content\n  var body: some View { content() }\n}\n";
+        assert!(settled(SwiftUiStoredViewClosure, &[card, "protocol View {}\n"])[0].is_empty());
+        assert_eq!(settled(SwiftUiStoredViewClosure, &[card, "struct Unrelated {}\n"])[0].len(), 1);
     }
 }
