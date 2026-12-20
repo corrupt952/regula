@@ -9,13 +9,128 @@ use std::path::{Path, PathBuf};
 type Names = KeyMap<Vec<Declared>>;
 type Found = Vec<(u64, Declared)>;
 pub(crate) type MemberTypeRequest = (Box<str>, Box<str>);
-type MemberTypeResults = HashMap<MemberTypeRequest, Option<Box<str>>>;
 
-#[derive(Default)]
-struct MemberTypes {
-    wanted: Vec<MemberTypeRequest>,
-    results: MemberTypeResults,
-    available: Option<std::sync::Arc<KeyMap<Vec<Module>>>>,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MemberEntry {
+    scope_key: u64,
+    member_key: u64,
+    module: u16,
+    owner_module: u16,
+    ty: u32,
+}
+
+struct MemberIndex {
+    entries: Vec<MemberEntry>,
+    type_buf: String,
+    type_spans: Vec<(u32, u32)>,
+    modules: Vec<u64>,
+    available_modules: KeySet,
+    module_names: HashSet<String>,
+    aliases: Vec<MemberAlias>,
+    aliases_by_module_key: HashMap<(u64, u64), usize>,
+    aliases_by_name: HashMap<Box<str>, Option<usize>>,
+}
+
+impl MemberIndex {
+    fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            type_buf: String::new(),
+            type_spans: Vec::new(),
+            modules: Vec::new(),
+            available_modules: KeySet::default(),
+            module_names: HashSet::new(),
+            aliases: Vec::new(),
+            aliases_by_module_key: HashMap::new(),
+            aliases_by_name: HashMap::new(),
+        }
+    }
+
+    fn type_str(&self, id: u32) -> &str {
+        let (start, end) = self.type_spans[id as usize];
+        &self.type_buf[start as usize..end as usize]
+    }
+
+    fn lookup(&self, owner: &str, member: &str) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let member_key = name_key(member);
+        let module_and_type =
+            owner.split_once('.').filter(|(module, _)| self.available_modules.contains(&fold(FNV_OFFSET, module)));
+        let mut first: Option<String> = None;
+        let mut saw_any = false;
+        let mut check = |entry: &MemberEntry| -> bool {
+            let module = self.modules[entry.module as usize];
+            let resolved = self.resolve_type(self.type_str(entry.ty), module, 0);
+            if !saw_any {
+                saw_any = true;
+                first = resolved;
+                first.is_some()
+            } else {
+                resolved == first
+            }
+        };
+        let mut scan_key = |scope_key: u64, filter: Option<(bool, u64)>| -> bool {
+            let start =
+                self.entries.partition_point(|entry| (entry.scope_key, entry.member_key) < (scope_key, member_key));
+            for entry in &self.entries[start..] {
+                if entry.scope_key != scope_key || entry.member_key != member_key {
+                    break;
+                }
+                if let Some((by_file_module, wanted_module)) = filter {
+                    let matched = if by_file_module {
+                        self.modules[entry.module as usize] == wanted_module
+                    } else {
+                        self.modules[entry.owner_module as usize] == wanted_module
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                if !check(entry) {
+                    return false;
+                }
+            }
+            true
+        };
+        if let Some((module, tail)) = module_and_type {
+            let owner_module = fold(FNV_OFFSET, module);
+            if !scan_key(qualified_key(owner), Some((true, owner_module))) {
+                return None;
+            }
+            if !scan_key(qualified_key(tail), Some((false, owner_module))) {
+                return None;
+            }
+        } else if !scan_key(qualified_key(owner), None) {
+            return None;
+        }
+        first
+    }
+
+    fn resolve_type(&self, written: &str, module: u64, depth: usize) -> Option<String> {
+        let written = written.trim();
+        if depth < 16
+            && let Some((alias_module, alias_name)) = alias_path(written, module, &self.module_names)
+            && let Some(&index) =
+                self.aliases_by_module_key.get(&(alias_module, qualified_key(alias_name))).or_else(|| {
+                    if alias_name.as_bytes().contains(&b'.') {
+                        return None;
+                    }
+                    self.aliases_by_name.get(alias_name).and_then(Option::as_ref)
+                })
+        {
+            let alias = &self.aliases[index];
+            return self.resolve_type(&alias.target, alias.module, depth + 1);
+        }
+        // Foundation exposes NSTimeInterval from its Objective-C headers as a Swift Double alias.
+        if matches!(written, "Foundation::TimeInterval" | "Foundation.TimeInterval")
+            || written == "TimeInterval" && module == fold(FNV_OFFSET, "Foundation")
+        {
+            return Some("Double".to_string());
+        }
+        normalize_type(written, &self.module_names)
+    }
 }
 
 #[derive(Default)]
@@ -182,27 +297,22 @@ impl Lookup {
         Read { keys, open: open(&walk.declared), signatures, initializers }
     }
 
-    fn member_types(
-        self,
-        chosen: &[Chosen],
-        available: &KeyMap<Vec<Module>>,
-        imports: &[u64],
-        wanted: &MemberWanted,
-    ) -> MemberTypeResults {
-        if chosen.is_empty() || wanted.is_empty() {
-            return HashMap::new();
+    fn member_index(self, chosen: &[Chosen], available: &KeyMap<Vec<Module>>, imports: &[u64]) -> MemberIndex {
+        if chosen.is_empty() {
+            return MemberIndex::empty();
         }
+        let known_modules: KeySet =
+            available.keys().copied().chain(IMPLICIT.iter().map(|module| fold(FNV_OFFSET, module))).collect();
         let mut walk = Walk::default();
-        let mut facts = Vec::new();
-        let mut aliases = Vec::new();
+        let mut parts = Vec::new();
         let roots = roots_of(available, imports);
         let mut pending: Vec<(u64, Family)> =
             chosen.iter().flat_map(|one| roots.iter().map(move |&root| (root, one.family))).collect();
         while !pending.is_empty() {
-            self.walk_member_from(&mut walk, available, &pending, wanted, &mut facts, &mut aliases);
+            self.walk_member_from(&mut walk, available, &pending, &known_modules, &mut parts);
             pending = overlays(&mut walk, available);
         }
-        resolve_member_types(&facts, &aliases, wanted, available)
+        build_member_index(parts, available)
     }
 
     fn walk_member_from(
@@ -210,9 +320,8 @@ impl Lookup {
         walk: &mut Walk,
         available: &KeyMap<Vec<Module>>,
         roots: &[(u64, Family)],
-        wanted: &MemberWanted,
-        facts: &mut Vec<MemberFact>,
-        aliases: &mut Vec<MemberAlias>,
+        known_modules: &KeySet,
+        parts: &mut Vec<MemberScanned>,
     ) {
         let mut frontier: Vec<&Module> = Vec::new();
         for &(root, family) in roots {
@@ -224,22 +333,23 @@ impl Lookup {
         }
         while !frontier.is_empty() {
             let mut next = Vec::new();
-            for part in self.scan_member_modules(&frontier, wanted) {
-                facts.extend(part.facts);
-                aliases.extend(part.aliases);
-                for (export, family) in part.exports {
+            for mut part in self.scan_member_modules(&frontier, known_modules) {
+                for (export, family) in part.exports.drain(..) {
                     if walk.seen.insert((export, family as u8))
                         && let Some(modules) = available.get(&export)
                     {
                         next.extend(modules.iter().filter(|module| module.family == family));
                     }
                 }
+                if !part.facts.is_empty() || !part.aliases.is_empty() {
+                    parts.push(part);
+                }
             }
             frontier = next;
         }
     }
 
-    fn scan_member_modules(self, modules: &[&Module], wanted: &MemberWanted) -> Vec<MemberScanned> {
+    fn scan_member_modules(self, modules: &[&Module], known_modules: &KeySet) -> Vec<MemberScanned> {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let scan_next = || {
             let mut part = MemberScanned::default();
@@ -250,7 +360,7 @@ impl Lookup {
                     let Ok(file) = std::fs::File::open(&path) else { continue };
                     scan_members(
                         std::io::BufReader::with_capacity(1 << 16, file),
-                        wanted,
+                        known_modules,
                         module_key,
                         module.family,
                         &mut part,
@@ -476,59 +586,12 @@ impl Default for Extras<'_> {
     }
 }
 
-#[derive(Clone)]
-struct MemberRequest {
-    owner: Box<str>,
-    member: Box<str>,
-    owner_key: u64,
-    owner_tail_key: u64,
-    owner_module: Option<u64>,
+struct RawMemberFact {
+    scope_key: u64,
     member_key: u64,
-}
-
-#[derive(Clone, Default)]
-struct MemberWanted {
-    requests: Vec<MemberRequest>,
-    by_member: KeyMap<Vec<usize>>,
-    modules: HashSet<u64>,
-}
-
-impl MemberWanted {
-    fn of(entries: Vec<MemberTypeRequest>, available: &KeyMap<Vec<Module>>) -> Self {
-        let mut requests = Vec::new();
-        for (owner, member) in entries {
-            let module_and_type =
-                owner.split_once('.').filter(|(module, _)| available.contains_key(&fold(FNV_OFFSET, module)));
-            let owner_module = module_and_type.map(|(module, _)| fold(FNV_OFFSET, module));
-            let owner_tail = module_and_type.map_or(owner.as_ref(), |(_, tail)| tail);
-            requests.push(MemberRequest {
-                owner_key: qualified_key(&owner),
-                owner_tail_key: qualified_key(owner_tail),
-                owner_module,
-                member_key: name_key(&member),
-                owner,
-                member,
-            });
-        }
-        requests.sort_unstable_by(|left, right| (&left.owner, &left.member).cmp(&(&right.owner, &right.member)));
-        requests.dedup_by(|left, right| left.owner == right.owner && left.member == right.member);
-        let mut by_member: KeyMap<Vec<usize>> = KeyMap::default();
-        for (at, request) in requests.iter().enumerate() {
-            by_member.entry(request.member_key).or_default().push(at);
-        }
-        let modules = available.keys().copied().chain(IMPLICIT.iter().map(|module| fold(FNV_OFFSET, module))).collect();
-        Self { requests, by_member, modules }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.requests.is_empty()
-    }
-}
-
-struct MemberFact {
-    request: usize,
     module: u64,
-    ty: Box<str>,
+    owner_module: u64,
+    ty: u32,
 }
 
 struct MemberAlias {
@@ -630,7 +693,7 @@ pub(crate) struct Facts {
     c_structs: std::sync::Mutex<HashMap<Vec<u64>, CStructs>>,
     c_modules: std::sync::OnceLock<Vec<u64>>,
     c_caches: std::sync::OnceLock<Vec<CCache>>,
-    member_types: std::sync::OnceLock<std::sync::Mutex<MemberTypes>>,
+    member_types: std::sync::OnceLock<MemberIndex>,
 }
 
 impl Facts {
@@ -879,50 +942,26 @@ impl Facts {
         let _ = self.closures.set(Wanted::of(names));
     }
 
-    pub(crate) fn want_member_types(&self, members: Vec<MemberTypeRequest>) {
-        if members.is_empty() {
-            return;
-        }
-        let mut types = self
-            .member_types
-            .get_or_init(std::sync::Mutex::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let MemberTypes { wanted, results, .. } = &mut *types;
-        wanted.extend(members.into_iter().filter(|member| !results.contains_key(member)));
-    }
+    pub(crate) fn want_member_types(&self, _members: Vec<MemberTypeRequest>) {}
 
     pub(crate) fn member_type(&self, owner: &str, member: &str) -> Option<String> {
         let lookup = self.effective()?;
-        let mut types = self
-            .member_types
-            .get_or_init(std::sync::Mutex::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (owner.into(), member.into());
-        if let Some(found) = types.results.get(&key) {
-            return found.as_deref().map(str::to_string);
-        }
-        let imports = self.imports.get().map_or(&[][..], Vec::as_slice);
-        let listing = self.listed(lookup, imports);
-        if listing.chosen.is_empty() {
-            return None;
-        }
-        let mut entries = std::mem::take(&mut types.wanted);
-        entries.retain(|member| !types.results.contains_key(member));
-        entries.push(key.clone());
-        let available = types.available.get_or_insert_with(|| {
-            self.available
+        let index = self.member_types.get_or_init(|| {
+            let imports = self.imports.get().map_or(&[][..], Vec::as_slice);
+            let listing = self.listed(lookup, imports);
+            if listing.chosen.is_empty() {
+                return MemberIndex::empty();
+            }
+            let available = self
+                .available
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .map(std::sync::Arc::clone)
-                .unwrap_or_else(|| std::sync::Arc::new(modules(&listing.chosen, lookup.jobs)))
+                .unwrap_or_else(|| std::sync::Arc::new(modules(&listing.chosen, lookup.jobs)));
+            lookup.member_index(&listing.chosen, &available, imports)
         });
-        let wanted = MemberWanted::of(entries, available);
-        let found = lookup.member_types(&listing.chosen, available, imports, &wanted);
-        types.results.extend(found);
-        types.results.get(&key).and_then(|ty| ty.as_deref()).map(str::to_string)
+        index.lookup(owner, member)
     }
 
     pub(crate) fn declares(&self, name: u64) -> bool {
@@ -962,6 +1001,21 @@ impl Facts {
     }
 
     pub(crate) fn kinds_of(&self, name: u64) -> u8 {
+        if self.ready.get().is_none()
+            && self.objc.get().is_none()
+            && let Some(lookup) = self.effective()
+            && lookup.jobs >= 2
+        {
+            let imports = self.imports.get().map_or(&[][..], Vec::as_slice);
+            let _ = self.listed(lookup, imports);
+            std::thread::scope(|scope| {
+                let objc = scope.spawn(|| {
+                    let _ = self.objc();
+                });
+                let _ = self.keys();
+                crate::threads::joined(objc);
+            });
+        }
         let keys = self.keys();
         let base = name & !FLAGS;
         let at = keys.partition_point(|&key| key < base);
@@ -1619,7 +1673,7 @@ impl Scan {
     }
 }
 
-fn member_declared_type(mut rest: &[u8]) -> Option<(&str, Box<str>)> {
+fn member_declared_type(mut rest: &[u8]) -> Option<(&str, &str)> {
     let keyword = loop {
         rest = trim_start(rest);
         if rest.first() == Some(&b'@') {
@@ -1640,7 +1694,7 @@ fn member_declared_type(mut rest: &[u8]) -> Option<(&str, Box<str>)> {
     };
     let (member, tail) = member_identifier(rest)?;
     let ty = if keyword == b"func" { method_return_type(tail).unwrap_or("Void") } else { property_type(tail)? };
-    Some((member, ty.into()))
+    Some((member, ty))
 }
 
 fn member_identifier(rest: &[u8]) -> Option<(&str, &[u8])> {
@@ -1741,44 +1795,44 @@ fn declared_type_end(text: &[u8]) -> usize {
     text.len()
 }
 
-fn member_owner_matches(request: &MemberRequest, scope: &MemberScope, module: u64) -> bool {
-    if request.owner_module.is_some() {
-        if request.owner_key == scope.key && Some(module) == request.owner_module {
-            return true;
-        }
-        if request.owner_tail_key != scope.key {
-            return false;
-        }
-        return if scope.extension {
-            scope.target_module == request.owner_module
-                || (scope.target_module.is_none() && Some(module) == request.owner_module)
-        } else {
-            Some(module) == request.owner_module
-        };
-    }
-    request.owner_key == scope.key
+#[derive(Default)]
+struct TypePool {
+    buf: String,
+    spans: Vec<(u32, u32)>,
+    index: HashMap<Box<str>, u32>,
 }
 
-fn keep_member_fact(
-    found: &mut MemberScanned,
-    wanted: &MemberWanted,
-    scope: &MemberScope,
-    member: &str,
-    ty: Box<str>,
-    module: u64,
-) {
-    let member = name_key(member);
-    for &request in wanted.by_member.get(&member).into_iter().flatten() {
-        if member_owner_matches(&wanted.requests[request], scope, module) {
-            found.facts.push(MemberFact { request, module, ty: ty.clone() });
+impl TypePool {
+    fn intern(&mut self, ty: &str) -> u32 {
+        if let Some(&id) = self.index.get(ty) {
+            return id;
         }
+        let id = u32::try_from(self.spans.len()).unwrap_or(u32::MAX);
+        let start = u32::try_from(self.buf.len()).unwrap_or(u32::MAX);
+        self.buf.push_str(ty);
+        let end = u32::try_from(self.buf.len()).unwrap_or(u32::MAX);
+        self.spans.push((start, end));
+        self.index.insert(ty.into(), id);
+        id
     }
+
+    fn get(&self, id: u32) -> &str {
+        let (start, end) = self.spans[id as usize];
+        &self.buf[start as usize..end as usize]
+    }
+}
+
+fn keep_member_fact(found: &mut MemberScanned, scope: &MemberScope, member: &str, ty: &str, module: u64) {
+    let owner_module = if scope.extension { scope.target_module.unwrap_or(module) } else { module };
+    let ty = found.types.intern(ty);
+    found.facts.push(RawMemberFact { scope_key: scope.key, member_key: name_key(member), module, owner_module, ty });
 }
 
 #[derive(Default)]
 struct MemberScanned {
     exports: Vec<(u64, Family)>,
-    facts: Vec<MemberFact>,
+    facts: Vec<RawMemberFact>,
+    types: TypePool,
     aliases: Vec<MemberAlias>,
 }
 
@@ -1799,7 +1853,7 @@ struct MemberScope {
 
 fn scan_members(
     mut reader: impl std::io::BufRead,
-    wanted: &MemberWanted,
+    known_modules: &KeySet,
     module: u64,
     family: Family,
     found: &mut MemberScanned,
@@ -1814,10 +1868,10 @@ fn scan_members(
         while let Some(end) = newline(&chunk[start..]) {
             let end = start + end;
             if carry.is_empty() {
-                scan_member_line(&chunk[start..end], &mut state, wanted, module, family, found);
+                scan_member_line(&chunk[start..end], &mut state, known_modules, module, family, found);
             } else {
                 carry.extend_from_slice(&chunk[start..end]);
-                scan_member_line(&carry, &mut state, wanted, module, family, found);
+                scan_member_line(&carry, &mut state, known_modules, module, family, found);
                 carry.clear();
             }
             start = end + 1;
@@ -1826,14 +1880,14 @@ fn scan_members(
         reader.consume(length);
     }
     if !carry.is_empty() {
-        scan_member_line(&carry, &mut state, wanted, module, family, found);
+        scan_member_line(&carry, &mut state, known_modules, module, family, found);
     }
 }
 
 fn scan_member_line(
     line: &[u8],
     state: &mut MemberScan,
-    wanted: &MemberWanted,
+    known_modules: &KeySet,
     module: u64,
     family: Family,
     found: &mut MemberScanned,
@@ -1915,11 +1969,7 @@ fn scan_member_line(
             let mut target = target.rsplit("::").next().unwrap_or(target);
             if target_module.is_none()
                 && let Some((module_name, tail)) = target.split_once('.')
-                && (wanted.modules.contains(&fold(FNV_OFFSET, module_name))
-                    || wanted.requests.iter().any(|request| {
-                        request.owner_module == Some(fold(FNV_OFFSET, module_name))
-                            && request.owner_tail_key == qualified_key(tail)
-                    }))
+                && known_modules.contains(&fold(FNV_OFFSET, module_name))
             {
                 target_module = Some(fold(FNV_OFFSET, module_name));
                 target = tail;
@@ -1957,7 +2007,7 @@ fn scan_member_line(
         }
         return;
     }
-    if keyword == b"typealias" && public && !wanted.is_empty() {
+    if keyword == b"typealias" && public {
         let after = trim_start(&rest[keyword.len()..]);
         let Some((name, tail)) = member_identifier(after) else { return };
         let tail = trim_start(tail);
@@ -1977,7 +2027,7 @@ fn scan_member_line(
         state.body = Some((indent + 1, false));
     }
     if let Some((member, ty)) = member_declared_type(rest) {
-        keep_member_fact(found, wanted, scope, member, ty, module);
+        keep_member_fact(found, scope, member, ty, module);
     }
 }
 
@@ -2524,37 +2574,88 @@ fn parents(clause: &str) -> Vec<u64> {
     found
 }
 
-fn resolve_member_types(
-    facts: &[MemberFact],
-    aliases: &[MemberAlias],
-    wanted: &MemberWanted,
-    available: &KeyMap<Vec<Module>>,
-) -> MemberTypeResults {
+fn build_member_index(parts: Vec<MemberScanned>, available: &KeyMap<Vec<Module>>) -> MemberIndex {
     let mut module_names: HashSet<String> = available
         .values()
         .flatten()
         .filter_map(|module| module.path.file_stem()?.to_str().map(str::to_string))
         .collect();
     module_names.extend(IMPLICIT.iter().map(|module| (*module).to_string()));
-    let mut results: Vec<Vec<Option<String>>> = vec![Vec::new(); wanted.requests.len()];
-    for fact in facts {
-        if let Some(request) = results.get_mut(fact.request) {
-            request.push(resolve_member_type(&fact.ty, fact.module, aliases, &module_names, 0));
+    let available_modules: KeySet = available.keys().copied().collect();
+    let total_facts: usize = parts.iter().map(|part| part.facts.len()).sum();
+    let mut entries = Vec::with_capacity(total_facts);
+    let mut pool = TypePool::default();
+    let mut modules = Vec::new();
+    let mut module_ids: KeyMap<u16> = KeyMap::default();
+    let mut intern_module = |key: u64| -> u16 {
+        if let Some(&id) = module_ids.get(&key) {
+            return id;
+        }
+        let id = u16::try_from(modules.len()).unwrap_or(u16::MAX);
+        if usize::from(id) == modules.len() {
+            modules.push(key);
+            module_ids.insert(key, id);
+        }
+        id
+    };
+    let mut aliases = Vec::new();
+    for part in parts {
+        let mut remap = Vec::with_capacity(part.types.spans.len());
+        for id in 0..part.types.spans.len() {
+            remap.push(pool.intern(part.types.get(u32::try_from(id).unwrap_or(u32::MAX))));
+        }
+        for fact in part.facts {
+            let module = intern_module(fact.module);
+            let owner_module = intern_module(fact.owner_module);
+            let ty = remap[fact.ty as usize];
+            entries.push(MemberEntry {
+                scope_key: fact.scope_key,
+                member_key: fact.member_key,
+                module,
+                owner_module,
+                ty,
+            });
+        }
+        aliases.extend(part.aliases);
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    entries.shrink_to_fit();
+    pool.buf.shrink_to_fit();
+    pool.spans.shrink_to_fit();
+    modules.shrink_to_fit();
+    aliases.shrink_to_fit();
+    let mut aliases_by_module_key: HashMap<(u64, u64), usize> = HashMap::with_capacity(aliases.len());
+    let mut aliases_by_name: HashMap<Box<str>, Option<usize>> = HashMap::with_capacity(aliases.len());
+    for (index, alias) in aliases.iter().enumerate() {
+        aliases_by_module_key.entry((alias.module, alias.key)).or_insert(index);
+        match aliases_by_name.get_mut(alias.name.as_ref()) {
+            Some(slot) => {
+                if let Some(first) = *slot
+                    && aliases[first].target != alias.target
+                {
+                    *slot = None;
+                }
+            }
+            None => {
+                aliases_by_name.insert(alias.name.clone(), Some(index));
+            }
         }
     }
-    wanted
-        .requests
-        .iter()
-        .enumerate()
-        .map(|(at, request)| {
-            let mut types = results[at].iter();
-            let first = types.next().and_then(Option::as_ref);
-            let found = first.filter(|first| types.all(|ty| ty.as_ref() == Some(*first))).map(|ty| ty.as_str().into());
-            ((request.owner.clone(), request.member.clone()), found)
-        })
-        .collect()
+    MemberIndex {
+        entries,
+        type_buf: pool.buf,
+        type_spans: pool.spans,
+        modules,
+        available_modules,
+        module_names,
+        aliases,
+        aliases_by_module_key,
+        aliases_by_name,
+    }
 }
 
+#[cfg(test)]
 fn resolve_member_type(
     written: &str,
     module: u64,

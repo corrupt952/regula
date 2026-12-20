@@ -24,10 +24,6 @@ impl Norm for RegexInLoop {
         true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !file.text.contains("NSRegularExpression") && !file.text.contains("Regex") && !file.text.contains('/') {
-            return Ok(());
-        }
         let syntax = &file.syntax;
         for literal in syntax.of_kind(NodeKind::RegexLiteralExpr) {
             if enclosing_loops(file, literal).is_empty() {
@@ -39,6 +35,10 @@ impl Norm for RegexInLoop {
                 end,
                 "Hoist this regex literal out of the loop into a constant so it is not reconstructed on every iteration.",
             );
+        }
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("NSRegularExpression") && !file.text.contains("Regex") {
+            return Ok(());
         }
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let Some(matched) = regex_construction(file, call) else { continue };

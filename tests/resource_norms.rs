@@ -790,3 +790,47 @@ fn regulaTestAndExplain_WorkForBothResourceNorms() {
     assert_eq!(explain_ut.status.code(), Some(0), "{}", stderr(&explain_ut));
     assert!(stdout(&explain_ut).contains("info_plist"), "{}", stdout(&explain_ut));
 }
+
+#[test]
+fn xcstringsLocalization_SpacedBacktickAndCommentedLabel_AreNotMissedByPrefilter() {
+    let project = Project::temporary("xcstrings-prefilter-edge-cases");
+    project.write("Resources/Localizable.xcstrings", MULTI_LANG_XCSTRINGS);
+    project.write(
+        "Sources/EdgeCases.swift",
+        r#"import Foundation
+
+func edgeCases(_ value: String) -> [String] {
+    let _ = value.localizedCaseInsensitiveContains("welcome")
+    return [
+        String(localized : "missing_spaced"),
+        String(localized
+            : "missing_newline"),
+        String(`localized`: "missing_backtick"),
+        String(localized /* note */ : "missing_comment"),
+    ]
+}
+"#,
+    );
+    project.write(
+        "Sources/FalseHitsOnly.swift",
+        r#"import Foundation
+
+func search(_ items: [String], _ query: String) -> [String] {
+    let localized = true
+    let _ = localized ? query.localizedLowercase : query.localizedUppercase
+    return items.filter { $0.localizedCaseInsensitiveContains(query) }
+}
+"#,
+    );
+
+    let output = project.run(&["check", "--only", "xcstrings-localization"]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("missing_spaced"), "{text}");
+    assert!(text.contains("missing_newline"), "{text}");
+    assert!(text.contains("missing_backtick"), "{text}");
+    assert!(text.contains("missing_comment"), "{text}");
+    assert!(!text.contains("FalseHitsOnly.swift"), "{text}");
+    assert_eq!(text.matches("warning[xcstrings-localization]").count(), 4, "{text}");
+}

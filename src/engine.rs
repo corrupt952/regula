@@ -1298,7 +1298,14 @@ impl Raw {
     }
 
     pub(crate) fn needs_tree(&self) -> bool {
-        !self.suppressions.is_empty() || self.deferred()
+        self.deferred()
+    }
+
+    pub(crate) fn unjudged(&self, file: &SourceFile, norms: &[Configured]) -> Vec<String> {
+        if !norms.iter().any(|configured| configured.left_out) {
+            return Vec::new();
+        }
+        self.suppressions.unjudged(file, norms).into_iter().map(str::to_string).collect()
     }
 
     pub(crate) fn has_queries(&self) -> bool {
@@ -1323,6 +1330,7 @@ impl Raw {
                     .chain(finding.fix.iter().flat_map(|edit| [edit.start, edit.end]))
             })
             .chain(self.pending.iter().flat_map(|pending| [pending.start(), pending.end()]))
+            .chain(self.suppressions.offsets())
     }
 }
 
@@ -2229,6 +2237,58 @@ regula.norm {
         let raw = raw_file(&norms, &file).unwrap();
 
         assert_eq!((raw.has_queries(), raw.needs_tree()), (false, false));
+    }
+
+    #[test]
+    fn rawFile_WithSuppressions_ReleasesTreeAndParksWithoutLosingHygieneFindings() {
+        let directory = std::env::temp_dir().join(format!("regula-engine-supp-park-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("regula.toml");
+        std::fs::write(&path, "").unwrap();
+        let mut config = Config::load(Some(&path), &directory).unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+        let norms = norms(&mut config).unwrap();
+        let source = concat!(
+            "// regula:disable-next-line no-print\n",
+            "let ok = 1\n",
+            "// regula:enable no-print\n",
+            "// regula:disable no-print\n",
+            "print(ok)\n",
+            "// regula:disable-next-line not-a-real-norm\n",
+            "let x = 2\n",
+        );
+        let mut file = SourceFile::parse("A.swift", source.to_string());
+        let index = Index::alone(&file);
+
+        let raw = raw_file(&norms, &file).unwrap();
+        assert!(!raw.needs_tree());
+        file.release_tree();
+        file.park(raw.offsets());
+
+        let found = check_file(&norms, &file, Some(Placed { raw, index: &index, slot: 0 })).unwrap();
+        let ids: Vec<&str> = found.iter().map(|finding| finding.norm.as_str()).collect();
+        assert!(ids.contains(&"redundant-suppression"), "{ids:?}");
+        assert!(ids.contains(&"redundant-enable"), "{ids:?}");
+        assert!(ids.contains(&"missing-enable"), "{ids:?}");
+        assert!(ids.contains(&"unknown-norm-in-suppression"), "{ids:?}");
+        assert!(!ids.contains(&"no-print"), "print(ok) should remain suppressed: {ids:?}");
+        for finding in &found {
+            let (line, col) = file.position(finding.start);
+            assert!(line >= 1 && col >= 1, "{} at {:?}", finding.norm, (line, col));
+        }
+        let redundant = found.iter().find(|f| f.norm == "redundant-suppression").unwrap();
+        assert_eq!(redundant.fix.len(), 1);
+        assert_eq!(
+            apply(source, &[&redundant.fix[0]]),
+            concat!(
+                "let ok = 1\n",
+                "// regula:enable no-print\n",
+                "// regula:disable no-print\n",
+                "print(ok)\n",
+                "// regula:disable-next-line not-a-real-norm\n",
+                "let x = 2\n",
+            )
+        );
     }
 
     struct Panicking;

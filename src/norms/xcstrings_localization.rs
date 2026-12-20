@@ -36,19 +36,23 @@ impl Norm for XcstringsLocalization {
         let Some(resources) = reporter.resources else {
             return Ok(());
         };
-        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !file.text.contains("localized") {
+        if !has_localized_label(&file.text) {
             return Ok(());
         }
-        let Some(loaded) = load_catalogs(resources, reporter.prepared, &configured_catalogs)? else {
-            return Ok(());
-        };
 
+        let mut loaded: Option<PreparedRef<'_>> = None;
         let syntax = &file.syntax;
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let Some(root) = string_call_root(file, call) else { continue };
             let Some(args) = parse_localized_call_args(file, call) else { continue };
-            let selected = loaded.catalogs_for(&file.path, &args.table);
+            let catalogs = match loaded.as_ref() {
+                Some(catalogs) => catalogs,
+                None => match load_catalogs(resources, reporter.prepared, &configured_catalogs)? {
+                    Some(catalogs) => loaded.insert(catalogs),
+                    None => return Ok(()),
+                },
+            };
+            let selected = catalogs.catalogs_for(&file.path, &args.table);
             if selected.is_empty() {
                 continue;
             }
@@ -144,6 +148,37 @@ impl Norm for XcstringsLocalization {
             ..Examples::default()
         }
     }
+}
+
+fn has_localized_label(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = "localized";
+    let mut offset = 0;
+    while let Some(found) = text[offset..].find(needle) {
+        let start = offset + found;
+        let end = start + needle.len();
+        offset = end;
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let mut next = end;
+        if bytes.get(next) == Some(&b'`') {
+            next += 1;
+        }
+        if bytes.get(next).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            continue;
+        }
+        while bytes.get(next).is_some_and(|b| b.is_ascii_whitespace() || *b == 0x0b) {
+            next += 1;
+        }
+        if bytes.get(next).is_some_and(|b| *b == b':' || *b == b'/' || !b.is_ascii()) {
+            return true;
+        }
+    }
+    false
 }
 
 enum SourceDefault {
@@ -250,8 +285,7 @@ fn build_catalogs(resources: &ResourceCache, configured: &[&str]) -> Result<Opti
             }
         }
     } else {
-        let discovered = resources.discovered();
-        for path in &discovered.xcstrings {
+        for path in resources.discovered_xcstrings() {
             if let Ok(Some(json)) = resources.read_json(path)
                 && let Some(catalog) = parse_catalog(path, &json)
             {

@@ -1164,10 +1164,7 @@ where
         keep
     };
     let seeded_package = config.seed.has_package && !staged;
-    let needs = norms
-        .iter()
-        .filter(|configured| configured.enabled || configured.overridden_on)
-        .fold(crate::module::ScanNeeds::NONE, |acc, configured| acc.with(configured.norm.scan_needs()));
+    let needs = workspace::scan_needs(norms);
     let load = |path: &PathBuf, relative: &str, mode: LanguageMode, handed: engine::Handed| -> Load<T> {
         crate::panic_probe::at("load", relative);
         if seeded_package
@@ -1232,7 +1229,7 @@ where
                     IndexProjects { seed: &config.seed, seeded_package, projects: manifests, jobs },
                     declared,
                     sdk,
-                    |roots| dependency_sources(config, reads_index, roots),
+                    |roots| dependency_sources(config, reads_index, needs, roots),
                     |index| {
                         readied.iter().any(|(readied, _)| {
                             matches!(readied, Ready::File(_, prepared) | Ready::Context(prepared) if ask_for_modules(index, prepared.as_ref()))
@@ -1274,7 +1271,7 @@ where
     let queued = std::sync::Mutex::new(queued);
     let work_queue = WorkQueue { ready: OnceLock::new(), next: AtomicUsize::new(0) };
     let (sender, receiver) = std::sync::mpsc::channel::<Arrival<T, P>>();
-    let reader = crate::dependencies::Reader::new(config);
+    let reader = crate::dependencies::Reader::new(config, needs);
     let worker_norms = engine::WorkerNorms::new(norms, config)?;
     std::thread::scope(|scope| {
         let _close_work = CloseWork(&work_queue);
@@ -1720,9 +1717,18 @@ struct Checked {
     unjudged: Vec<String>,
 }
 
+#[expect(clippy::disallowed_methods, reason = "quick rejection for regula suppression prefix before reparsing")]
 fn unjudged(norms: &[Configured], file: &SourceFile) -> Vec<String> {
     if !norms.iter().any(|configured| configured.left_out) {
         return Vec::new();
+    }
+    if file.tokens.is_empty() && file.text.contains("// regula:") {
+        let reread = SourceFile::parse_in(&file.path, file.text.clone(), file.read_in());
+        return crate::suppression::Suppressions::read(&reread)
+            .unjudged(&reread, norms)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
     }
     crate::suppression::Suppressions::read(file).unjudged(file, norms).into_iter().map(str::to_string).collect()
 }
@@ -1899,6 +1905,7 @@ fn check_source(
             return Ok(Checked { failed: Some(format!("regula: {relative}: {error}")), ..Checked::default() });
         }
     };
+    let file_unjudged = placed.as_ref().map(|placed| placed.raw.unjudged(file, norms));
     type Listed = (crate::norm::Finding, Option<Option<String>>);
     let found = if shown.suppressed {
         engine::check_file_keeping_suppressed(norms, file, placed).map(|(kept, suppressed)| {
@@ -1976,7 +1983,7 @@ fn check_source(
     if file.has_errors() {
         mark_unreadable(&mut checked, file, format);
     }
-    checked.unjudged = unjudged(norms, file);
+    checked.unjudged = file_unjudged.unwrap_or_else(|| unjudged(norms, file));
     let renamed: Vec<String> = renamed.into_iter().map(|warning| format!("regula: {warning}")).collect();
     if !renamed.is_empty() {
         let notes = checked.note.take().into_iter().chain(renamed).collect::<Vec<_>>();

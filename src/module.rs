@@ -531,7 +531,13 @@ fn optional_generic_inner(file: &SourceFile, node: usize) -> Option<usize> {
 
 fn typealias_rhs(file: &SourceFile, node: usize) -> Option<usize> {
     let syntax = &file.syntax;
+    syntax.of_kind(NodeKind::Decl(PortKind::Typealias)).next()?;
     let name = file.code_of(node).first().map(|&token| file.code_text(token).trim_matches('`'))?;
+    if !file.decls.iter().any(|decl| {
+        decl.kind == DeclKind::Typealias && decl.name.as_deref().is_some_and(|n| n.trim_matches('`') == name)
+    }) {
+        return None;
+    }
     let declared = file.bindings().declared_by(name, syntax.nodes[node].start as usize)?;
     if file.decls[declared].kind != DeclKind::Typealias {
         return None;
@@ -1084,6 +1090,7 @@ fn written_as(pairs: &[(u64, u64)], key: u64, written: &[String]) -> Option<bool
     })
 }
 
+#[cfg(test)]
 fn return_type<'a>(file: &'a SourceFile, decl: &crate::syntax::Decl, buffer: &'a mut String) -> Option<&'a str> {
     type_name(return_written(file, decl, buffer))
 }
@@ -1627,8 +1634,14 @@ fn member_key(owner: u64, member: &str) -> u64 {
     record(fold(fold(owner, "\0"), member), || format!("{}\0{member}", text_of(owner)))
 }
 
+fn nominal_member_key_parts(owner: u64, member: &str, suffix: &str) -> u64 {
+    record(fold(fold(fold(fold(owner, "\0"), member), suffix), ":nominal"), || {
+        format!("{}\0{member}{suffix}:nominal", text_of(owner))
+    })
+}
+
 fn nominal_member_key(owner: u64, member: &str) -> u64 {
-    member_key(owner, &format!("{member}:nominal"))
+    nominal_member_key_parts(owner, member, "")
 }
 
 const PARENT: &str = "super";
@@ -1664,11 +1677,15 @@ const STRING_PROTOCOLS: &[&str] = &[
 ];
 
 fn mutating_method_key(method: &str) -> u64 {
-    nominal_member_key(0, &format!("{method}{MUTATING}"))
+    nominal_member_key_parts(0, method, MUTATING)
+}
+
+fn nominal_returns_key_parts(function: &str, suffix: &str) -> u64 {
+    record(fold(fold(fold(FNV_OFFSET, function), suffix), "():nominal"), || format!("{function}{suffix}():nominal"))
 }
 
 fn nominal_returns_key(function: &str) -> u64 {
-    name_key(&format!("{function}():nominal"))
+    nominal_returns_key_parts(function, "")
 }
 
 pub(crate) fn static_member_key(owner: &str, member: &str) -> u64 {
@@ -2248,19 +2265,39 @@ impl Declared {
                     );
                 }
             }
-            if decl.context == Context::File
-                && let Some((_, key)) = function
-                && let Some(written) = return_type(file, decl, &mut return_buffer)
-            {
-                scratch.returns.push((key, name_key(written)));
-            }
-            if decl.kind == DeclKind::Func
-                && decl.context == Context::TypeBody
-                && let Some((name, _)) = function
-                && let Some(owner) = outer
-                && let Some(written) = return_type(file, decl, &mut return_buffer)
-            {
-                scratch.stored_types.push((member_key(owner, name), name_key(written)));
+            if let Some((name, key)) = function {
+                let is_file = decl.context == Context::File;
+                let is_member = decl.kind == DeclKind::Func && decl.context == Context::TypeBody && outer.is_some();
+                if is_file || is_member {
+                    let written = return_written(file, decl, &mut return_buffer);
+                    if let Some(ty) = type_name(written) {
+                        let ty_key = name_key(ty);
+                        if is_file {
+                            scratch.returns.push((key, ty_key));
+                        }
+                        if is_member && let Some(owner) = outer {
+                            scratch.stored_types.push((member_key(owner, name), ty_key));
+                        }
+                    }
+                    if nominals && decl.kind == DeclKind::Func {
+                        for (suffix, nominal) in crate::norms::shapes(written) {
+                            let ty = name_key(nominal);
+                            if is_member && let Some(owner) = outer {
+                                let key = if suffix.is_empty() {
+                                    nominal_member_key_parts(owner, name, "()")
+                                } else {
+                                    record(
+                                        fold(fold(fold(fold(fold(owner, "\0"), name), "()"), suffix), ":nominal"),
+                                        || format!("{}\0{name}(){suffix}:nominal", text_of(owner)),
+                                    )
+                                };
+                                scratch.stored_types.push((key, ty));
+                            } else if is_file {
+                                scratch.returns.push((nominal_returns_key_parts(name, suffix), ty));
+                            }
+                        }
+                    }
+                }
             }
             if plus_operands && let Some(operand) = crate::norms::plus_operand(file, index) {
                 scratch.plus_operands.push(match operand {
@@ -2317,7 +2354,7 @@ impl Declared {
                     if !plain {
                         scratch
                             .stored_types
-                            .push((nominal_member_key(owner, &format!("{name}{ACCESSED}")), name_key("accessed")));
+                            .push((nominal_member_key_parts(owner, name, ACCESSED), name_key("accessed")));
                     }
                     if let Some(nominal) = crate::norms::property_nominal(file, index, name) {
                         scratch.stored_types.push((nominal_member_key(owner, name), name_key(nominal)));
@@ -2327,7 +2364,7 @@ impl Declared {
                         {
                             scratch
                                 .stored_types
-                                .push((nominal_member_key(owner, &format!("{name}{suffix}")), name_key(nominal)));
+                                .push((nominal_member_key_parts(owner, name, suffix), name_key(nominal)));
                         }
                     }
                 }
@@ -2341,24 +2378,6 @@ impl Declared {
                 && let Some(declared_in) = decl.parent.and_then(|parent| file.decls[parent].name.as_deref())
             {
                 scratch.stored_types.push((mutating_method_key(name), name_key(declared_in)));
-            }
-            if nominals
-                && decl.kind == DeclKind::Func
-                && let Some((name, _)) = function
-            {
-                let written = return_written(file, decl, &mut return_buffer);
-                for (suffix, nominal) in crate::norms::shapes(written) {
-                    let ty = name_key(nominal);
-                    match (decl.context, outer) {
-                        (Context::TypeBody, Some(owner)) => {
-                            scratch.stored_types.push((nominal_member_key(owner, &format!("{name}(){suffix}")), ty));
-                        }
-                        (Context::File, _) => {
-                            scratch.returns.push((nominal_returns_key(&format!("{name}{suffix}")), ty));
-                        }
-                        _ => {}
-                    }
-                }
             }
             if needs.has(ScanNeeds::LAYOUT_WRITES)
                 && decl.kind.is_property()
