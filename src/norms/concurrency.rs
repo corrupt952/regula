@@ -692,6 +692,367 @@ fn main_queue_uses(file: &SourceFile) -> Vec<super::nodes::Use> {
     uses
 }
 
+pub(super) struct NoBlockingSleepInAsync;
+
+impl Norm for NoBlockingSleepInAsync {
+    norm_meta! {
+        id: "no-blocking-sleep-in-async",
+        scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
+        group: Concurrency,
+        description: "Do not call `sleep`, `usleep` or `nanosleep` in async code or on `@MainActor`: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, a closure such code runs before the call returns, or a synchronous `@MainActor` function, initializer, accessor, subscript, `isolated deinit`, closure or extension; the call blocks a thread of the cooperative pool (or the main thread) without suspending the task",
+        references: &["https://developer.apple.com/videos/play/wwdc2022/110350/"],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("sleep") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let scan = Scan::new(file);
+        let main_actor = MainActorIndex::new(file);
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((label, callee_unless)) = blocking_sleep_call(file, &scan, call) else { continue };
+            let (mut asynchronous, mut on_main) = (None::<Cond>, None::<Cond>);
+            scan.contexts(call, |branch| {
+                if branch.asynchronous {
+                    asynchronous = Some(match asynchronous.take() {
+                        Some(cond) => cond.or(branch.cond),
+                        None => branch.cond,
+                    });
+                } else if let Some(scope) = branch.scope {
+                    let iso = main_actor.cond_of_scope(scope);
+                    let cond = branch.cond.and(iso);
+                    if !cond.is_never() {
+                        on_main = Some(match on_main.take() {
+                            Some(other) => other.or(cond),
+                            None => cond,
+                        });
+                    }
+                }
+            });
+            let (start, end) = node_range(file, call);
+            if let Some(cond) = asynchronous {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not call `{label}` in async code; it blocks a thread of the cooperative pool without suspending the task. Replace it with `try await Task.sleep(for: ...)`."
+                    ),
+                );
+                for query in callee_unless.iter().cloned().chain(cond.unless()) {
+                    reporter.unless(query);
+                }
+            }
+            if let Some(cond) = on_main {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not call `{label}` on `@MainActor`; it blocks the main thread. Move the work to an async context and replace it with `try await Task.sleep(for: ...)`."
+                    ),
+                );
+                for query in callee_unless.into_iter().chain(cond.unless()) {
+                    reporter.unless(query);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "func wait() async throws {\n  try await Task.sleep(for: .seconds(1))\n}",
+                "func wait() {\n  sleep(1)\n}",
+                "func wait() {\n  usleep(1000)\n}",
+                "func wait() async {\n  obj.sleep(1)\n}",
+                "func sleep(_ seconds: UInt32) {}\nfunc wait() async {\n  sleep(1)\n}",
+                "func wait() async {\n  DispatchQueue.global().async {\n    sleep(1)\n  }\n}",
+                "@MainActor\nfinal class Model {\n  nonisolated func wait() {\n    sleep(1)\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "func wait() async {\n  sleep(1)\n}",
+                "func wait() async {\n  usleep(1000)\n}",
+                "func wait() async {\n  var ts = timespec(tv_sec: 0, tv_nsec: 1000)\n  nanosleep(&ts, nil)\n}",
+                "func wait() async {\n  Darwin.sleep(1)\n}",
+                "func wait() {\n  Task {\n    usleep(500)\n  }\n}",
+                "func wait() {\n  Task.detached {\n    sleep(1)\n  }\n}",
+                "@MainActor\nfunc wait() {\n  sleep(1)\n}",
+                "@MainActor\nfinal class Model {\n  func wait() {\n    usleep(1000)\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+const SLEEP_MODULES: [&str; 6] = ["Darwin", "Foundation", "Dispatch", "Glibc", "Musl", "Android"];
+
+const EXTENSION_INERT_ATTRIBUTES: [&str; 5] = ["@available", "@objc", "@preconcurrency", "@_spi", "@usableFromInline"];
+
+fn sleep_arity(name: &str) -> Option<usize> {
+    match name {
+        "sleep" | "usleep" => Some(1),
+        "nanosleep" => Some(2),
+        _ => None,
+    }
+}
+
+fn has_unlabeled_args(file: &SourceFile, call: usize, expected: usize) -> bool {
+    let syntax = &file.syntax;
+    let parts = syntax.children(call);
+    if parts.iter().skip(1).any(|part| matches!(syntax.kind(part), NodeKind::ClosureExpr | NodeKind::TrailingClosure)) {
+        return false;
+    }
+    let Some(list) = parts.iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList) else {
+        return false;
+    };
+    let args: Vec<usize> =
+        syntax.children(list).into_iter().filter(|&part| syntax.kind(part) == NodeKind::LabeledExpr).collect();
+    if args.len() != expected {
+        return false;
+    }
+    args.into_iter().all(|arg| {
+        let Some(value) = syntax.children(arg).last() else { return false };
+        !matches!(
+            code_slice(file, arg),
+            [_, colon, ..]
+                if file.code_text(*colon) == ":"
+                    && file.code_token(*colon).end() <= syntax.nodes[value].start as usize
+        )
+    })
+}
+
+fn blocking_sleep_call(file: &SourceFile, scan: &Scan<'_>, call: usize) -> Option<(String, Vec<Query>)> {
+    let syntax = &file.syntax;
+    let callee = syntax.children(call).first()?;
+    match syntax.kind(callee) {
+        NodeKind::DeclReferenceExpr => {
+            let name = bare(node_text(file, callee).trim());
+            let arity = sleep_arity(name)?;
+            if !has_unlabeled_args(file, call, arity) {
+                return None;
+            }
+            let offset = syntax.nodes[callee].start as usize;
+            if scan.shadowed(name, offset) {
+                return None;
+            }
+            let mut unless = vec![Query::Global(name.to_string())];
+            if let Some(owner) = enclosing_type(file, offset) {
+                unless.push(Query::HasMember(super::qualified_name(file, owner), name.to_string()));
+            }
+            Some((name.to_string(), unless))
+        }
+        NodeKind::MemberAccessExpr => {
+            let member = member_name(file, callee)?;
+            let arity = sleep_arity(member)?;
+            let base = syntax.children(callee).first()?;
+            let module = spelled(file, base);
+            if !SLEEP_MODULES.contains(&module.as_str()) {
+                return None;
+            }
+            if !has_unlabeled_args(file, call, arity) {
+                return None;
+            }
+            if scan.shadowed(&module, syntax.nodes[base].start as usize) {
+                return None;
+            }
+            Some((format!("{module}.{member}"), vec![Query::Global(module)]))
+        }
+        _ => None,
+    }
+}
+
+fn is_main_actor_attribute(name: &str) -> bool {
+    matches!(name, "@MainActor" | "@_Concurrency.MainActor" | "@Swift.MainActor")
+}
+
+fn decl_has_main_actor(decl: &crate::syntax::Decl) -> bool {
+    decl.attributes.iter().any(|attr| is_main_actor_attribute(&attr.name))
+}
+
+struct MainActorIndex<'a> {
+    file: &'a SourceFile,
+    by_start: OnceCell<HashMap<usize, usize>>,
+}
+
+impl<'a> MainActorIndex<'a> {
+    fn new(file: &'a SourceFile) -> Self {
+        Self { file, by_start: OnceCell::new() }
+    }
+
+    fn decl_at(&self, node: usize) -> Option<usize> {
+        let file = self.file;
+        let by_start = self.by_start.get_or_init(|| {
+            let mut map = HashMap::with_capacity(file.decls.len());
+            for (index, decl) in file.decls.iter().enumerate() {
+                map.entry(file.decl_start(decl)).or_insert(index);
+            }
+            map
+        });
+        let start = file.syntax.nodes[node].start as usize;
+        by_start.get(&start).copied()
+    }
+
+    fn cond_of_scope(&self, scope: usize) -> Cond {
+        let file = self.file;
+        let syntax = &file.syntax;
+        match syntax.kind(scope) {
+            NodeKind::ClosureExpr => {
+                if self.closure_has_main_actor(scope) || self.annotated_main_actor(scope) {
+                    Cond::Always
+                } else {
+                    Cond::Never
+                }
+            }
+            NodeKind::Accessor => {
+                if direct_texts(file, scope).any(|text| text == "nonisolated") {
+                    return Cond::Never;
+                }
+                if syntax.children(scope).into_iter().any(|part| {
+                    syntax.kind(part) == NodeKind::Attribute && is_main_actor_attribute(node_text(file, part).trim())
+                }) {
+                    return Cond::Always;
+                }
+                let Some(owner) = syntax
+                    .ancestors(scope)
+                    .find(|&ancestor| {
+                        matches!(syntax.kind(ancestor), NodeKind::Decl(PortKind::Var | PortKind::Subscript))
+                    })
+                    .and_then(|node| self.decl_at(node))
+                else {
+                    return Cond::Never;
+                };
+                self.cond_of_decl(owner)
+            }
+            NodeKind::AccessorBlock => {
+                let Some(owner) = syntax
+                    .ancestors(scope)
+                    .find(|&ancestor| {
+                        matches!(syntax.kind(ancestor), NodeKind::Decl(PortKind::Var | PortKind::Subscript))
+                    })
+                    .and_then(|node| self.decl_at(node))
+                else {
+                    return Cond::Never;
+                };
+                self.cond_of_decl(owner)
+            }
+            NodeKind::Decl(PortKind::Func | PortKind::Init | PortKind::Subscript | PortKind::Deinit) => {
+                match self.decl_at(scope) {
+                    Some(index) => self.cond_of_decl(index),
+                    None => Cond::Never,
+                }
+            }
+            _ => Cond::Never,
+        }
+    }
+
+    fn closure_has_main_actor(&self, closure: usize) -> bool {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let Some(signature) =
+            syntax.children(closure).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureSignature)
+        else {
+            return false;
+        };
+        let sig_in = code_slice(file, signature)
+            .iter()
+            .find(|&&token| file.code_text(token) == "in")
+            .map(|&token| file.code_token(token).start());
+        syntax.children(signature).into_iter().any(|part| {
+            syntax.kind(part) == NodeKind::Attribute
+                && sig_in.is_none_or(|limit| (syntax.nodes[part].start as usize) < limit)
+                && is_main_actor_attribute(node_text(file, part).trim())
+        })
+    }
+
+    fn annotated_main_actor(&self, closure: usize) -> bool {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let Some(initializer) = syntax.parent(closure).filter(|&node| syntax.kind(node) == NodeKind::InitializerClause)
+        else {
+            return false;
+        };
+        let annotation = syntax
+            .parent(initializer)
+            .filter(|&node| syntax.kind(node) == NodeKind::PatternBinding)
+            .and_then(|binding| {
+                syntax.children(binding).into_iter().find(|&part| syntax.kind(part) == NodeKind::TypeAnnotation)
+            })
+            .and_then(|annotation| syntax.children(annotation).first());
+        let Some(mut written) = annotation else { return false };
+        loop {
+            match syntax.kind(written) {
+                NodeKind::TupleType if syntax.children(written).len() == 1 => {
+                    let Some(element) = syntax.children(written).first() else { return false };
+                    let Some(next) = syntax.children(element).last() else { return false };
+                    written = next;
+                }
+                NodeKind::AttributedType => {
+                    let parts = syntax.children(written);
+                    let has_main = parts.iter().any(|part| {
+                        syntax.kind(part) == NodeKind::Attribute
+                            && is_main_actor_attribute(node_text(file, part).trim())
+                    });
+                    if has_main {
+                        return true;
+                    }
+                    let Some(next) = parts.last() else { return false };
+                    written = next;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn cond_of_decl(&self, index: usize) -> Cond {
+        let file = self.file;
+        let mut current = Some(index);
+        while let Some(id) = current {
+            let decl = &file.decls[id];
+            if decl.has_modifier("nonisolated") {
+                return Cond::Never;
+            }
+            if decl_has_main_actor(decl) {
+                return Cond::Always;
+            }
+            if decl.kind == DeclKind::Deinit && !decl.has_modifier("isolated") {
+                return Cond::Never;
+            }
+            match (decl.context, decl.parent) {
+                (Context::TypeBody, Some(owner)) => {
+                    let owner_decl = &file.decls[owner];
+                    if owner_decl.has_modifier("nonisolated") {
+                        return Cond::Never;
+                    }
+                    if decl_has_main_actor(owner_decl) {
+                        return Cond::Always;
+                    }
+                    if owner_decl.kind == DeclKind::Extension {
+                        if owner_decl
+                            .attributes
+                            .iter()
+                            .any(|attr| !EXTENSION_INERT_ATTRIBUTES.contains(&attr.name.as_str()))
+                        {
+                            return Cond::Never;
+                        }
+                        let Some(name) = owner_decl.name.as_deref() else { return Cond::Never };
+                        return Cond::atom(Query::MainActorType(name.to_string()));
+                    }
+                    return Cond::Never;
+                }
+                (Context::CodeBody, Some(owner)) if decl.kind == DeclKind::Func => {
+                    current = Some(owner);
+                }
+                _ => return Cond::Never,
+            }
+        }
+        Cond::Never
+    }
+}
+
 const DEPTH: usize = 16;
 
 const MAX_WALK_STEPS: usize = 256;
@@ -4104,5 +4465,241 @@ mod tests {
 
         assert_eq!(found.len(), 400);
         assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    fn sleep_in(sources: &[&str]) -> Found {
+        found_in(crate::module::settled(NoBlockingSleepInAsync, sources).remove(0))
+    }
+
+    fn sleep_async_msg(callee: &str) -> String {
+        format!(
+            "Do not call `{callee}` in async code; it blocks a thread of the cooperative pool without suspending the task. Replace it with `try await Task.sleep(for: ...)`."
+        )
+    }
+
+    fn sleep_main_msg(callee: &str) -> String {
+        format!(
+            "Do not call `{callee}` on `@MainActor`; it blocks the main thread. Move the work to an async context and replace it with `try await Task.sleep(for: ...)`."
+        )
+    }
+
+    fn assert_sleep_async_only(sources: &[&str], text: &str, callee: &str) {
+        let message = sleep_async_msg(callee);
+        for source in sources {
+            assert_eq!(sleep_in(&[source]), [at(source, text, &message)], "{source}");
+        }
+    }
+
+    fn assert_sleep_main_only(sources: &[&str], text: &str, callee: &str) {
+        let message = sleep_main_msg(callee);
+        for source in sources {
+            assert_eq!(sleep_in(&[source]), [at(source, text, &message)], "{source}");
+        }
+    }
+
+    fn assert_sleep_nothing(sources: &[&str]) {
+        for source in sources {
+            assert_eq!(sleep_in(&[source]), Found::new(), "{source}");
+        }
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_IsPendingAndChecksEveryPathByDefault() {
+        assert!(NoBlockingSleepInAsync.pending());
+        assert!(NoBlockingSleepInAsync.default_exclude().is_empty());
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InAsyncFunctions_ReportsBareSleepCalls() {
+        assert_sleep_async_only(
+            &[
+                "func f() async {\n  sleep(1)\n}\n",
+                "func f() async throws {\n  _ = sleep(1)\n}\n",
+                "func f() async {\n  if ready {\n    sleep(1)\n  }\n}\n",
+                "struct S {\n  init() async {\n    sleep(1)\n  }\n}\n",
+                "struct S {\n  var v: Int {\n    get async {\n      sleep(1)\n      return 1\n    }\n  }\n}\n",
+                "actor A {\n  func f() async {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nfunc f() async {\n  sleep(1)\n}\n",
+                "@MainActor\nfinal class M {\n  nonisolated func f() async {\n    sleep(1)\n  }\n}\n",
+            ],
+            "sleep(1)",
+            "sleep",
+        );
+        assert_sleep_async_only(
+            &["func f() async {\n  usleep(1000)\n}\n", "func f() async {\n  _ = usleep(1000)\n}\n"],
+            "usleep(1000)",
+            "usleep",
+        );
+        assert_sleep_async_only(
+            &["func f() async {\n  var ts = timespec(tv_sec: 0, tv_nsec: 1000)\n  nanosleep(&ts, nil)\n}\n"],
+            "nanosleep(&ts, nil)",
+            "nanosleep",
+        );
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InAsyncFunctions_ReportsNanosleepWithRemainder() {
+        let source = "func f() async {\n  var ts = timespec(tv_sec: 0, tv_nsec: 1000)\n  var rem = timespec(tv_sec: 0, tv_nsec: 0)\n  _ = nanosleep(&ts, &rem)\n}\n";
+        assert_eq!(sleep_in(&[source]), [at(source, "nanosleep(&ts, &rem)", &sleep_async_msg("nanosleep"))]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithModuleQualifiers_ReportsEachCall() {
+        for module in ["Darwin", "Foundation", "Dispatch", "Glibc", "Musl", "Android"] {
+            let sleep_call = format!("{module}.sleep(1)");
+            let usleep_call = format!("{module}.usleep(500)");
+            let nanosleep_call = format!("{module}.nanosleep(&ts, nil)");
+            let source = format!(
+                "func f() async {{\n  var ts = timespec(tv_sec: 0, tv_nsec: 1)\n  _ = {sleep_call}\n  _ = {usleep_call}\n  _ = {nanosleep_call}\n}}\n"
+            );
+            assert_eq!(
+                sleep_in(&[&source]),
+                [
+                    at(&source, &sleep_call, &sleep_async_msg(&format!("{module}.sleep"))),
+                    at(&source, &usleep_call, &sleep_async_msg(&format!("{module}.usleep"))),
+                    at(&source, &nanosleep_call, &sleep_async_msg(&format!("{module}.nanosleep"))),
+                ],
+                "{module}"
+            );
+        }
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InTasksAndTaskGroupsAndAsyncClosures_ReportsTheCall() {
+        assert_sleep_async_only(
+            &[
+                "func f() {\n  Task {\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  Task.detached {\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  Task.detached(priority: .low) {\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  Task { @MainActor in\n    usleep(500)\n  }\n}\n",
+                "func f() async {\n  await withTaskGroup(of: Void.self) { group in\n    group.addTask {\n      usleep(500)\n    }\n  }\n}\n",
+                "func f() async {\n  await withTaskGroup(of: Void.self) { group in\n    group.addTaskUnlessCancelled {\n      usleep(500)\n    }\n  }\n}\n",
+                "func f() {\n  let run = { () async in\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  let run: () async -> Void = {\n    usleep(500)\n  }\n}\n",
+                "await prepare()\nusleep(500)\n",
+                "func f(_ items: [Int]) async {\n  items.forEach { _ in\n    usleep(500)\n  }\n}\n",
+                "func f() async {\n  autoreleasepool {\n    usleep(500)\n  }\n}\n",
+            ],
+            "usleep(500)",
+            "usleep",
+        );
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithInlineAndAsyncClosureParametersAcrossFiles_FollowsEffects() {
+        let plain = "func run(_ body: () -> Void) {}\n";
+        let sendable = "func run(_ body: @Sendable () -> Void) {}\n";
+        let escaping = "func run(_ body: @escaping () -> Void) {}\n";
+        let async_param = "func run(_ body: @escaping () async -> Void) {}\n";
+        let in_async = "func f() async {\n  run {\n    sleep(1)\n  }\n}\n";
+        let in_sync = "func f() {\n  run {\n    sleep(1)\n  }\n}\n";
+        let in_main = "@MainActor\nfunc f() {\n  run {\n    sleep(1)\n  }\n}\n";
+
+        assert_eq!(sleep_in(&[in_async, plain]), [at(in_async, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_async, sendable]), [at(in_async, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_async, escaping]), Found::new());
+        assert_eq!(sleep_in(&[in_sync, async_param]), [at(in_sync, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_main, plain]), [at(in_main, "sleep(1)", &sleep_main_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_main, escaping]), Found::new());
+        assert_eq!(sleep_in(&[in_main, async_param]), [at(in_main, "sleep(1)", &sleep_async_msg("sleep"))]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InMainActorSynchronousContexts_ReportsMainThreadMessage() {
+        assert_sleep_main_only(
+            &[
+                "@MainActor\nfunc f() {\n  sleep(1)\n}\n",
+                "@MainActor\nfinal class M {\n  func f() {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nstruct S {\n  init() {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nstruct S {\n  var value: Int {\n    sleep(1)\n    return 1\n  }\n}\n",
+                "@MainActor\nstruct S {\n  var value: Int {\n    get {\n      sleep(1)\n      return 1\n    }\n  }\n}\n",
+                "@MainActor\nstruct S {\n  subscript(i: Int) -> Int {\n    sleep(1)\n    return i\n  }\n}\n",
+                "@MainActor\nfinal class M {\n  isolated deinit {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nfunc outer() {\n  func inner() {\n    sleep(1)\n  }\n  inner()\n}\n",
+                "@MainActor\nextension String {\n  func f() {\n    sleep(1)\n  }\n}\n",
+                "struct S {\n  @MainActor var value: Int {\n    sleep(1)\n    return 1\n  }\n}\n",
+                "func f() {\n  let run = { @MainActor in\n    sleep(1)\n  }\n}\n",
+                "func f() {\n  let run: @MainActor () -> Void = {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nfunc f(_ items: [Int]) {\n  items.forEach { _ in\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nstruct S {}\nextension S {\n  func f() {\n    sleep(1)\n  }\n}\n",
+            ],
+            "sleep(1)",
+            "sleep",
+        );
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InExtensionOfMainActorTypeInAnotherFile_FollowsTypeIsolation() {
+        let model = "@MainActor\nfinal class Model {}\n";
+        let plain = "final class Model {}\n";
+        let ext = "extension Model {\n  func f() {\n    sleep(1)\n  }\n}\n";
+        let nonisolated_ext = "nonisolated extension Model {\n  func f() {\n    sleep(1)\n  }\n}\n";
+        let other_actor_ext = "@DatabaseActor extension Model {\n  func f() {\n    sleep(1)\n  }\n}\n";
+
+        assert_eq!(sleep_in(&[ext, model]), [at(ext, "sleep(1)", &sleep_main_msg("sleep"))]);
+        assert_eq!(sleep_in(&[ext, plain]), Found::new());
+        assert_eq!(sleep_in(&[nonisolated_ext, model]), Found::new());
+        assert_eq!(sleep_in(&[other_actor_ext, model]), Found::new());
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InSwift6NonisolatedContexts_ReportsNothing() {
+        assert_sleep_nothing(&[
+            "func f() {\n  sleep(1)\n  usleep(1000)\n  var ts = timespec(tv_sec: 0, tv_nsec: 1)\n  nanosleep(&ts, nil)\n}\n",
+            "let ts = timespec(tv_sec: 0, tv_nsec: 1)\nsleep(1)\nusleep(1000)\n",
+            "func f() async {\n  DispatchQueue.global().async {\n    sleep(1)\n  }\n}\n",
+            "actor A {\n  func f() {\n    sleep(1)\n  }\n}\n",
+            "@MainActor\nfinal class M {\n  nonisolated func f() {\n    sleep(1)\n  }\n  nonisolated var value: Int {\n    sleep(1)\n    return 1\n  }\n  deinit {\n    sleep(1)\n  }\n  struct Nested {\n    func f() {\n      sleep(1)\n    }\n  }\n}\n",
+            "func f() async {\n  let later: @Sendable () -> Void = {\n    sleep(1)\n  }\n  keep(later)\n}\n",
+            "@MainActor\nfunc f() {\n  let later: @Sendable () -> Void = {\n    sleep(1)\n  }\n  keep(later)\n}\n",
+            "func f() async {\n  func inner() {\n    sleep(1)\n  }\n  later(inner)\n}\n",
+        ]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithNonDarwinSleepCalls_ReportsNothing() {
+        assert_sleep_nothing(&[
+            "func f() async throws {\n  try await Task.sleep(for: .seconds(1))\n  try await Task.sleep(nanoseconds: 1_000)\n}\n",
+            "func f() async {\n  obj.sleep(1)\n  self.sleep(1)\n  clock.usleep(100)\n  timer.nanosleep(&ts, nil)\n  MyDarwin.sleep(1)\n}\n",
+            "func f() async {\n  Thread.sleep(forTimeInterval: 1)\n}\n",
+            "func f() async {\n  sleep(seconds: 1)\n  usleep(microseconds: 100)\n  nanosleep(&ts)\n  sleep()\n  sleep(1, 2)\n  let fn = sleep\n  use(fn)\n}\n",
+            "func f() async {\n  let text = \"sleep(1) usleep(1) nanosleep(&ts, nil)\"\n  // sleep(1)\n  /* usleep(1) */\n  use(text)\n}\n",
+        ]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithShadowedSleepOrModule_ReportsNothingForShadowedSpelling() {
+        let local_fn = "func f() async {\n  func sleep(_ x: UInt32) {}\n  sleep(1)\n}\n";
+        let local_with_darwin = "func f() async {\n  func sleep(_ x: UInt32) {}\n  sleep(1)\n  Darwin.sleep(1)\n}\n";
+        let param = "func f(sleep: (Int) -> Void) async {\n  sleep(1)\n}\n";
+        let member = "struct S {\n  func sleep(_ x: Int) {}\n  func f() async {\n    sleep(1)\n  }\n}\n";
+        let same_file_global = "func sleep(_ x: UInt32) {}\nfunc f() async {\n  sleep(1)\n}\n";
+        let generic_param = "func f<sleep>(_ x: sleep) async {\n  sleep(1)\n}\n";
+        let shadow_darwin_same =
+            "struct Darwin {\n  static func sleep(_ x: Int) {}\n}\nfunc f() async {\n  Darwin.sleep(1)\n}\n";
+        let bare_call = "func f() async {\n  sleep(1)\n}\n";
+        let other_file_global = "func sleep(_ x: UInt32) {}\n";
+        let ext_call = "extension S {\n  func f() async {\n    sleep(1)\n  }\n}\n";
+        let other_file_member = "struct S {\n  func sleep(_ x: Int) {}\n}\n";
+        let darwin_call = "func f() async {\n  Darwin.sleep(1)\n}\n";
+        let other_file_darwin = "enum Darwin {\n  static func sleep(_ x: Int) {}\n}\n";
+
+        assert_sleep_nothing(&[local_fn, param, member, same_file_global, generic_param, shadow_darwin_same]);
+        assert_eq!(
+            sleep_in(&[local_with_darwin]),
+            [at(local_with_darwin, "Darwin.sleep(1)", &sleep_async_msg("Darwin.sleep"))]
+        );
+        assert_eq!(sleep_in(&[bare_call, other_file_global]), Found::new());
+        assert_eq!(sleep_in(&[ext_call, other_file_member]), Found::new());
+        assert_eq!(sleep_in(&[darwin_call, other_file_darwin]), Found::new());
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithConditionalCompilationAndStringInterpolation_ReportsTheCall() {
+        let cond = "func f() async {\n#if DEBUG\n  sleep(1)\n#endif\n}\n";
+        let interp = "func f() async {\n  print(\"\\(sleep(1))\")\n}\n";
+
+        assert_eq!(sleep_in(&[cond]), [at(cond, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[interp]), [at(interp, "sleep(1)", &sleep_async_msg("sleep"))]);
     }
 }

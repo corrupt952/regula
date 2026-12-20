@@ -98,6 +98,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(concurrency::NoSemaphoreAsyncBridge),
         Box::new(concurrency::NonisolatedExtension),
         Box::new(concurrency::NoDispatchSyncInAsync),
+        Box::new(concurrency::NoBlockingSleepInAsync),
         Box::new(safety::NoForceCast),
         Box::new(safety::NoForceTry),
         Box::new(concatenation::ConcatenationReassignment),
