@@ -29,14 +29,23 @@ type ResourceSlot = Arc<OnceLock<CachedResource>>;
 
 #[derive(Debug, Default)]
 pub(crate) struct DiscoveredResources {
+    #[cfg(test)]
     pub(crate) xcstrings: Vec<String>,
     pub(crate) info_plists: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct WalkedResources {
+    xcstrings: Vec<String>,
+    info_plists: Vec<String>,
+    xcode_bundles: Vec<(String, String)>,
 }
 
 pub(crate) struct ResourceCache {
     root: PathBuf,
     canonical_root: OnceLock<Result<PathBuf, String>>,
     entries: Mutex<HashMap<ResourceKey, ResourceSlot>>,
+    walked: OnceLock<WalkedResources>,
     discovered: OnceLock<Arc<DiscoveredResources>>,
     disk_reads: AtomicUsize,
 }
@@ -53,6 +62,7 @@ impl ResourceCache {
             root,
             canonical_root: OnceLock::new(),
             entries: Mutex::new(HashMap::new()),
+            walked: OnceLock::new(),
             discovered: OnceLock::new(),
             disk_reads: AtomicUsize::new(0),
         }
@@ -190,24 +200,42 @@ impl ResourceCache {
         }
     }
 
+    pub(crate) fn discovered_xcstrings(&self) -> &[String] {
+        &self.walk_once().xcstrings
+    }
+
     pub(crate) fn discovered(&self) -> Arc<DiscoveredResources> {
         Arc::clone(self.discovered.get_or_init(|| Arc::new(self.discover_project_files())))
+    }
+
+    fn walk_once(&self) -> &WalkedResources {
+        self.walked.get_or_init(|| {
+            let Ok(canonical_root) = self.canonical_root() else {
+                return WalkedResources::default();
+            };
+            let mut walked = WalkedResources::default();
+            let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+            visited_dirs.insert(canonical_root.to_path_buf());
+            walk_resources(canonical_root, canonical_root, "", 0, &mut visited_dirs, &mut walked);
+            walked.xcstrings.sort();
+            walked.xcstrings.dedup();
+            walked
+        })
     }
 
     fn discover_project_files(&self) -> DiscoveredResources {
         let Ok(canonical_root) = self.canonical_root() else {
             return DiscoveredResources::default();
         };
-        let mut found = DiscoveredResources::default();
-        let mut xcode_bundles: Vec<(String, String)> = Vec::new();
-        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-        visited_dirs.insert(canonical_root.to_path_buf());
-        walk_resources(canonical_root, canonical_root, "", 0, &mut visited_dirs, &mut found, &mut xcode_bundles);
-        for (parent_dir, bundle_rel) in xcode_bundles {
-            self.collect_xcode_info_plists(canonical_root, &parent_dir, &bundle_rel, &mut found.info_plists);
+        let walked = self.walk_once();
+        let mut found = DiscoveredResources {
+            #[cfg(test)]
+            xcstrings: walked.xcstrings.clone(),
+            info_plists: walked.info_plists.clone(),
+        };
+        for (parent_dir, bundle_rel) in &walked.xcode_bundles {
+            self.collect_xcode_info_plists(canonical_root, parent_dir, bundle_rel, &mut found.info_plists);
         }
-        found.xcstrings.sort();
-        found.xcstrings.dedup();
         found.info_plists.sort();
         found.info_plists.dedup();
         found
@@ -254,8 +282,7 @@ fn walk_resources(
     rel_prefix: &str,
     depth: usize,
     visited_dirs: &mut HashSet<PathBuf>,
-    found: &mut DiscoveredResources,
-    xcode_bundles: &mut Vec<(String, String)>,
+    found: &mut WalkedResources,
 ) {
     if depth >= MAX_DISCOVERY_DEPTH {
         return;
@@ -264,39 +291,45 @@ fn walk_resources(
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else { continue };
-        let child_path = entry.path();
-        let Ok(sym_meta) = std::fs::symlink_metadata(&child_path) else { continue };
-        let is_symlink = sym_meta.file_type().is_symlink();
+        let Ok(file_type) = entry.file_type() else { continue };
+        let is_symlink = file_type.is_symlink();
+        let mut resolved_symlink = None;
         let (is_dir, is_file) = if is_symlink {
+            let child_path = entry.path();
             let Ok(resolved) = std::fs::canonicalize(&child_path) else { continue };
             if !resolved.starts_with(canonical_root) {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&resolved) else { continue };
-            (meta.is_dir(), meta.is_file())
+            let pair = (meta.is_dir(), meta.is_file());
+            resolved_symlink = Some(resolved);
+            pair
         } else {
-            (sym_meta.is_dir(), sym_meta.is_file())
+            (file_type.is_dir(), file_type.is_file())
         };
-        let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
         if is_dir {
             if name.ends_with(".xcodeproj") {
-                xcode_bundles.push((rel_prefix.to_string(), rel));
+                let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
+                found.xcode_bundles.push((rel_prefix.to_string(), rel));
                 continue;
             }
             if should_skip_dir(name) {
                 continue;
             }
-            let canonical_child = match std::fs::canonicalize(&child_path) {
-                Ok(path) if path.starts_with(canonical_root) => path,
-                _ => continue,
+            let canonical_child = match resolved_symlink {
+                Some(path) => path,
+                None => entry.path(),
             };
-            if visited_dirs.insert(canonical_child) {
-                walk_resources(canonical_root, &child_path, &rel, depth + 1, visited_dirs, found, xcode_bundles);
+            if visited_dirs.insert(canonical_child.clone()) {
+                let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
+                walk_resources(canonical_root, &canonical_child, &rel, depth + 1, visited_dirs, found);
             }
         } else if is_file {
             if name.ends_with(".xcstrings") {
+                let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
                 found.xcstrings.push(rel);
             } else if name == "Info.plist" || name.ends_with("-Info.plist") {
+                let rel = if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") };
                 found.info_plists.push(rel);
             }
         }
@@ -760,6 +793,57 @@ mod tests {
         let cache = ResourceCache::new(root.clone());
         let found = cache.discovered();
         assert_eq!(found.info_plists, vec!["Config/AppCustom.plist"]);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discoveredXcstrings_WithXcodeProject_SkipsPbxprojReadsUntilDiscoveredIsCalled() {
+        let root = temp_root("xcstrings-skips-pbxproj");
+        std::fs::create_dir_all(root.join("App.xcodeproj")).unwrap();
+        std::fs::create_dir_all(root.join("Resources")).unwrap();
+        std::fs::create_dir_all(root.join("Config")).unwrap();
+        std::fs::write(root.join("Resources/Localizable.xcstrings"), r#"{"sourceLanguage":"en","strings":{}}"#)
+            .unwrap();
+        std::fs::write(
+            root.join("App.xcodeproj/project.pbxproj"),
+            r#"{
+                objects = {
+                    C1 = { isa = XCBuildConfiguration; buildSettings = { INFOPLIST_FILE = "Config/Custom.plist"; }; name = Release; };
+                };
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Config/Custom.plist"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n",
+        )
+        .unwrap();
+
+        let cache = ResourceCache::new(root.clone());
+        assert_eq!(cache.discovered_xcstrings(), ["Resources/Localizable.xcstrings"]);
+        assert_eq!(cache.disk_reads(), 0);
+
+        let found = cache.discovered();
+        assert_eq!(found.info_plists, vec!["Config/Custom.plist"]);
+        assert_eq!(cache.disk_reads(), 1);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discoveredXcstrings_WithSymlinkedSubtreeAndLoop_VisitsEachCanonicalDirectoryOnce() {
+        let root = temp_root("symlink-subtree-loop");
+        std::fs::create_dir_all(root.join("Real/Nested")).unwrap();
+        std::fs::write(root.join("Real/Nested/Localizable.xcstrings"), r#"{"sourceLanguage":"en","strings":{}}"#)
+            .unwrap();
+        std::os::unix::fs::symlink(root.join("Real"), root.join("Alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("Real/Nested"), root.join("Real/Nested/Loop")).unwrap();
+
+        let cache = ResourceCache::new(root.clone());
+        let found = cache.discovered_xcstrings();
+        assert_eq!(found.len(), 1, "{found:?}");
 
         let _ = std::fs::remove_dir_all(root);
     }
