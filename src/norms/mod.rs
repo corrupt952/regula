@@ -22,6 +22,7 @@ mod nodes;
 mod numbers;
 mod order;
 mod references;
+mod regex_in_loop;
 mod safety;
 mod string_count;
 mod style;
@@ -32,6 +33,7 @@ mod testing;
 mod types;
 mod unused;
 mod unwrap;
+mod user_defaults;
 
 pub(crate) use bugs::type_shape;
 pub(crate) use declarations_unused::{is_inert_attribute, keeps_member};
@@ -116,6 +118,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(safety::LockWithoutDeferUnlock),
         Box::new(safety::StringIndexOffsetInLoop),
         Box::new(safety::FormatterInLoop),
+        Box::new(regex_in_loop::RegexInLoop),
+        Box::new(user_defaults::NoUserDefaultsSynchronize),
         Box::new(safety::StateNonObservableClass),
         Box::new(swiftui::SwiftUiIdUuid),
         Box::new(swiftui::UnstableIdentifiableId),
