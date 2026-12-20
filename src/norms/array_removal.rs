@@ -23,9 +23,6 @@ impl Norm for ArrayRemoveFirstInLoop {
         ],
         scan_needs: crate::module::ScanNeeds::NOMINALS,
     }
-    fn pending(&self) -> bool {
-        true
-    }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
         let mut diverging: Option<Diverging<'_>> = None;

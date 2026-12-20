@@ -39,9 +39,6 @@ impl Norm for StringCountInLoop {
         references: &["https://developer.apple.com/documentation/swift/string/count"],
         scan_needs: crate::module::ScanNeeds::CHANGES.with(crate::module::ScanNeeds::NOMINALS),
     }
-    fn pending(&self) -> bool {
-        true
-    }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
         let call_index = CallIndex::of(file);

@@ -43,7 +43,7 @@ struct Price: View {
 }
 ";
 
-const PENDING: [&str; 3] = ["foreach-constant-views", "sync-read-on-main", "guarded-layout-write"];
+const PROMOTED: [&str; 3] = ["foreach-constant-views", "sync-read-on-main", "guarded-layout-write"];
 
 fn project(name: &str, config: &str) -> Project {
     let project = Project::temporary(name);
@@ -60,30 +60,19 @@ fn check(project: &Project, extra: &[&str]) -> String {
     stdout(&project.run(&arguments))
 }
 
-fn without_pending(report: &str) -> String {
+fn without_promoted(report: &str) -> String {
     report
         .lines()
-        .filter(|line| PENDING.iter().all(|id| !line.contains(&format!("[{id}]"))))
+        .filter(|line| PROMOTED.iter().all(|id| !line.contains(&format!("[{id}]"))))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 #[test]
-fn check_WithUndecidedPendingNorms_ReportsNoneOfTheNewNorms() {
-    let project = project("swiftui-off", "");
+fn check_ByDefault_ReportsEachPromotedNormOnItsLine() {
+    let project = project("swiftui-default", "");
 
     let report = check(&project, &[]);
-
-    for id in PENDING {
-        assert!(!report.contains(&format!("[{id}]")), "{id}: {report}");
-    }
-}
-
-#[test]
-fn check_WithEnablePending_ReportsEachNewNormOnItsLine() {
-    let project = project("swiftui-flag", "");
-
-    let report = check(&project, &["--enable-pending"]);
 
     assert!(report.contains("Rows.swift:7:9: warning[foreach-constant-views]"), "{report}");
     assert!(report.contains("Rows.swift:12:26: warning[sync-read-on-main]"), "{report}");
@@ -91,18 +80,18 @@ fn check_WithEnablePending_ReportsEachNewNormOnItsLine() {
 }
 
 #[test]
-fn check_WithEnablePending_LeavesEveryOtherFindingUnchanged() {
+fn check_WithPromotedNormsOn_LeavesEveryOtherFindingUnchanged() {
     let project = project("swiftui-others", "");
 
-    let without = check(&project, &[]);
-    let with = check(&project, &["--enable-pending"]);
+    let without = check(&project, &["--except", &PROMOTED.join(",")]);
+    let with = check(&project, &[]);
 
     assert_eq!(
-        without_pending(&with).lines().filter(|line| line.contains("[")).count(),
+        without_promoted(&with).lines().filter(|line| line.contains("[")).count(),
         without.lines().filter(|line| line.contains("[")).count()
     );
     assert_eq!(
-        without_pending(&with)
+        without_promoted(&with)
             .lines()
             .filter(|line| line.contains("warning[") || line.contains("error["))
             .collect::<Vec<_>>(),
@@ -111,32 +100,32 @@ fn check_WithEnablePending_LeavesEveryOtherFindingUnchanged() {
 }
 
 #[test]
-fn check_WithOneNormEnabledInItsOwnTable_ReportsOnlyThatNorm() {
-    for id in PENDING {
-        let project = project("swiftui-table", &format!("[norms.{id}]\nenabled = true\n"));
+fn check_WithOneNormDisabledInItsOwnTable_SkipsOnlyThatNorm() {
+    for id in PROMOTED {
+        let project = project("swiftui-table", &format!("[norms.{id}]\nenabled = false\n"));
 
         let report = check(&project, &[]);
 
-        for other in PENDING {
-            assert_eq!(report.contains(&format!("[{other}]")), other == id, "{id} {other}: {report}");
+        for other in PROMOTED {
+            assert_eq!(report.contains(&format!("[{other}]")), other != id, "{id} {other}: {report}");
         }
     }
 }
 
 #[test]
-fn check_WithPendingNormsEnabledOrDisabledInTheConfig_FollowsTheSetting() {
+fn check_WithPendingNormsEnabledOrDisabledInTheConfig_StillReportsPromotedNorms() {
     let enabled = project("swiftui-enable", "pending_norms = \"enable\"\n");
     let disabled = project("swiftui-disable", "pending_norms = \"disable\"\n");
     let overridden =
-        project("swiftui-override", "pending_norms = \"disable\"\n\n[norms.sync-read-on-main]\nenabled = true\n");
+        project("swiftui-override", "pending_norms = \"disable\"\n\n[norms.foreach-constant-views]\nenabled = false\n");
 
     let report = check(&enabled, &[]);
-    for id in PENDING {
+    for id in PROMOTED {
         assert!(report.contains(&format!("[{id}]")), "{id}: {report}");
     }
     let report = check(&disabled, &[]);
-    for id in PENDING {
-        assert!(!report.contains(&format!("[{id}]")), "{id}: {report}");
+    for id in PROMOTED {
+        assert!(report.contains(&format!("[{id}]")), "{id}: {report}");
     }
     let report = check(&overridden, &[]);
     assert!(report.contains("[sync-read-on-main]"), "{report}");
@@ -144,8 +133,8 @@ fn check_WithPendingNormsEnabledOrDisabledInTheConfig_FollowsTheSetting() {
 }
 
 #[test]
-fn check_WithSyncReadOnMainEnabled_LeavesTestFilesOut() {
-    let project = project("swiftui-tests", "[norms.sync-read-on-main]\nenabled = true\n");
+fn check_WithSyncReadOnMainByDefault_LeavesTestFilesOut() {
+    let project = project("swiftui-tests", "");
     project.write("AppTests/RowsTests.swift", VIEW);
     project.write("Tests/RowsSpec.swift", VIEW);
 
@@ -169,7 +158,7 @@ fn check_WithFormatterNormsByDefault_ReportsTheNewFormsWithoutEnablingAnything()
 
 #[test]
 fn check_WithAUserTypeOfTheSameNameInAnotherFile_ReportsNoWidenedForm() {
-    let project = project("swiftui-shadow", "pending_norms = \"enable\"\n");
+    let project = project("swiftui-shadow", "");
     project.write(
         "Types.swift",
         "struct DateComponentsFormatter {}\nstruct NumberFormatter {}\nstruct Data {}\nstruct View {}\n",
@@ -184,7 +173,7 @@ fn check_WithAUserTypeOfTheSameNameInAnotherFile_ReportsNoWidenedForm() {
 
 #[test]
 fn check_WithAnUnrelatedTypeInAnotherFile_KeepsTheFindings() {
-    let project = project("swiftui-unrelated", "pending_norms = \"enable\"\n");
+    let project = project("swiftui-unrelated", "");
     project.write("Types.swift", "struct Unrelated {}\n");
 
     let report = check(&project, &[]);
@@ -202,7 +191,7 @@ fn check_WithAnUnrelatedTypeInAnotherFile_KeepsTheFindings() {
 
 #[test]
 fn check_WithAnOnGeometryChangeDeclaredInAnotherFile_ReportsNoLayoutWrite() {
-    let project = project("swiftui-callback", "[norms.guarded-layout-write]\nenabled = true\n");
+    let project = project("swiftui-callback", "");
     project.write(
         "Callbacks.swift",
         "extension View {\n  func onGeometryChange(for type: CGFloat.Type, action: () -> Void) -> some View { self }\n}\n",
@@ -216,7 +205,7 @@ fn check_WithAnOnGeometryChangeDeclaredInAnotherFile_ReportsNoLayoutWrite() {
 #[test]
 fn check_WithRefinedSwiftUiNorms_ReportsEmptyViewMainActorAndUnrelatedComparisonGuards() {
     let project = Project::temporary("swiftui-refined");
-    project.write("regula.toml", "pending_norms = \"enable\"\n");
+    project.write("regula.toml", "");
     project.write(
         "Refined.swift",
         "import SwiftUI

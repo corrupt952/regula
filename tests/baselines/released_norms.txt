@@ -13,15 +13,18 @@
 #   and add its ID here in sorted order.
 accessibility-image-label
 acronym-case
+array-remove-first-in-loop
 async-without-await
 balanced-gstate
 bool-name-prefix
 class-delegate-protocol
 collapsible-if
+concatenation-reassignment
 constant-naming
 control-statement-parens
 delegate-first-parameter
 deprecated-swiftui-api
+dictionary-default-subscript
 discarded-notification-observer
 duplicate-conditions
 duplicate-dictionary-key
@@ -34,7 +37,9 @@ fatal-error-message
 file-name-matches-type
 fileprivate-at-file-scope
 for-where
+foreach-constant-views
 formatter-in-loop
+guarded-layout-write
 hashable-requires-hash
 identical-branches
 identical-operands
@@ -52,11 +57,13 @@ never-loop
 no-count-minus-one-range
 no-custom-operator
 no-dispatch-main-async
+no-dispatch-sync-in-async
 no-fallthrough-only
 no-force-cast
 no-force-try
 no-objc-members
 no-print
+no-semaphore-async-bridge
 no-task-detached
 no-unchecked-sendable
 nonisolated-extension
@@ -85,10 +92,12 @@ restricted-types
 shorthand-optional-binding
 state-non-observable-class
 static-over-final-class
+string-count-in-loop
 string-index-offset-in-loop
 suite-is-struct
 swiftui-id-uuid
 swiftui-text-bundle
+sync-read-on-main
 task-sleep-nanoseconds
 test-name-no-test-prefix
 test-no-guard
