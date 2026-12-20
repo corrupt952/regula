@@ -41,6 +41,8 @@ mod types;
 mod unused;
 mod unwrap;
 mod user_defaults;
+mod uttype_info_plist;
+mod xcstrings_localization;
 
 pub(crate) use bugs::type_shape;
 pub(crate) use declarations_unused::{is_inert_attribute, keeps_member};
@@ -131,6 +133,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(ephemeral_url_session::EphemeralUrlSession),
         Box::new(calayer_shadow_path::CalayerShadowWithoutPath),
         Box::new(user_defaults::NoUserDefaultsSynchronize),
+        Box::new(uttype_info_plist::UttypeExportedDeclaration),
+        Box::new(xcstrings_localization::XcstringsLocalization),
         Box::new(safety::StateNonObservableClass),
         Box::new(swiftui::SwiftUiIdUuid),
         Box::new(swiftui::UnstableIdentifiableId),

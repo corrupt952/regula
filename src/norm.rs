@@ -183,6 +183,7 @@ pub(crate) enum Kind<'a> {
     Boolean,
     Text,
     Texts,
+    TextOrTexts,
     Style { supported_key: &'a str, supported: &'a [&'a str] },
 }
 
@@ -212,7 +213,7 @@ impl Kind<'_> {
             Self::Integer => "integer",
             Self::Boolean => "boolean",
             Self::Text | Self::Style { .. } => "string",
-            Self::Texts => "strings",
+            Self::Texts | Self::TextOrTexts => "strings",
         }
     }
 
@@ -223,8 +224,8 @@ impl Kind<'_> {
     fn accepts(self, value: &toml::Value) -> bool {
         match (self, value) {
             (Self::Integer, toml::Value::Integer(number)) => *number >= 0,
-            (Self::Boolean, toml::Value::Boolean(_)) | (Self::Text, toml::Value::String(_)) => true,
-            (Self::Texts, toml::Value::Array(items)) => items.iter().all(toml::Value::is_str),
+            (Self::Boolean, toml::Value::Boolean(_)) | (Self::Text | Self::TextOrTexts, toml::Value::String(_)) => true,
+            (Self::Texts | Self::TextOrTexts, toml::Value::Array(items)) => items.iter().all(toml::Value::is_str),
             (Self::Style { supported, .. }, toml::Value::String(text)) => supported.contains(&text.as_str()),
             _ => false,
         }
@@ -237,6 +238,7 @@ impl Kind<'_> {
             Self::Boolean => "true or false",
             Self::Text => "a string",
             Self::Texts => "a list of strings",
+            Self::TextOrTexts => "a string or a list of strings",
             Self::Style { supported_key, supported } => {
                 return format!("{key} = {value} is not supported; {supported_key} are {}", supported.join(", "));
             }
@@ -276,6 +278,17 @@ impl Options {
             toml::Value::Array(default.iter().map(|item| toml::Value::String(item.to_string())).collect())
         });
         match self.values.get(key) {
+            Some(toml::Value::Array(items)) => items.iter().filter_map(toml::Value::as_str).collect(),
+            _ => default.to_vec(),
+        }
+    }
+
+    pub(crate) fn string_or_strings<'a>(&'a self, key: &str, default: &[&'a str]) -> Vec<&'a str> {
+        self.declare(key, Kind::TextOrTexts, || {
+            toml::Value::Array(default.iter().map(|item| toml::Value::String(item.to_string())).collect())
+        });
+        match self.values.get(key) {
+            Some(toml::Value::String(text)) => vec![text.as_str()],
             Some(toml::Value::Array(items)) => items.iter().filter_map(toml::Value::as_str).collect(),
             _ => default.to_vec(),
         }
@@ -367,6 +380,7 @@ pub(crate) struct Reporter<'a> {
     pub index: Option<&'a crate::module::Index>,
     pub deferred: bool,
     pub prepared: Option<&'a Prepared>,
+    pub resources: Option<&'a crate::resources::ResourceCache>,
 }
 
 pub(crate) struct Shape {
@@ -437,6 +451,7 @@ impl<'a> Reporter<'a> {
             index: None,
             deferred: false,
             prepared: None,
+            resources: None,
         }
     }
 

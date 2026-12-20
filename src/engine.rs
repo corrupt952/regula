@@ -24,6 +24,7 @@ pub struct Configured {
     pub(crate) exclude: Arc<Vec<Glob>>,
     pub(crate) options: Options,
     pub(crate) prepared: crate::norm::Prepared,
+    pub(crate) resources: Option<Arc<crate::resources::ResourceCache>>,
     pub(crate) undecided: bool,
     pub(crate) left_out: bool,
     pub(crate) url: Option<String>,
@@ -83,6 +84,7 @@ struct NormSettings {
     autocorrect: Autocorrect,
     globs: Globs,
     options: Options,
+    resources: Option<Arc<crate::resources::ResourceCache>>,
     undecided: bool,
     overridden_on: bool,
     url: Option<String>,
@@ -98,6 +100,7 @@ impl NormSettings {
             autocorrect: configured.autocorrect,
             globs: (Arc::clone(&configured.include), Arc::clone(&configured.exclude)),
             options: configured.options.clone(),
+            resources: configured.resources.clone(),
             undecided: configured.undecided,
             overridden_on: configured.overridden_on,
             url: configured.url.clone(),
@@ -116,6 +119,7 @@ impl NormSettings {
             exclude: Arc::clone(&self.globs.1),
             options: self.options.clone(),
             prepared: crate::norm::Prepared::default(),
+            resources: self.resources.clone(),
             undecided: self.undecided,
             left_out: false,
             url: self.url.clone(),
@@ -377,6 +381,7 @@ fn configure_norm(norm: Box<dyn Norm>, config: &Config, validating: bool) -> Res
         exclude,
         options: settings.options,
         prepared: crate::norm::Prepared::default(),
+        resources: Some(config.resources()),
         undecided,
         left_out: false,
         spent: None,
@@ -1401,6 +1406,7 @@ fn settle(
             if let Some(configured) = norms.iter().find(|configured| configured.norm.id() == id) {
                 let mut reporter = Reporter::new(id, configured.severity);
                 reporter.prepared = Some(&configured.prepared);
+                reporter.resources = configured.resources.as_deref();
                 reporter.index = Some(index);
                 let before = crate::sdk::gaps();
                 run_one(configured, file, &mut reporter)?;
@@ -1486,6 +1492,7 @@ fn run_norms<'a>(
     for configured in norms {
         let mut reporter = Reporter::new(configured.norm.id(), configured.severity);
         reporter.prepared = Some(&configured.prepared);
+        reporter.resources = configured.resources.as_deref();
         run_one(configured, file, &mut reporter)?;
         if reporter.deferred {
             deferred.push(configured.norm.id());
@@ -1723,7 +1730,7 @@ fn run_examples(norm: &dyn Norm, options: &Options) -> Option<String> {
 }
 
 pub fn test_norm(configured: &Configured) -> Vec<String> {
-    let configured = &Configured { options: Options::default(), ..configured.clone() };
+    let configured = &Configured { options: Options::default(), resources: None, ..configured.clone() };
     let examples = configured.norm.examples();
     let path = examples.path.clone().unwrap_or_else(|| "Example.swift".to_string());
     let alone = std::slice::from_ref(configured);

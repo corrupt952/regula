@@ -68,6 +68,11 @@ pub(crate) mod project;
 pub(crate) mod report;
 #[expect(
     clippy::disallowed_methods,
+    reason = "reads project-relative resource paths, Xcode build setting variables, and xcconfig directives as Xcode defines them"
+)]
+pub(crate) mod resources;
+#[expect(
+    clippy::disallowed_methods,
     reason = "reads SDK module files, swiftinterface declarations and the names of module bundles"
 )]
 pub(crate) mod sdk;
