@@ -1,4 +1,4 @@
-use crate::norm::{Examples, Norm, Options, Reporter};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter};
 use crate::suppression::{MISSING_ENABLE, REASON, REDUNDANT, REDUNDANT_ENABLE, UNKNOWN};
 use crate::syntax::SourceFile;
 
@@ -11,6 +11,10 @@ impl Norm for SuppressionReason {
         description: "Give a suppression comment a reason after ` -- `, and name the norms it suppresses instead of `all` (options: allow_no_reason, allow_all)",
         source: Community,
         on_by_default: false,
+        options: &[
+            OptionSpec::strings("allow_no_reason", &[]),
+            OptionSpec::boolean("allow_all", false),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let exempt = options.strings("allow_no_reason", &[]);

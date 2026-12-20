@@ -422,3 +422,23 @@ fn stdlibNorms_WithManyFilesAndJobs_PrintTheSameOutput() {
     assert_eq!(one, many);
     assert_eq!(count(&one, "string-count-in-loop"), 13);
 }
+
+#[test]
+fn stdlibNorms_WithDottedStringMethodNamedDidSetInsertContentsOfAndElseBranch_FollowSemantics() {
+    let project = Project::new(
+        "edge-cases",
+        "",
+        "final class Box {\n  var text = \"\"\n  func run() {\n    while self.text.count > 20 {\n      self.text.dropLastWord()\n    }\n  }\n}\nfunc queueOps(_ q: inout [Int], _ xs: [Int]) {\n  while ready {\n    q.insert(contentsOf: xs, at: 0)\n  }\n  while ready {\n    let x = q.removeFirst()\n    log(x)\n    break\n  }\n}\nfunc dictElse(_ d: inout [String: [Int]], _ k: String) {\n  if var v = d[k] {\n    v.append(1)\n    d[k] = v\n  } else {\n    fallback()\n  }\n}\n",
+    );
+    project.write(
+        "Ext.swift",
+        "extension String {\n  mutating func dropLastWord() { removeLast() }\n}\nfinal class Feed {\n  var items: [Int] = [] {\n    didSet(prev) { print(prev.count) }\n  }\n}\nextension Feed {\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}\n",
+    );
+
+    let text = stdout(&project.run(&["check", "--enable-pending"]));
+
+    assert_eq!(count(&text, "string-count-in-loop"), 0, "{text}");
+    assert_eq!(count(&text, "concatenation-reassignment"), 0, "{text}");
+    assert_eq!(count(&text, "dictionary-default-subscript"), 0, "{text}");
+    assert_eq!(count(&text, "array-remove-first-in-loop"), 1, "{text}");
+}

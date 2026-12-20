@@ -1,3 +1,6 @@
+use std::cell::OnceCell;
+use std::collections::HashSet;
+
 use super::nodes::{bare, closure_parameters, generic_shadows, node_code, node_range, node_text};
 use super::types::Types;
 use crate::syntax::{Context, DeclKind, NodeKind, SourceFile};
@@ -557,29 +560,102 @@ pub(crate) fn plain_storage(file: &SourceFile, declared: usize) -> bool {
     {
         return false;
     }
-    let mut observes = false;
+    let mut tokens = file.code_between(decl.first, decl.last).peekable();
     let mut did_set = false;
     let mut reads_old_value = false;
-    for token in file.code_between(decl.first, decl.last) {
-        match file.token_text(token) {
-            "willSet" => observes = true,
-            "didSet" => did_set = true,
-            "oldValue" => reads_old_value = true,
+    let mut previous: Option<&str> = None;
+    while let Some(token) = tokens.next() {
+        let text = file.token_text(token);
+        let next = tokens.peek().map(|&next| file.token_text(next));
+        let observer_position = !matches!(previous, Some("." | "func"));
+        match text {
+            "willSet" if observer_position && matches!(next, Some("(" | "{")) => return false,
+            "didSet" if observer_position && next == Some("(") => return false,
+            "didSet" if observer_position && next == Some("{") => did_set = true,
+            "oldValue" if did_set && previous != Some(".") => reads_old_value = true,
             _ => {}
         }
+        previous = Some(text);
     }
-    !observes && !(did_set && reads_old_value)
+    !(did_set && reads_old_value)
 }
 
-pub(super) fn plus_overloaded_here(file: &SourceFile, ty: Option<&str>) -> bool {
-    (0..file.decls.len()).filter_map(|index| plus_operand(file, index)).any(|operand| match (operand, ty) {
-        (Operand::Any, _) | (_, None) => true,
-        (Operand::Named(name), Some(ty)) => {
-            name == ty
-                || RECEIVER_PROTOCOLS.contains(&name)
-                || file.decls.iter().any(|decl| decl.kind == DeclKind::Protocol && decl.name.as_deref() == Some(name))
+pub(super) fn has_observers(file: &SourceFile, declared: usize) -> bool {
+    let decl = &file.decls[declared];
+    let mut tokens = file.code_between(decl.first, decl.last).peekable();
+    let mut previous: Option<&str> = None;
+    while let Some(token) = tokens.next() {
+        let text = file.token_text(token);
+        let next = tokens.peek().map(|&next| file.token_text(next));
+        if !matches!(previous, Some("." | "func"))
+            && matches!(text, "willSet" | "didSet")
+            && matches!(next, Some("(" | "{"))
+        {
+            return true;
         }
-    })
+        previous = Some(text);
+    }
+    false
+}
+
+struct PlusIndex<'a> {
+    any: bool,
+    named: HashSet<&'a str>,
+}
+
+pub(super) struct PlusOverloads<'a> {
+    file: &'a SourceFile,
+    index: OnceCell<PlusIndex<'a>>,
+}
+
+impl<'a> PlusOverloads<'a> {
+    pub(super) fn of(file: &'a SourceFile) -> Self {
+        Self { file, index: OnceCell::new() }
+    }
+
+    pub(super) fn overloaded(&self, ty: Option<&str>) -> bool {
+        let index = self.index.get_or_init(|| build_plus_index(self.file));
+        if index.any {
+            return true;
+        }
+        match ty {
+            None => !index.named.is_empty(),
+            Some(ty) => index.named.contains(ty),
+        }
+    }
+}
+
+fn build_plus_index(file: &SourceFile) -> PlusIndex<'_> {
+    let mut any = false;
+    let mut named = HashSet::new();
+    let mut protocols: Option<HashSet<&str>> = None;
+    for index in 0..file.decls.len() {
+        let Some(operand) = plus_operand(file, index) else { continue };
+        match operand {
+            Operand::Any => {
+                any = true;
+                break;
+            }
+            Operand::Named(name) => {
+                if RECEIVER_PROTOCOLS.contains(&name)
+                    || protocols
+                        .get_or_insert_with(|| {
+                            file.decls
+                                .iter()
+                                .filter(|decl| decl.kind == DeclKind::Protocol)
+                                .filter_map(|decl| decl.name.as_deref())
+                                .collect()
+                        })
+                        .contains(name)
+                {
+                    any = true;
+                    break;
+                }
+                named.insert(name);
+            }
+        }
+    }
+    PlusIndex { any, named }
 }
 
 pub(super) fn annotation(file: &SourceFile, node: usize) -> Option<&str> {
@@ -751,4 +827,71 @@ fn declares_type(file: &SourceFile, name: &str) -> bool {
     file.decls
         .iter()
         .any(|decl| (decl.kind.is_type() || decl.kind == DeclKind::Typealias) && decl.name.as_deref() == Some(name))
+}
+
+#[cfg(test)]
+#[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+mod tests {
+    use super::*;
+
+    fn property_index(file: &SourceFile, name: &str) -> usize {
+        file.decls.iter().position(|decl| decl.kind.is_property() && decl.name.as_deref() == Some(name)).unwrap()
+    }
+
+    #[test]
+    fn plainStorage_WithDidSetObservers_MatchesSe0268Semantics() {
+        let source = "final class C {\n  static let oldValue = 1\n  var plain: [Int] = []\n  var didSetUnused: [Int] = [] {\n    didSet { print(didSetUnused.count) }\n  }\n  var didSetOldValue: [Int] = [] {\n    didSet { print(oldValue.count) }\n  }\n  var didSetNamedUsed: [Int] = [] {\n    didSet(prev) { print(prev.count) }\n  }\n  var didSetNamedUnused: [Int] = [] {\n    didSet(prev) { print(\"changed\") }\n  }\n  var didSetExplicitOldValue: [Int] = [] {\n    didSet(oldValue) { print(\"changed\") }\n  }\n  var didSetMemberOldValue: [Int] = [] {\n    didSet { print(Self.oldValue) }\n  }\n  var didSetCallsMethodNamedDidSet: [Int] = [] {\n    didSet { logger.didSet(1) }\n  }\n  var willSetUnused: [Int] = [] {\n    willSet { print(\"will\") }\n  }\n  var willSetNamed: [Int] = [] {\n    willSet(next) { print(next.count) }\n  }\n}\n";
+        let file = SourceFile::parse("C.swift", source.to_string());
+
+        for (name, expected_plain, expected_observers) in [
+            ("plain", true, false),
+            ("didSetUnused", true, true),
+            ("didSetOldValue", false, true),
+            ("didSetNamedUsed", false, true),
+            ("didSetNamedUnused", false, true),
+            ("didSetExplicitOldValue", false, true),
+            ("didSetMemberOldValue", true, true),
+            ("didSetCallsMethodNamedDidSet", true, true),
+            ("willSetUnused", false, true),
+            ("willSetNamed", false, true),
+        ] {
+            let index = property_index(&file, name);
+            assert_eq!(plain_storage(&file, index), expected_plain, "plain_storage({name})");
+            assert_eq!(has_observers(&file, index), expected_observers, "has_observers({name})");
+        }
+    }
+
+    #[test]
+    fn plusOverloads_WithCachedFileIndex_FollowsOperandTypesAndProtocols() {
+        let none = SourceFile::parse("None.swift", "var s = \"\"\n".to_string());
+        let plus_none = PlusOverloads::of(&none);
+        assert!(!plus_none.overloaded(None));
+        assert!(!plus_none.overloaded(Some("String")));
+
+        let named = SourceFile::parse(
+            "Named.swift",
+            "func + (lhs: String, rhs: Int) -> String { lhs }\nstruct Vec {}\nfunc + (lhs: Vec, rhs: Vec) -> Vec { lhs }\n"
+                .to_string(),
+        );
+        let plus_named = PlusOverloads::of(&named);
+        assert!(plus_named.overloaded(None));
+        assert!(plus_named.overloaded(Some("String")));
+        assert!(plus_named.overloaded(Some("Vec")));
+        assert!(!plus_named.overloaded(Some("Array")));
+
+        let protocol_local = SourceFile::parse(
+            "Proto.swift",
+            "protocol Joinable {}\nextension Joinable {\n  static func + (lhs: Self, rhs: Int) -> Self { lhs }\n}\n"
+                .to_string(),
+        );
+        let plus_proto = PlusOverloads::of(&protocol_local);
+        assert!(plus_proto.overloaded(None));
+        assert!(plus_proto.overloaded(Some("String")));
+        assert!(plus_proto.overloaded(Some("Array")));
+
+        let generic = SourceFile::parse("Gen.swift", "func + <T>(lhs: T, rhs: Int) -> T { lhs }\n".to_string());
+        let plus_gen = PlusOverloads::of(&generic);
+        assert!(plus_gen.overloaded(None));
+        assert!(plus_gen.overloaded(Some("Data")));
+    }
 }

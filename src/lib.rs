@@ -56,6 +56,8 @@ pub(crate) mod norms;
 pub(crate) mod objc;
 pub(crate) mod obsolete;
 pub(crate) mod panic_probe;
+#[expect(clippy::disallowed_methods, reason = "parses Apple XML and OpenStep property list syntax as Apple defines it")]
+pub(crate) mod plist;
 pub(crate) mod preprocess;
 #[expect(
     clippy::disallowed_methods,
@@ -64,6 +66,11 @@ pub(crate) mod preprocess;
 pub(crate) mod project;
 #[cfg_attr(test, expect(clippy::disallowed_methods, reason = "tests read the text of the reports"))]
 pub(crate) mod report;
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads project-relative resource paths, Xcode build setting variables, and xcconfig directives as Xcode defines them"
+)]
+pub(crate) mod resources;
 #[expect(
     clippy::disallowed_methods,
     reason = "reads SDK module files, swiftinterface declarations and the names of module bundles"

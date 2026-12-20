@@ -230,11 +230,7 @@ enum RowsIn {
 }
 
 fn decl_index_of(file: &SourceFile, node: usize) -> Option<usize> {
-    let span = &file.syntax.nodes[node];
-    let (start, end) = (span.start as usize, span.end as usize);
-    (0..file.decls.len())
-        .filter(|&index| (start..end).contains(&file.tokens[file.decls[index].keyword].start()))
-        .min_by_key(|&index| file.tokens[file.decls[index].keyword].start())
+    decl_at_node(file, node)
 }
 
 fn view_returned(file: &SourceFile, decl: &crate::syntax::Decl) -> bool {
@@ -426,9 +422,17 @@ fn modified_view(file: &SourceFile, mut node: usize) -> usize {
     node
 }
 
+#[derive(Clone, Copy)]
+enum ConditionKind {
+    MissingElse,
+    EmptyIfBranch,
+    EmptySwitchCase,
+    Available,
+}
+
 #[derive(Default)]
 struct Rows {
-    conditions: Vec<(usize, Vec<&'static str>)>,
+    conditions: Vec<(usize, ConditionKind, Vec<&'static str>)>,
     erased: Vec<(usize, &'static str, Vec<&'static str>)>,
 }
 
@@ -456,16 +460,100 @@ fn branch_rows(file: &SourceFile, statement: usize, passed: &[&'static str], row
     }
 }
 
+fn empty_view_roots(file: &SourceFile, block: usize, allow_empty_block: bool, roots: &mut Vec<&'static str>) -> bool {
+    let statements: Vec<usize> = block_statements(file, block).collect();
+    if statements.is_empty() {
+        return allow_empty_block;
+    }
+    let [statement] = statements[..] else { return false };
+    let view = modified_view(file, statement);
+    if let Some((_, root)) = view_call(file, view, "EmptyView") {
+        roots.push(root);
+        return true;
+    }
+    if let Some((_, group_root)) = view_call(file, view, "Group")
+        && let Some(content) = foreach_content(file, view)
+    {
+        let before = roots.len();
+        roots.push(group_root);
+        if empty_view_roots(file, content, true, roots) {
+            return true;
+        }
+        roots.truncate(before);
+    }
+    false
+}
+
+fn collect_if_branches(file: &SourceFile, statement: usize, branches: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    for part in syntax.children(statement) {
+        match syntax.kind(part) {
+            NodeKind::CodeBlock => branches.push(part),
+            NodeKind::IfExpr | NodeKind::ElseClause => collect_if_branches(file, part, branches),
+            _ => {}
+        }
+    }
+}
+
+fn empty_if_branch_roots(file: &SourceFile, statement: usize) -> Option<Vec<&'static str>> {
+    let mut branches = Vec::new();
+    collect_if_branches(file, statement, &mut branches);
+    if branches.len() < 2 {
+        return None;
+    }
+    let mut roots = Vec::new();
+    let mut any_empty = false;
+    let mut any_non_empty = false;
+    for branch in branches {
+        if empty_view_roots(file, branch, true, &mut roots) {
+            any_empty = true;
+        } else {
+            any_non_empty = true;
+        }
+    }
+    (any_empty && any_non_empty).then_some(roots)
+}
+
+fn empty_switch_case_roots(file: &SourceFile, statement: usize) -> Option<Vec<&'static str>> {
+    let syntax = &file.syntax;
+    let mut roots = Vec::new();
+    let mut any_empty = false;
+    let mut any_non_empty = false;
+    for case in syntax.children(statement).into_iter().filter(|&part| syntax.kind(part) == NodeKind::SwitchCase) {
+        if empty_view_roots(file, case, false, &mut roots) {
+            any_empty = true;
+        } else {
+            any_non_empty = true;
+        }
+    }
+    (any_empty && any_non_empty).then_some(roots)
+}
+
 fn row_views(file: &SourceFile, statement: usize, passed: &[&'static str], rows: &mut Rows) {
     let syntax = &file.syntax;
     match syntax.kind(statement) {
         NodeKind::IfExpr => {
-            if lacks_else(file, statement) && !only_unavailability(file, statement) {
-                rows.conditions.push((statement, passed.to_vec()));
+            if has_available_condition(file, statement) {
+                rows.conditions.push((statement, ConditionKind::Available, passed.to_vec()));
+            } else if !only_unavailability(file, statement) {
+                if lacks_else(file, statement) {
+                    rows.conditions.push((statement, ConditionKind::MissingElse, passed.to_vec()));
+                } else if let Some(extra) = empty_if_branch_roots(file, statement) {
+                    let mut through = passed.to_vec();
+                    through.extend(extra);
+                    rows.conditions.push((statement, ConditionKind::EmptyIfBranch, through));
+                }
             }
             branch_rows(file, statement, passed, rows);
         }
-        NodeKind::SwitchExpr => branch_rows(file, statement, passed, rows),
+        NodeKind::SwitchExpr => {
+            if let Some(extra) = empty_switch_case_roots(file, statement) {
+                let mut through = passed.to_vec();
+                through.extend(extra);
+                rows.conditions.push((statement, ConditionKind::EmptySwitchCase, through));
+            }
+            branch_rows(file, statement, passed, rows);
+        }
         NodeKind::ReturnStmt => {
             if let Some(value) = syntax.children(statement).first() {
                 row_views(file, value, passed, rows);
@@ -530,12 +618,18 @@ fn availability_conditions(file: &SourceFile, statement: usize) -> Option<Vec<bo
     (!conditions.is_empty()).then_some(conditions)
 }
 
-fn only_unavailability(file: &SourceFile, statement: usize) -> bool {
-    availability_conditions(file, statement).is_some_and(|conditions| !conditions.contains(&true))
+#[expect(clippy::disallowed_methods, reason = "`#available` is Swift's availability condition")]
+fn has_available_condition(file: &SourceFile, statement: usize) -> bool {
+    let syntax = &file.syntax;
+    syntax
+        .children(statement)
+        .into_iter()
+        .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement)
+        .any(|condition| node_text(file, condition).starts_with("#available"))
 }
 
-fn only_availability(file: &SourceFile, statement: usize) -> bool {
-    availability_conditions(file, statement).is_some()
+fn only_unavailability(file: &SourceFile, statement: usize) -> bool {
+    availability_conditions(file, statement).is_some_and(|conditions| !conditions.contains(&true))
 }
 
 pub(super) struct ForEachConstantViews;
@@ -544,7 +638,7 @@ impl Norm for ForEachConstantViews {
     norm_meta! {
         id: "foreach-constant-views",
         group: Idioms,
-        description: "Make each `ForEach` element in a `List`, `LazyVStack`, `LazyHStack` or `Table` produce a constant number of views: do not put an `if` without `else` or an `AnyView`, with or without modifiers, among the views its content makes, alone or beside other views or inside a `Group`; wrap the condition in a `VStack`, `HStack` or `ZStack`",
+        description: "Make each `ForEach` element in a `List`, `LazyVStack`, `LazyHStack` or `Table` produce a constant number of views: do not put an `if` without `else`, a branch returning `EmptyView()`, a `#available` check, or an `AnyView`, with or without modifiers, among the views its content makes, alone or beside other views or inside a `Group`; wrap the condition in a `VStack`, `HStack` or `ZStack`",
         scan_needs: crate::module::ScanNeeds::LAZY_ROWS,
         references: &[
             "https://developer.apple.com/documentation/swiftui/foreach",
@@ -586,22 +680,27 @@ impl Norm for ForEachConstantViews {
             for statement in returns {
                 row_views(file, statement, &passed, &mut rows);
             }
-            rows.conditions.retain(|&(statement, _)| {
+            rows.conditions.retain(|&(statement, ..)| {
                 syntax.of_kind_within(NodeKind::ReturnStmt, statement).all(|exit| owner(file, exit) != Some(content))
             });
-            rows.conditions.sort_unstable_by_key(|&(statement, _)| statement);
-            rows.conditions.dedup_by_key(|&mut (statement, _)| statement);
-            for (statement, through) in rows.conditions {
+            rows.conditions.sort_unstable_by_key(|&(statement, ..)| statement);
+            rows.conditions.dedup_by_key(|&mut (statement, ..)| statement);
+            for (statement, kind, through) in rows.conditions {
                 let Some(&keyword) = file.code_of(statement).first() else { continue };
                 let token = file.code_token(keyword);
-                let message = if only_availability(file, statement) {
-                    format!(
-                        "Give each `ForEach` element in {place} a constant number of views: this `#available` has no `else`, so SwiftUI builds an `AnyView` for it and cannot tell how many views a row makes. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or give it an `else`."
-                    )
-                } else {
-                    format!(
+                let message = match kind {
+                    ConditionKind::Available => format!(
+                        "Give each `ForEach` element in {place} a constant number of views: SwiftUI erases a `#available` branch to `AnyView` and cannot tell how many views a row makes. Wrap the condition in a `VStack`, `HStack` or `ZStack`."
+                    ),
+                    ConditionKind::MissingElse => format!(
                         "Give each `ForEach` element in {place} a constant number of views: this `if` has no `else`, so a row can be empty. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
-                    )
+                    ),
+                    ConditionKind::EmptyIfBranch => format!(
+                        "Give each `ForEach` element in {place} a constant number of views: a branch of this `if` returns `EmptyView()`, so a row can be empty. Wrap the condition in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
+                    ),
+                    ConditionKind::EmptySwitchCase => format!(
+                        "Give each `ForEach` element in {place} a constant number of views: a case of this `switch` returns `EmptyView()`, so a row can be empty. Wrap the `switch` in a `VStack`, `HStack` or `ZStack`, or filter the collection first."
+                    ),
                 };
                 reporter.report(token.start(), token.end(), message);
                 reporter.unless(Query::Global(foreach_root.to_string()));
@@ -635,12 +734,13 @@ impl Norm for ForEachConstantViews {
         Examples {
             valid: strings(&[
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        VStack {\n          if item.isVisible { Text(item.name) }\n        }\n      }\n    }\n  }\n}",
-                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) } else { EmptyView() }\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) } else { Text(\"Hidden\") }\n      }\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    VStack {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) }\n      }\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    LazyVStack {\n      ForEach(items) { item in\n        Text(item.name)\n      }\n    }\n  }\n}",
             ]),
             invalid: strings(&[
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) }\n        ^^\n      }\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        if item.isVisible { Text(item.name) } else { EmptyView() }\n        ^^\n      }\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    LazyVStack {\n      ForEach(items) { item in\n        AnyView(Text(item.name))\n        ^^^^^^^\n      }\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        Text(item.name)\n        if item.isNew { Text(\"New\") }\n        ^^\n      }\n    }\n  }\n}",
                 "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    List {\n      ForEach(items) { item in\n        AnyView(Text(item.name)).padding()\n        ^^^^^^^\n      }\n    }\n  }\n}",
@@ -668,45 +768,264 @@ fn view_conformance(file: &SourceFile, declaration: usize) -> Option<&'static st
     })
 }
 
-fn syntax_declaration(file: &SourceFile, declaration: usize) -> Option<usize> {
-    let decl = &file.decls[declaration];
-    let kind = match decl.kind {
-        SourceDeclKind::Class => DeclKind::Class,
-        SourceDeclKind::Struct => DeclKind::Struct,
-        SourceDeclKind::Enum => DeclKind::Enum,
-        SourceDeclKind::Actor => DeclKind::Actor,
-        SourceDeclKind::Extension => DeclKind::Extension,
-        _ => return None,
-    };
-    let keyword = file.tokens[decl.keyword].start();
-    file.syntax.of_kind(NodeKind::Decl(kind)).find(|&node| {
-        let span = &file.syntax.nodes[node];
-        span.start as usize <= keyword && keyword < span.end as usize
-    })
+fn decl_at_node(file: &SourceFile, node: usize) -> Option<usize> {
+    let span = file.syntax.nodes[node];
+    let first = file.decls.partition_point(|decl| file.tokens[decl.keyword].start() < span.start as usize);
+    file.decls.get(first).is_some_and(|decl| file.tokens[decl.keyword].start() < span.end as usize).then_some(first)
 }
 
-fn owner_view_root(file: &SourceFile, owner: usize) -> Option<&'static str> {
-    let decl = &file.decls[owner];
-    if let Some(node) = syntax_declaration(file, owner)
-        && let Some(root) = view_conformance(file, node)
-    {
-        return Some(root);
+fn decl_kind_matches(source: SourceDeclKind, syntax: DeclKind) -> bool {
+    matches!(
+        (source, syntax),
+        (SourceDeclKind::Class, DeclKind::Class)
+            | (SourceDeclKind::Struct, DeclKind::Struct)
+            | (SourceDeclKind::Enum, DeclKind::Enum)
+            | (SourceDeclKind::Actor, DeclKind::Actor)
+            | (SourceDeclKind::Extension, DeclKind::Extension)
+            | (SourceDeclKind::Func, DeclKind::Func)
+            | (SourceDeclKind::Init, DeclKind::Init)
+            | (SourceDeclKind::Deinit, DeclKind::Deinit)
+            | (SourceDeclKind::Subscript, DeclKind::Subscript)
+            | (SourceDeclKind::Var, DeclKind::Var)
+            | (SourceDeclKind::Let, DeclKind::Let)
+    )
+}
+
+#[derive(Clone)]
+enum MemberBase {
+    Off,
+    Main(Option<&'static str>),
+    MainWhenActor(String),
+    Helper { owner: String, member: usize, method: String, elsewhere: Option<String> },
+}
+
+struct DeclIndex<'a> {
+    decl_to_node: Vec<Option<usize>>,
+    type_decls_by_name: HashMap<&'a str, Vec<usize>>,
+    reactive_decl_names: HashSet<&'a str>,
+    owner_view_roots: Vec<Option<Option<&'static str>>>,
+    member_bases: Vec<Option<MemberBase>>,
+}
+
+impl<'a> DeclIndex<'a> {
+    fn new(file: &'a SourceFile) -> Self {
+        let count = file.decls.len();
+        let mut decl_to_node: Vec<Option<usize>> = vec![None; count];
+        let syntax = &file.syntax;
+        for kind in [
+            DeclKind::Class,
+            DeclKind::Struct,
+            DeclKind::Enum,
+            DeclKind::Actor,
+            DeclKind::Extension,
+            DeclKind::Func,
+            DeclKind::Init,
+            DeclKind::Deinit,
+            DeclKind::Subscript,
+            DeclKind::Var,
+            DeclKind::Let,
+        ] {
+            for node in syntax.of_kind(NodeKind::Decl(kind)) {
+                let Some(first) = decl_at_node(file, node) else { continue };
+                let keyword = file.decls[first].keyword;
+                let span = syntax.nodes[node];
+                let width = span.end - span.start;
+                let mut idx = first;
+                while let Some(decl) = file.decls.get(idx) {
+                    if decl.keyword != keyword {
+                        break;
+                    }
+                    if decl_kind_matches(decl.kind, kind) {
+                        let replace = decl_to_node[idx].is_none_or(|existing| {
+                            let existing_span = syntax.nodes[existing];
+                            width < existing_span.end - existing_span.start
+                        });
+                        if replace {
+                            decl_to_node[idx] = Some(node);
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        let mut type_decls_by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut reactive_decl_names: HashSet<&'a str> = HashSet::new();
+        for (index, decl) in file.decls.iter().enumerate() {
+            if let Some(name) = decl.name.as_deref() {
+                if matches!(
+                    decl.kind,
+                    SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum | SourceDeclKind::Actor
+                ) {
+                    type_decls_by_name.entry(name).or_default().push(index);
+                }
+                if decl.type_annotation.as_deref().is_some_and(reactive_type) {
+                    reactive_decl_names.insert(name);
+                }
+            }
+        }
+        Self {
+            decl_to_node,
+            type_decls_by_name,
+            reactive_decl_names,
+            owner_view_roots: vec![None; count],
+            member_bases: vec![None; count],
+        }
     }
-    if decl.kind != SourceDeclKind::Extension {
-        return None;
+
+    fn syntax_node(&self, declaration: usize) -> Option<usize> {
+        self.decl_to_node.get(declaration).copied().flatten()
     }
-    let name = decl.name.as_deref()?;
-    file.decls.iter().enumerate().find_map(|(index, candidate)| {
-        if matches!(
-            candidate.kind,
-            SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum | SourceDeclKind::Actor
-        ) && candidate.name.as_deref() == Some(name)
+
+    fn owner_view_root(&mut self, file: &SourceFile, owner: usize) -> Option<&'static str> {
+        if let Some(cached) = self.owner_view_roots[owner] {
+            return cached;
+        }
+        let found = if let Some(node) = self.syntax_node(owner)
+            && let Some(root) = view_conformance(file, node)
         {
-            syntax_declaration(file, index).and_then(|node| view_conformance(file, node))
+            Some(root)
+        } else if file.decls[owner].kind == SourceDeclKind::Extension
+            && let Some(name) = file.decls[owner].name.as_deref()
+            && let Some(candidates) = self.type_decls_by_name.get(name)
+        {
+            candidates
+                .iter()
+                .copied()
+                .find_map(|index| self.syntax_node(index).and_then(|node| view_conformance(file, node)))
         } else {
             None
+        };
+        self.owner_view_roots[owner] = Some(found);
+        found
+    }
+
+    fn main_actor_isolated(&self, file: &SourceFile, member: usize) -> bool {
+        let mut current = Some(member);
+        while let Some(index) = current {
+            let decl = &file.decls[index];
+            if decl.kind == SourceDeclKind::Actor
+                || decl.has_modifier("nonisolated")
+                || decl.has_attribute("@concurrent")
+            {
+                return false;
+            }
+            if decl.has_attribute("@MainActor") {
+                return true;
+            }
+            if decl.kind == SourceDeclKind::Extension
+                && let Some(name) = decl.name.as_deref()
+                && let Some(candidates) = self.type_decls_by_name.get(name)
+                && candidates.iter().any(|&index| {
+                    let extended = &file.decls[index];
+                    extended.kind != SourceDeclKind::Actor
+                        && extended.has_attribute("@MainActor")
+                        && !extended.has_modifier("nonisolated")
+                })
+            {
+                return true;
+            }
+            if matches!(decl.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum) {
+                return false;
+            }
+            current = decl.parent;
         }
-    })
+        false
+    }
+
+    fn extended_type_declared_elsewhere(&self, file: &SourceFile, member: usize) -> Option<String> {
+        let mut current = Some(member);
+        while let Some(index) = current {
+            let decl = &file.decls[index];
+            if decl.kind == SourceDeclKind::Actor
+                || decl.has_modifier("nonisolated")
+                || decl.has_attribute("@concurrent")
+            {
+                return None;
+            }
+            if decl.kind == SourceDeclKind::Extension {
+                let declared_here =
+                    decl.name.as_deref().and_then(|name| self.type_decls_by_name.get(name)).is_some_and(|candidates| {
+                        candidates.iter().any(|&index| file.decls[index].kind != SourceDeclKind::Actor)
+                    });
+                return if declared_here { None } else { decl.name.clone() };
+            }
+            if matches!(decl.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum) {
+                return None;
+            }
+            current = decl.parent;
+        }
+        None
+    }
+
+    fn parameter_labels<'b>(&self, file: &'b SourceFile, member: usize) -> Vec<&'b str> {
+        self.syntax_node(member)
+            .filter(|&node| file.syntax.kind(node) == NodeKind::Decl(DeclKind::Func))
+            .map_or_else(Vec::new, |function| parameter_labels_of_function(file, function))
+    }
+
+    fn main_thread_lifecycle(&self, file: &SourceFile, member: usize) -> bool {
+        let decl = &file.decls[member];
+        if decl.kind != SourceDeclKind::Func || decl.context != Context::TypeBody {
+            return false;
+        }
+        match decl.name.as_deref() {
+            Some("viewDidLoad" | "viewWillAppear") => decl.has_modifier("override"),
+            Some("tableView") => self.parameter_labels(file, member) == ["_", "cellForRowAt"],
+            Some("collectionView") => self.parameter_labels(file, member) == ["_", "cellForItemAt"],
+            _ => false,
+        }
+    }
+
+    fn member_base(&mut self, file: &SourceFile, member: usize) -> MemberBase {
+        if let Some(cached) = &self.member_bases[member] {
+            return cached.clone();
+        }
+        let decl = &file.decls[member];
+        let base = if decl.kind == SourceDeclKind::Deinit {
+            MemberBase::Off
+        } else if self.main_actor_isolated(file, member) || self.main_thread_lifecycle(file, member) {
+            MemberBase::Main(None)
+        } else {
+            let elsewhere = self.extended_type_declared_elsewhere(file, member);
+            match decl.parent {
+                None => MemberBase::Off,
+                Some(owner) => {
+                    let in_view_body = decl.kind == SourceDeclKind::Var
+                        && decl.name.as_deref() == Some("body")
+                        && decl.computed
+                        && !decl.is_static();
+                    let initial_value = decl.is_stored_instance_property() && !decl.has_modifier("nonisolated");
+                    if decl.context == Context::TypeBody
+                        && (in_view_body || decl.kind == SourceDeclKind::Init || initial_value)
+                    {
+                        match self.owner_view_root(file, owner) {
+                            Some(root) => MemberBase::Main(Some(root)),
+                            None => elsewhere.map_or(MemberBase::Off, MemberBase::MainWhenActor),
+                        }
+                    } else {
+                        match (&decl.name, &file.decls[owner].name) {
+                            (Some(method), Some(owner))
+                                if decl.kind == SourceDeclKind::Func
+                                    && decl.context == Context::TypeBody
+                                    && !decl.has_modifier("nonisolated")
+                                    && !decl.has_attribute("@concurrent") =>
+                            {
+                                MemberBase::Helper {
+                                    owner: owner.to_string(),
+                                    member,
+                                    method: method.to_string(),
+                                    elsewhere,
+                                }
+                            }
+                            _ => elsewhere.map_or(MemberBase::Off, MemberBase::MainWhenActor),
+                        }
+                    }
+                }
+            }
+        };
+        self.member_bases[member] = Some(base.clone());
+        base
+    }
 }
 
 fn in_closure(file: &SourceFile, node: usize) -> bool {
@@ -822,8 +1141,8 @@ impl Norm for ExpensiveInitInBody {
             return Ok(());
         }
         let syntax = &file.syntax;
-        let mut calls: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
-        calls.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+        let mut index = DeclIndex::new(file);
+        let mut calls: Option<Vec<usize>> = None;
         for property in &file.decls {
             if property.kind != SourceDeclKind::Var
                 || property.name.as_deref() != Some("body")
@@ -833,11 +1152,16 @@ impl Norm for ExpensiveInitInBody {
                 continue;
             }
             let Some(owner) = property.parent else { continue };
-            let Some(view_root) = owner_view_root(file, owner) else { continue };
+            let Some(view_root) = index.owner_view_root(file, owner) else { continue };
             let Some((open, close)) = property.body else { continue };
+            let calls = calls.get_or_insert_with(|| {
+                let mut collected: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
+                collected.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+                collected
+            });
             let start = file.tokens[open].end();
             let end = file.tokens[close].start();
-            for call in function_calls_within(syntax, &calls, start, end) {
+            for call in function_calls_within(syntax, calls, start, end) {
                 let node = &syntax.nodes[call];
                 if (node.end as usize) > end || in_closure(file, call) {
                     continue;
@@ -909,14 +1233,7 @@ const SYNCHRONOUS_READS: [(&str, &str, &[&str]); 12] = [
 ];
 const MAIN_CALLBACKS: [&str; 8] =
     ["onAppear", "onChange", "onChanged", "onEnded", "onDisappear", "onTapGesture", "onLongPressGesture", "onSubmit"];
-const MAIN_QUEUE_DISPATCHES: [(&str, &str); 6] = [
-    ("DispatchQueue.main.async", "DispatchQueue"),
-    ("DispatchQueue.main.sync", "DispatchQueue"),
-    ("DispatchQueue.main.asyncAfter", "DispatchQueue"),
-    ("Dispatch.DispatchQueue.main.async", "Dispatch"),
-    ("Dispatch.DispatchQueue.main.sync", "Dispatch"),
-    ("Dispatch.DispatchQueue.main.asyncAfter", "Dispatch"),
-];
+const MAIN_QUEUE_DISPATCHES: [&str; 4] = ["async", "sync", "asyncAfter", "asyncAndWait"];
 const SYNCHRONOUS_ITERATORS: [&str; 22] = [
     "map",
     "compactMap",
@@ -1144,6 +1461,15 @@ fn url_property(
     declared: usize,
     source: fn(&SourceFile, usize) -> Option<&'static str>,
 ) -> Option<&'static str> {
+    url_property_with_node(file, declared, None, source)
+}
+
+fn url_property_with_node(
+    file: &SourceFile,
+    declared: usize,
+    node: Option<usize>,
+    source: fn(&SourceFile, usize) -> Option<&'static str>,
+) -> Option<&'static str> {
     let decl = &file.decls[declared];
     let name = decl.name.as_deref()?;
     let constant = decl.kind == SourceDeclKind::Let
@@ -1159,7 +1485,7 @@ fn url_property(
         });
     }
     if decl.kind == SourceDeclKind::Var && decl.computed {
-        let result = result_expression(file, declaration_node(file, declared)?)?;
+        let result = result_expression(file, node.or_else(|| declaration_node(file, declared))?)?;
         return url_source(file, result, false, source);
     }
     None
@@ -1201,7 +1527,12 @@ fn url_function_result(
 }
 
 pub(crate) fn http_url_members(file: &SourceFile, mut found: impl FnMut(&str, &str)) {
-    for (index, decl) in file.decls.iter().enumerate() {
+    #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+    if !file.text.contains("URL") {
+        return;
+    }
+    let index = DeclIndex::new(file);
+    for (decl_index, decl) in file.decls.iter().enumerate() {
         let owner = match decl.context {
             Context::TypeBody => decl.parent.and_then(|parent| file.decls[parent].name.as_deref()),
             Context::File => Some(""),
@@ -1210,14 +1541,17 @@ pub(crate) fn http_url_members(file: &SourceFile, mut found: impl FnMut(&str, &s
         let (Some(owner), Some(name)) = (owner, decl.name.as_deref()) else { continue };
         let owner = owner.split('<').next().unwrap_or(owner).rsplit('.').next().unwrap_or(owner).trim();
         if decl.kind == SourceDeclKind::Func {
-            let yields_http = parameter_labels(file, index).is_empty()
-                && declaration_node(file, index)
+            let yields_http = index.parameter_labels(file, decl_index).is_empty()
+                && index
+                    .syntax_node(decl_index)
                     .and_then(|node| result_expression(file, node))
                     .is_some_and(|result| url_source(file, result, false, http_url_call).is_some());
             if yields_http {
                 found(owner, &format!("{name}()"));
             }
-        } else if decl.kind.is_property() && url_property(file, index, http_url_call).is_some() {
+        } else if decl.kind.is_property()
+            && url_property_with_node(file, decl_index, index.syntax_node(decl_index), http_url_call).is_some()
+        {
             found(owner, name);
         }
     }
@@ -1407,64 +1741,22 @@ fn enclosing_member(file: &SourceFile, node: usize) -> Option<usize> {
         ) {
             return None;
         }
-        let span = syntax.nodes[ancestor];
-        let index = file.decls.iter().position(|decl| {
-            let at = file.tokens[decl.keyword].start();
-            span.start as usize <= at && at < span.end as usize
-        })?;
+        let index = decl_at_node(file, ancestor)?;
         let decl = &file.decls[index];
         (!(decl.kind.is_property() && decl.context == Context::CodeBody)).then_some(index)
     })
 }
 
-fn main_actor_isolated(file: &SourceFile, member: usize) -> bool {
-    let mut current = Some(member);
-    while let Some(index) = current {
-        let decl = &file.decls[index];
-        if decl.kind == SourceDeclKind::Actor || decl.has_modifier("nonisolated") || decl.has_attribute("@concurrent") {
-            return false;
-        }
-        if decl.has_attribute("@MainActor") {
-            return true;
-        }
-        if decl.kind == SourceDeclKind::Extension
-            && file.decls.iter().any(|extended| {
-                matches!(extended.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum)
-                    && extended.name == decl.name
-                    && extended.has_attribute("@MainActor")
-                    && !extended.has_modifier("nonisolated")
-            })
-        {
-            return true;
-        }
-        if matches!(decl.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum) {
-            return false;
-        }
-        current = decl.parent;
-    }
-    false
-}
-
-fn extended_type_declared_elsewhere(file: &SourceFile, member: usize) -> Option<String> {
-    let mut current = Some(member);
-    while let Some(index) = current {
-        let decl = &file.decls[index];
-        if decl.kind == SourceDeclKind::Actor || decl.has_modifier("nonisolated") || decl.has_attribute("@concurrent") {
-            return None;
-        }
-        if decl.kind == SourceDeclKind::Extension {
-            let declared_here = file.decls.iter().any(|declared| {
-                matches!(declared.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum)
-                    && declared.name == decl.name
-            });
-            return if declared_here { None } else { decl.name.clone() };
-        }
-        if matches!(decl.kind, SourceDeclKind::Class | SourceDeclKind::Struct | SourceDeclKind::Enum) {
-            return None;
-        }
-        current = decl.parent;
-    }
-    None
+fn parameter_labels_of_function(file: &SourceFile, function: usize) -> Vec<&str> {
+    let syntax = &file.syntax;
+    syntax
+        .of_kind_within(NodeKind::Parameter, function)
+        .filter(|&parameter| {
+            syntax.ancestors(parameter).find(|&ancestor| syntax.kind(ancestor) == NodeKind::Decl(DeclKind::Func))
+                == Some(function)
+        })
+        .filter_map(|parameter| file.code_of(parameter).first().map(|&token| unquoted(file.code_text(token))))
+        .collect()
 }
 
 fn parameter_labels(file: &SourceFile, member: usize) -> Vec<&str> {
@@ -1480,27 +1772,7 @@ fn parameter_labels(file: &SourceFile, member: usize) -> Vec<&str> {
     else {
         return Vec::new();
     };
-    syntax
-        .of_kind_within(NodeKind::Parameter, function)
-        .filter(|&parameter| {
-            syntax.ancestors(parameter).find(|&ancestor| syntax.kind(ancestor) == NodeKind::Decl(DeclKind::Func))
-                == Some(function)
-        })
-        .filter_map(|parameter| file.code_of(parameter).first().map(|&token| unquoted(file.code_text(token))))
-        .collect()
-}
-
-fn main_thread_lifecycle(file: &SourceFile, member: usize) -> bool {
-    let decl = &file.decls[member];
-    if decl.kind != SourceDeclKind::Func || decl.context != Context::TypeBody {
-        return false;
-    }
-    match decl.name.as_deref() {
-        Some("viewDidLoad" | "viewWillAppear") => decl.has_modifier("override"),
-        Some("tableView") => parameter_labels(file, member) == ["_", "cellForRowAt"],
-        Some("collectionView") => parameter_labels(file, member) == ["_", "cellForItemAt"],
-        _ => false,
-    }
+    parameter_labels_of_function(file, function)
 }
 
 const REACTIVE_MEMBERS: [&str; 7] =
@@ -1554,16 +1826,14 @@ fn reactive_type(written: &str) -> bool {
     REACTIVE_TYPES.contains(&outermost.as_str())
 }
 
-fn reactive_name(file: &SourceFile, name: &str, at: usize) -> bool {
+fn reactive_name(file: &SourceFile, index: &DeclIndex<'_>, name: &str, at: usize) -> bool {
     REACTIVE_MEMBERS.contains(&name)
         || REACTIVE_SOURCES.contains(&name)
+        || index.reactive_decl_names.contains(name)
         || file.bindings().parameter_of(name, at).is_some_and(|parameter| reactive_type(node_text(file, parameter)))
-        || file.decls.iter().any(|decl| {
-            decl.name.as_deref() == Some(name) && decl.type_annotation.as_deref().is_some_and(reactive_type)
-        })
 }
 
-fn reactive_receiver(file: &SourceFile, callee: usize) -> bool {
+fn reactive_receiver(file: &SourceFile, index: &DeclIndex<'_>, callee: usize) -> bool {
     let syntax = &file.syntax;
     let mut node = callee;
     while let Some(base) = syntax.children(node).first() {
@@ -1573,7 +1843,7 @@ fn reactive_receiver(file: &SourceFile, callee: usize) -> bool {
             NodeKind::FunctionCallExpr => None,
             _ => return false,
         };
-        if named.is_some_and(|name| reactive_name(file, name, syntax.nodes[base].start as usize)) {
+        if named.is_some_and(|name| reactive_name(file, index, name, syntax.nodes[base].start as usize)) {
             return true;
         }
         node = base;
@@ -1606,43 +1876,149 @@ fn button_action(file: &SourceFile, button: usize, closure: usize) -> bool {
 }
 
 fn main_queue_root(file: &SourceFile, callee: usize) -> Option<&'static str> {
-    let text: String = node_text(file, callee).chars().filter(|c| !c.is_whitespace()).collect();
-    let (_, root) = MAIN_QUEUE_DISPATCHES.into_iter().find(|&(written, _)| written == text)?;
-    (!file.bindings().hides(root, file.syntax.nodes[callee].start as usize)).then_some(root)
+    let (root, method) = match *file.code_of(callee) {
+        [queue, dot1, main, dot2, method]
+            if unquoted(file.code_text(queue)) == "DispatchQueue"
+                && file.code_text(dot1) == "."
+                && unquoted(file.code_text(main)) == "main"
+                && file.code_text(dot2) == "." =>
+        {
+            ("DispatchQueue", unquoted(file.code_text(method)))
+        }
+        [module, dot0, queue, dot1, main, dot2, method]
+            if unquoted(file.code_text(module)) == "Dispatch"
+                && file.code_text(dot0) == "."
+                && unquoted(file.code_text(queue)) == "DispatchQueue"
+                && file.code_text(dot1) == "."
+                && unquoted(file.code_text(main)) == "main"
+                && file.code_text(dot2) == "." =>
+        {
+            ("Dispatch", unquoted(file.code_text(method)))
+        }
+        _ => return None,
+    };
+    (MAIN_QUEUE_DISPATCHES.contains(&method) && !file.bindings().hides(root, file.syntax.nodes[callee].start as usize))
+        .then_some(root)
 }
 
-fn property_declaration(file: &SourceFile, closure: usize) -> Option<usize> {
+fn main_actor_call_root(file: &SourceFile, callee: usize, closure: usize) -> Option<&'static str> {
+    let (root, method) = match *file.code_of(callee) {
+        [actor, dot, method] if unquoted(file.code_text(actor)) == "MainActor" && file.code_text(dot) == "." => {
+            ("MainActor", unquoted(file.code_text(method)))
+        }
+        [module, dot0, actor, dot1, method]
+            if matches!(unquoted(file.code_text(module)), "Swift" | "_Concurrency")
+                && file.code_text(dot0) == "."
+                && unquoted(file.code_text(actor)) == "MainActor"
+                && file.code_text(dot1) == "." =>
+        {
+            let root = if unquoted(file.code_text(module)) == "Swift" { "Swift" } else { "_Concurrency" };
+            (root, unquoted(file.code_text(method)))
+        }
+        _ => return None,
+    };
+    let label_matches = match method {
+        "run" => matches!(closure_label(file, closure), None | Some("body")),
+        "assumeIsolated" => closure_label(file, closure).is_none(),
+        _ => false,
+    };
+    (label_matches && !file.bindings().hides(root, file.syntax.nodes[callee].start as usize)).then_some(root)
+}
+
+fn property_declaration_index(file: &SourceFile, closure: usize) -> Option<usize> {
     let syntax = &file.syntax;
     let declaration = syntax
         .ancestors(closure)
         .find(|&ancestor| matches!(syntax.kind(ancestor), NodeKind::Decl(DeclKind::Var | DeclKind::Let)))?;
-    let span = syntax.nodes[declaration];
-    let member = file.decls.iter().find(|decl| {
-        let at = file.tokens[decl.keyword].start();
-        span.start as usize <= at && at < span.end as usize
-    })?;
-    (member.context == Context::TypeBody).then_some(declaration)
+    let index = decl_at_node(file, declaration)?;
+    (file.decls[index].context == Context::TypeBody).then_some(index)
 }
 
-fn closure_signature(closure_text: &str) -> &str {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    closure_text
-        .match_indices("in")
-        .find(|&(at, _)| {
-            !closure_text[..at].chars().next_back().is_some_and(word)
-                && !closure_text[at + "in".len()..].chars().next().is_some_and(word)
-        })
-        .map_or("", |(at, _)| &closure_text[..at])
+#[derive(Default)]
+struct ClosureAttrs {
+    main_actor: bool,
+    concurrent: bool,
+    sendable: bool,
 }
 
-fn sendable_property_closure(file: &SourceFile, declaration: usize, closure: usize) -> bool {
+fn attribute_is(file: &SourceFile, attribute: usize, name: &str) -> bool {
+    match file.code_of(attribute) {
+        [first, ..] if file.code_text(*first) == name => true,
+        [module, dot, member, ..]
+            if name == "@MainActor"
+                && matches!(file.code_text(*module), "@Swift" | "@_Concurrency")
+                && file.code_text(*dot) == "."
+                && unquoted(file.code_text(*member)) == "MainActor" =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn closure_signature_attrs(file: &SourceFile, closure: usize) -> ClosureAttrs {
     let syntax = &file.syntax;
-    let (start, closure_start) = (syntax.nodes[declaration].start as usize, syntax.nodes[closure].start as usize);
-    let closure_text = node_text(file, closure);
-    let signature = closure_signature(closure_text);
-    [&file.text[start..closure_start], signature].into_iter().any(|text| {
-        ["Sendable", "nonisolated", "@concurrent"].into_iter().any(|word| text.match_indices(word).next().is_some())
-    })
+    let Some(signature) =
+        syntax.children(closure).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureSignature)
+    else {
+        return ClosureAttrs::default();
+    };
+    let mut attrs = ClosureAttrs::default();
+    for part in syntax.children(signature) {
+        if syntax.kind(part) == NodeKind::Attribute {
+            attrs.main_actor |= attribute_is(file, part, "@MainActor");
+            attrs.concurrent |= attribute_is(file, part, "@concurrent");
+            attrs.sendable |= attribute_is(file, part, "@Sendable");
+        }
+    }
+    attrs
+}
+
+fn closure_type_annotation_attrs(file: &SourceFile, closure: usize) -> ClosureAttrs {
+    let syntax = &file.syntax;
+    let Some(initializer) = syntax.parent(closure).filter(|&node| syntax.kind(node) == NodeKind::InitializerClause)
+    else {
+        return ClosureAttrs::default();
+    };
+    let Some(binding) = syntax.parent(initializer).filter(|&node| syntax.kind(node) == NodeKind::PatternBinding) else {
+        return ClosureAttrs::default();
+    };
+    let Some(annotation) =
+        syntax.children(binding).into_iter().find(|&part| syntax.kind(part) == NodeKind::TypeAnnotation)
+    else {
+        return ClosureAttrs::default();
+    };
+    let Some(mut node) = syntax.children(annotation).first() else {
+        return ClosureAttrs::default();
+    };
+    let mut attrs = ClosureAttrs::default();
+    loop {
+        match syntax.kind(node) {
+            NodeKind::AttributedType => {
+                let parts = syntax.children(node);
+                for part in parts {
+                    if syntax.kind(part) == NodeKind::Attribute {
+                        attrs.main_actor |= attribute_is(file, part, "@MainActor");
+                        attrs.concurrent |= attribute_is(file, part, "@concurrent");
+                        attrs.sendable |= attribute_is(file, part, "@Sendable");
+                    }
+                }
+                let Some(inner) = parts.last() else { break };
+                node = inner;
+            }
+            NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
+                let Some(inner) = syntax.children(node).first() else { break };
+                node = inner;
+            }
+            NodeKind::TupleType if syntax.children(node).len() == 1 => {
+                let Some(element) = syntax.children(node).first() else { break };
+                let Some(inner) = syntax.children(element).last() else { break };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    attrs
 }
 
 fn called_member_name(file: &SourceFile, call: usize) -> Option<&str> {
@@ -1703,16 +2079,9 @@ struct ParameterShape {
     closure: bool,
 }
 
-fn parameter_shapes(file: &SourceFile, member: usize) -> Vec<ParameterShape> {
+fn parameter_shapes(file: &SourceFile, index: &DeclIndex<'_>, member: usize) -> Vec<ParameterShape> {
     let syntax = &file.syntax;
-    let keyword = file.tokens[file.decls[member].keyword].start();
-    let Some(function) = syntax
-        .of_kind(NodeKind::Decl(DeclKind::Func))
-        .filter(|&node| {
-            let span = syntax.nodes[node];
-            span.start as usize <= keyword && keyword < span.end as usize
-        })
-        .min_by_key(|&node| syntax.nodes[node].end - syntax.nodes[node].start)
+    let Some(function) = index.syntax_node(member).filter(|&node| syntax.kind(node) == NodeKind::Decl(DeclKind::Func))
     else {
         return Vec::new();
     };
@@ -1738,8 +2107,8 @@ fn signature(name: &str, labels: &[&str]) -> String {
     format!("{name}({})", labels.join(":"))
 }
 
-fn method_signatures(file: &SourceFile, member: usize, name: &str) -> Vec<String> {
-    let shapes = parameter_shapes(file, member);
+fn method_signatures(file: &SourceFile, index: &DeclIndex<'_>, member: usize, name: &str) -> Vec<String> {
+    let shapes = parameter_shapes(file, index, member);
     let defaulted: Vec<usize> =
         shapes.iter().enumerate().filter(|(_, shape)| shape.defaulted).map(|(index, _)| index).collect();
     let choices: usize = if defaulted.len() > DEFAULTED_PARAMETER_LIMIT { 2 } else { 1 << defaulted.len() };
@@ -1790,6 +2159,10 @@ pub(crate) fn main_helper_calls(
     mut direct: impl FnMut(&str, &str),
     mut edge: impl FnMut(&str, &str, &str),
 ) {
+    if file.decls.is_empty() {
+        return;
+    }
+    let mut index = DeclIndex::new(file);
     let mut signatures: HashMap<usize, Vec<String>> = HashMap::new();
     for call in file.syntax.of_kind(NodeKind::FunctionCallExpr) {
         let Some(called) = called_member_name(file, call) else { continue };
@@ -1798,7 +2171,7 @@ pub(crate) fn main_helper_calls(
             continue;
         };
         let called = call_signature(file, call, called);
-        match isolation_of(file, call) {
+        match isolation_of_with_member(file, call, Some(member), &mut index) {
             Isolation::Main(queries)
                 if !asks_builder(&queries)
                     && !queries.iter().any(
@@ -1809,7 +2182,8 @@ pub(crate) fn main_helper_calls(
             }
             Isolation::Main(_) => {}
             Isolation::Helper { member, method, .. } => {
-                let callers = signatures.entry(member).or_insert_with(|| method_signatures(file, member, &method));
+                let callers =
+                    signatures.entry(member).or_insert_with(|| method_signatures(file, &index, member, &method));
                 for caller in callers.iter() {
                     edge(owner, caller, &called);
                 }
@@ -1819,15 +2193,38 @@ pub(crate) fn main_helper_calls(
     }
 }
 
-fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
+fn isolation_of_with_member(
+    file: &SourceFile,
+    call: usize,
+    member: Option<usize>,
+    index: &mut DeclIndex<'_>,
+) -> Isolation {
     let syntax = &file.syntax;
     let mut shadows: Vec<Query> = Vec::new();
     for ancestor in syntax.ancestors(call) {
         match syntax.kind(ancestor) {
             NodeKind::ClosureExpr => {
+                let sig_attrs = closure_signature_attrs(file, ancestor);
+                if sig_attrs.concurrent {
+                    return Isolation::Off;
+                }
+                if sig_attrs.main_actor && !file.bindings().hides("MainActor", syntax.nodes[ancestor].start as usize) {
+                    shadows.push(Query::Global("MainActor".to_string()));
+                    return Isolation::Main(shadows);
+                }
                 if syntax.parent(ancestor).is_some_and(|parent| syntax.kind(parent) == NodeKind::InitializerClause) {
-                    let Some(declaration) = property_declaration(file, ancestor) else { return Isolation::Off };
-                    if sendable_property_closure(file, declaration, ancestor) {
+                    let Some(decl_idx) = property_declaration_index(file, ancestor) else { return Isolation::Off };
+                    let type_attrs = closure_type_annotation_attrs(file, ancestor);
+                    if type_attrs.concurrent {
+                        return Isolation::Off;
+                    }
+                    if type_attrs.main_actor
+                        && !file.bindings().hides("MainActor", syntax.nodes[ancestor].start as usize)
+                    {
+                        shadows.push(Query::Global("MainActor".to_string()));
+                        return Isolation::Main(shadows);
+                    }
+                    if file.decls[decl_idx].has_modifier("nonisolated") || sig_attrs.sendable || type_attrs.sendable {
                         return Isolation::Off;
                     }
                     continue;
@@ -1847,6 +2244,10 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                     return Isolation::Main(shadows);
                 }
                 if let Some(root) = main_queue_root(file, callee) {
+                    shadows.push(Query::Global(root.to_string()));
+                    return Isolation::Main(shadows);
+                }
+                if let Some(root) = main_actor_call_root(file, callee, ancestor) {
                     shadows.push(Query::Global(root.to_string()));
                     return Isolation::Main(shadows);
                 }
@@ -1923,7 +2324,7 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
                 }
                 if !SYNCHRONOUS_ITERATORS.contains(&name)
                     || lazy_receiver(file, callee)
-                    || reactive_receiver(file, callee)
+                    || reactive_receiver(file, index, callee)
                 {
                     return Isolation::Off;
                 }
@@ -1933,38 +2334,23 @@ fn isolation_of(file: &SourceFile, call: usize) -> Isolation {
             _ => {}
         }
     }
-    let Some(member) = enclosing_member(file, call) else { return Isolation::Off };
-    let decl = &file.decls[member];
-    if decl.kind == SourceDeclKind::Deinit {
-        return Isolation::Off;
-    }
-    if main_actor_isolated(file, member) || main_thread_lifecycle(file, member) {
-        return Isolation::Main(shadows);
-    }
-    let elsewhere = extended_type_declared_elsewhere(file, member);
-    let Some(owner) = decl.parent else { return Isolation::Off };
-    let in_view_body =
-        decl.kind == SourceDeclKind::Var && decl.name.as_deref() == Some("body") && decl.computed && !decl.is_static();
-    let initial_value = decl.is_stored_instance_property() && !decl.has_modifier("nonisolated");
-    if decl.context == Context::TypeBody && (in_view_body || decl.kind == SourceDeclKind::Init || initial_value) {
-        return match owner_view_root(file, owner) {
-            Some(root) => {
+    let Some(member) = member.or_else(|| enclosing_member(file, call)) else { return Isolation::Off };
+    match index.member_base(file, member) {
+        MemberBase::Off => Isolation::Off,
+        MemberBase::Main(root) => {
+            if let Some(root) = root {
                 shadows.push(Query::Global(root.to_string()));
-                Isolation::Main(shadows)
             }
-            None => main_when_actor_type(elsewhere, shadows),
-        };
-    }
-    match (&decl.name, &file.decls[owner].name) {
-        (Some(method), Some(owner))
-            if decl.kind == SourceDeclKind::Func
-                && decl.context == Context::TypeBody
-                && !decl.has_modifier("nonisolated")
-                && !asks_builder(&shadows) =>
-        {
-            Isolation::Helper { owner: owner.to_string(), member, method: method.to_string(), elsewhere }
+            Isolation::Main(shadows)
         }
-        _ => main_when_actor_type(elsewhere, shadows),
+        MemberBase::MainWhenActor(extended) => main_when_actor_type(Some(extended), shadows),
+        MemberBase::Helper { owner, member, method, elsewhere } => {
+            if asks_builder(&shadows) {
+                main_when_actor_type(elsewhere, shadows)
+            } else {
+                Isolation::Helper { owner, member, method, elsewhere }
+            }
+        }
     }
 }
 
@@ -2093,6 +2479,7 @@ impl Norm for SyncReadOnMain {
             return Ok(());
         }
         let syntax = &file.syntax;
+        let mut index: Option<DeclIndex<'_>> = None;
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let Some(read) = synchronous_read(file, call) else { continue };
             let Some(callee) = syntax.children(call).first() else { continue };
@@ -2136,10 +2523,11 @@ impl Norm for SyncReadOnMain {
                 );
                 reporter.unless(Query::Global(remote_root.unwrap_or("URL").to_string()));
             } else {
-                let (queries, helper) = match isolation_of(file, call) {
+                let index = index.get_or_insert_with(|| DeclIndex::new(file));
+                let (queries, helper) = match isolation_of_with_member(file, call, None, index) {
                     Isolation::Main(queries) => (queries, None),
                     Isolation::Helper { owner, member, method, elsewhere } => {
-                        let called = method_signatures(file, member, &method)
+                        let called = method_signatures(file, index, member, &method)
                             .into_iter()
                             .map(|signature| Query::MainThreadHelper(owner.clone(), signature))
                             .chain(elsewhere.map(Query::MainActorType))
@@ -2196,9 +2584,29 @@ impl Norm for SyncReadOnMain {
 
 const LAYOUT_CALLBACK: &str = "onGeometryChange";
 const COMPARISONS: [&str; 6] = ["==", "!=", "<", ">", "<=", ">="];
+const COMPARISON_METHODS: [&str; 6] =
+    ["isLess", "isLessThanOrEqualTo", "isEqual", "isTotallyOrdered", "equalTo", "isApproximatelyEqual"];
 const LAYOUT_WRAPPERS: [&str; 3] = ["DispatchQueue.main.async", "withAnimation", "SwiftUI.withAnimation"];
 
-const CONTINUOUS_TRANSFORMS: [&str; 6] = ["CGFloat", "Double", "Int", "CGSize", "CGRect", "CGPoint"];
+const CONTINUOUS_TRANSFORMS: [&str; 7] = ["CGFloat", "Double", "Float", "Int", "CGSize", "CGRect", "CGPoint"];
+
+fn is_continuous_transform(file: &SourceFile, base: usize) -> bool {
+    match *file.code_of(base) {
+        [ty] => CONTINUOUS_TRANSFORMS.contains(&unquoted(file.code_text(ty))),
+        [module, dot, ty] if file.code_text(dot) == "." => {
+            let module = unquoted(file.code_text(module));
+            let ty = unquoted(file.code_text(ty));
+            match module {
+                "Swift" => matches!(ty, "Double" | "Float" | "Int"),
+                "CoreGraphics" | "CoreFoundation" | "Foundation" | "SwiftUI" => {
+                    matches!(ty, "CGFloat" | "CGSize" | "CGRect" | "CGPoint")
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
 
 fn layout_callback(file: &SourceFile, call: usize) -> Option<usize> {
     let callee = file.syntax.children(call).first()?;
@@ -2213,7 +2621,7 @@ fn layout_callback(file: &SourceFile, call: usize) -> Option<usize> {
     let [base] = syntax.children(transformed).exact()?;
     let is_metatype = syntax.kind(transformed) == NodeKind::MemberAccessExpr
         && file.code_of(transformed).last().is_some_and(|&last| file.code_text(last) == "self");
-    if !is_metatype || !CONTINUOUS_TRANSFORMS.contains(&node_text(file, base).trim()) {
+    if !is_metatype || !is_continuous_transform(file, base) {
         return None;
     }
     labeled_closure(file, call, "action", &["of"])
@@ -2231,14 +2639,179 @@ fn is_assignment(file: &SourceFile, operator: usize) -> bool {
             && !matches!(node_text(file, operator).trim(), "==" | "!=" | "<=" | ">=" | "===" | "!==")
 }
 
-fn compares(file: &SourceFile, node: usize) -> bool {
-    let syntax = &file.syntax;
-    syntax
-        .of_kind_within(NodeKind::BinaryOperatorExpr, node)
-        .any(|operator| COMPARISONS.contains(&node_text(file, operator).trim()))
+struct RelevantLayoutNames {
+    values: HashSet<String>,
+    member_targets: Vec<(String, String)>,
 }
 
-fn flag_of_comparison(file: &SourceFile, condition: usize, action: usize) -> bool {
+impl RelevantLayoutNames {
+    fn for_scope(file: &SourceFile, scope: usize, target_path: &[String]) -> Self {
+        let syntax = &file.syntax;
+        let mut values = HashSet::new();
+        let mut member_targets = Vec::new();
+        match syntax.kind(scope) {
+            NodeKind::ClosureExpr => {
+                let explicit: Vec<String> = syntax
+                    .children(scope)
+                    .into_iter()
+                    .find(|&part| syntax.kind(part) == NodeKind::ClosureSignature)
+                    .and_then(|sig| {
+                        syntax
+                            .children(sig)
+                            .into_iter()
+                            .find(|&part| syntax.kind(part) == NodeKind::ClosureParameterClause)
+                    })
+                    .map(|clause| {
+                        closure_parameters(file, clause)
+                            .into_iter()
+                            .map(|tok| unquoted(file.token_text(tok)).to_string())
+                            .filter(|name| name != "_")
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if explicit.is_empty() {
+                    values.insert("$0".to_string());
+                    values.insert("$1".to_string());
+                } else {
+                    values.extend(explicit);
+                }
+            }
+            NodeKind::CodeBlock => {
+                if let Some(function) =
+                    syntax.parent(scope).filter(|&p| syntax.kind(p) == NodeKind::Decl(DeclKind::Func))
+                {
+                    for param in syntax.of_kind_within(NodeKind::Parameter, function) {
+                        if syntax
+                            .ancestors(param)
+                            .find(|&ancestor| syntax.kind(ancestor) == NodeKind::Decl(DeclKind::Func))
+                            != Some(function)
+                        {
+                            continue;
+                        }
+                        let tokens = file.code_of(param);
+                        if let Some(colon) = tokens.iter().position(|&t| file.code_text(t) == ":")
+                            && colon > 0
+                        {
+                            let name = unquoted(file.code_text(tokens[colon - 1]));
+                            if name != "_" {
+                                values.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let cleaned: Vec<&str> = target_path
+            .iter()
+            .map(String::as_str)
+            .skip_while(|&part| part == "self")
+            .filter(|&part| part != "[]")
+            .collect();
+        match cleaned[..] {
+            [single] => {
+                values.insert(single.to_string());
+            }
+            [root, .., leaf] => {
+                member_targets.push((root.to_string(), leaf.to_string()));
+            }
+            [] => {}
+        }
+        let mut relevant = Self { values, member_targets };
+        let span = syntax.nodes[scope];
+        let first = file.decls.partition_point(|decl| file.tokens[decl.keyword].start() < span.start as usize);
+        for decl in &file.decls[first..] {
+            if file.tokens[decl.keyword].start() >= span.end as usize {
+                break;
+            }
+            if decl.kind != SourceDeclKind::Let || decl.context != Context::CodeBody {
+                continue;
+            }
+            for bound in file.bound_of(decl) {
+                let Some(value) = bound.value else { continue };
+                if node_mentions_relevant(file, value, &relevant) {
+                    let name = unquoted(file.token_text(bound.token));
+                    if name != "_" {
+                        relevant.values.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        relevant
+    }
+}
+
+fn member_access_matches_target(file: &SourceFile, node: usize, relevant: &RelevantLayoutNames) -> bool {
+    let Some((names, _)) = written_path(file, node) else { return false };
+    let cleaned: Vec<&str> =
+        names.iter().map(String::as_str).skip_while(|&part| part == "self").filter(|&part| part != "[]").collect();
+    match cleaned[..] {
+        [single] => relevant.values.contains(single),
+        [root, .., leaf] => relevant.member_targets.iter().any(|(r, l)| r == root && l == leaf),
+        [] => false,
+    }
+}
+
+fn node_mentions_relevant(file: &SourceFile, node: usize, relevant: &RelevantLayoutNames) -> bool {
+    let syntax = &file.syntax;
+    let range = syntax.descendants(node);
+    for idx in range.start..=node {
+        match syntax.kind(idx) {
+            NodeKind::DeclReferenceExpr => {
+                let name = unquoted(node_text(file, idx).trim());
+                if relevant.values.contains(name) {
+                    return true;
+                }
+                if relevant.member_targets.iter().any(|(root, _)| root == name)
+                    && !syntax.parent(idx).is_some_and(|parent| syntax.kind(parent) == NodeKind::MemberAccessExpr)
+                {
+                    return true;
+                }
+            }
+            NodeKind::MemberAccessExpr if member_access_matches_target(file, idx, relevant) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn compares(file: &SourceFile, node: usize, relevant: &RelevantLayoutNames) -> bool {
+    let syntax = &file.syntax;
+    let sequences = std::iter::once(node)
+        .filter(|&n| syntax.kind(n) == NodeKind::SequenceExpr)
+        .chain(syntax.of_kind_within(NodeKind::SequenceExpr, node));
+    for sequence in sequences {
+        let children: Vec<usize> = syntax.children(sequence).into_iter().collect();
+        for clause in children.split(|&child| {
+            syntax.kind(child) == NodeKind::BinaryOperatorExpr && matches!(node_text(file, child).trim(), "&&" | "||")
+        }) {
+            let has_comparison = clause.iter().any(|&child| {
+                syntax.kind(child) == NodeKind::BinaryOperatorExpr
+                    && COMPARISONS.contains(&node_text(file, child).trim())
+            });
+            if has_comparison && clause.iter().any(|&child| node_mentions_relevant(file, child, relevant)) {
+                return true;
+            }
+        }
+    }
+    let calls = std::iter::once(node)
+        .filter(|&n| syntax.kind(n) == NodeKind::FunctionCallExpr)
+        .chain(syntax.of_kind_within(NodeKind::FunctionCallExpr, node));
+    for call in calls {
+        if let Some(callee) = syntax.children(call).first()
+            && let Some(method) = super::nodes::accessed_member(file, callee)
+            && COMPARISON_METHODS.contains(&method)
+            && node_mentions_relevant(file, call, relevant)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn flag_of_comparison(file: &SourceFile, condition: usize, action: usize, relevant: &RelevantLayoutNames) -> bool {
     let syntax = &file.syntax;
     let name = match file.code_of(condition) {
         [name] => *name,
@@ -2253,21 +2826,21 @@ fn flag_of_comparison(file: &SourceFile, condition: usize, action: usize) -> boo
         return false;
     };
     let decl = &file.decls[declared];
-    let Some((first, last)) = decl.value else { return false };
-    let (from, to) = (file.tokens[first].start(), file.tokens[last].end());
-    decl.kind == SourceDeclKind::Let
-        && decl.context == Context::CodeBody
-        && from >= syntax.nodes[action].start as usize
-        && syntax.of_kind_within(NodeKind::BinaryOperatorExpr, action).any(|operator| {
-            let span = &syntax.nodes[operator];
-            from <= span.start as usize
-                && span.end as usize <= to
-                && COMPARISONS.contains(&node_text(file, operator).trim())
-        })
+    if decl.kind != SourceDeclKind::Let || decl.context != Context::CodeBody {
+        return false;
+    }
+    let Some((first, _)) = decl.value else { return false };
+    if file.tokens[first].start() < syntax.nodes[action].start as usize {
+        return false;
+    }
+    file.bound_of(decl).iter().any(|bound| {
+        unquoted(file.token_text(bound.token)) == name
+            && bound.value.is_some_and(|value| compares(file, value, relevant))
+    })
 }
 
-fn compares_or_flags(file: &SourceFile, condition: usize, action: usize) -> bool {
-    compares(file, condition) || flag_of_comparison(file, condition, action)
+fn compares_or_flags(file: &SourceFile, condition: usize, action: usize, relevant: &RelevantLayoutNames) -> bool {
+    compares(file, condition, relevant) || flag_of_comparison(file, condition, action, relevant)
 }
 
 fn exits_early(file: &SourceFile, statement: usize) -> bool {
@@ -2279,18 +2852,18 @@ fn exits_early(file: &SourceFile, statement: usize) -> bool {
         .any(|exit| owner(file, exit) == scope)
 }
 
-fn guards_by_comparison(file: &SourceFile, statement: usize, action: usize) -> bool {
+fn guards_by_comparison(file: &SourceFile, statement: usize, action: usize, relevant: &RelevantLayoutNames) -> bool {
     let syntax = &file.syntax;
     match syntax.kind(statement) {
         NodeKind::GuardStmt => syntax
             .children(statement)
             .into_iter()
             .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement)
-            .any(|condition| compares_or_flags(file, condition, action)),
+            .any(|condition| compares_or_flags(file, condition, action, relevant)),
         NodeKind::IfExpr => {
             let conditions =
                 syntax.children(statement).into_iter().filter(|&part| syntax.kind(part) == NodeKind::ConditionElement);
-            let compared = conditions.into_iter().any(|condition| compares_or_flags(file, condition, action));
+            let compared = conditions.into_iter().any(|condition| compares_or_flags(file, condition, action, relevant));
             let branches: Vec<usize> = syntax
                 .children(statement)
                 .into_iter()
@@ -2302,7 +2875,7 @@ fn guards_by_comparison(file: &SourceFile, statement: usize, action: usize) -> b
     }
 }
 
-fn guarded_by_comparison(file: &SourceFile, assignment: usize, action: usize) -> bool {
+fn guarded_by_comparison(file: &SourceFile, assignment: usize, action: usize, relevant: &RelevantLayoutNames) -> bool {
     let syntax = &file.syntax;
     let mut below = assignment;
     for ancestor in syntax.ancestors(assignment) {
@@ -2312,7 +2885,7 @@ fn guarded_by_comparison(file: &SourceFile, assignment: usize, action: usize) ->
                     .children(ancestor)
                     .into_iter()
                     .filter(|&part| syntax.kind(part) == NodeKind::ConditionElement);
-                if conditions.into_iter().any(|condition| compares_or_flags(file, condition, action)) {
+                if conditions.into_iter().any(|condition| compares_or_flags(file, condition, action, relevant)) {
                     return true;
                 }
             }
@@ -2321,7 +2894,7 @@ fn guarded_by_comparison(file: &SourceFile, assignment: usize, action: usize) ->
                     .children(ancestor)
                     .into_iter()
                     .take_while(|&statement| statement != below)
-                    .any(|statement| guards_by_comparison(file, statement, action));
+                    .any(|statement| guards_by_comparison(file, statement, action, relevant));
                 if before {
                     return true;
                 }
@@ -2512,7 +3085,7 @@ fn called_member(file: &SourceFile, call: usize) -> Option<(&str, bool, usize)> 
     }
 }
 
-fn function_state_write(file: &SourceFile, call: usize) -> Option<(String, String, Vec<Query>)> {
+fn function_state_write(file: &SourceFile, call: usize) -> Option<(String, String, Vec<String>, Vec<Query>)> {
     let syntax = &file.syntax;
     let (name, through_self, callee) = called_member(file, call)?;
     let at = syntax.nodes[callee].start as usize;
@@ -2543,15 +3116,17 @@ fn function_state_write(file: &SourceFile, call: usize) -> Option<(String, Strin
     let body = syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::CodeBlock)?;
     syntax.of_kind_within(NodeKind::SequenceExpr, body).find_map(|sequence| {
         let [target, operator] = syntax.children(sequence).first_chunk()?;
-        if !is_assignment(file, operator)
-            || !within_action(file, sequence, body)
-            || guarded_by_comparison(file, sequence, body)
-        {
+        if !is_assignment(file, operator) || !within_action(file, sequence, body) {
             return None;
         }
         let queries = layout_state_write(file, target)?;
+        let (path, _) = written_path(file, target)?;
+        let relevant = RelevantLayoutNames::for_scope(file, body, &path);
+        if guarded_by_comparison(file, sequence, body, &relevant) {
+            return None;
+        }
         let written: String = node_text(file, target).chars().filter(|c| !c.is_whitespace()).collect();
-        Some((name.to_string(), written, queries))
+        Some((name.to_string(), written, path, queries))
     })
 }
 
@@ -2590,7 +3165,9 @@ impl Norm for GuardedLayoutWrite {
                     continue;
                 }
                 let Some(queries) = layout_state_write(file, target) else { continue };
-                if guarded_by_comparison(file, sequence, action) {
+                let path = written_path(file, target).map_or_else(Vec::new, |(names, _)| names);
+                let relevant = RelevantLayoutNames::for_scope(file, action, &path);
+                if guarded_by_comparison(file, sequence, action, &relevant) {
                     continue;
                 }
                 let written: String = node_text(file, target).chars().filter(|c| !c.is_whitespace()).collect();
@@ -2611,8 +3188,9 @@ impl Norm for GuardedLayoutWrite {
                 if !within_action(file, called, action) {
                     continue;
                 }
-                let Some((name, written, queries)) = function_state_write(file, called) else { continue };
-                if guarded_by_comparison(file, called, action) {
+                let Some((name, written, path, queries)) = function_state_write(file, called) else { continue };
+                let relevant = RelevantLayoutNames::for_scope(file, action, &path);
+                if guarded_by_comparison(file, called, action, &relevant) {
                     continue;
                 }
                 let (start, end) = (syntax.nodes[called].start as usize, syntax.nodes[called].end as usize);
@@ -2651,24 +3229,173 @@ impl Norm for GuardedLayoutWrite {
     }
 }
 
-fn is_uuid_creation(file: &SourceFile, node: usize) -> bool {
+const VOLATILE_ID_NEEDLES: [&str; 7] =
+    ["UUID", "Date", "random", "arc4random", "CFAbsoluteTimeGetCurrent", "CACurrentMediaTime", "globallyUniqueString"];
+
+const RANDOM_INT_AND_FLOAT_TYPES: [(&str, &str); 15] = [
+    ("Int", "Swift"),
+    ("UInt", "Swift"),
+    ("Int8", "Swift"),
+    ("Int16", "Swift"),
+    ("Int32", "Swift"),
+    ("Int64", "Swift"),
+    ("UInt8", "Swift"),
+    ("UInt16", "Swift"),
+    ("UInt32", "Swift"),
+    ("UInt64", "Swift"),
+    ("Double", "Swift"),
+    ("Float", "Swift"),
+    ("Float16", "Swift"),
+    ("Float80", "Swift"),
+    ("TimeInterval", "Foundation"),
+];
+
+const VOLATILE_ZERO_ARG_FUNCTIONS: [(&str, &str); 3] =
+    [("arc4random", "Darwin"), ("CFAbsoluteTimeGetCurrent", "CoreFoundation"), ("CACurrentMediaTime", "QuartzCore")];
+
+#[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+fn has_volatile_id_needle(text: &str) -> bool {
+    VOLATILE_ID_NEEDLES.iter().any(|needle| text.contains(needle))
+}
+
+#[derive(Clone, Copy)]
+enum VolatileKind {
+    Uuid(&'static str),
+    Date(&'static str),
+    Other(&'static str),
+}
+
+impl VolatileKind {
+    fn root(self) -> &'static str {
+        match self {
+            Self::Uuid(root) | Self::Date(root) | Self::Other(root) => root,
+        }
+    }
+}
+
+fn unwrap_parens(file: &SourceFile, mut node: usize) -> usize {
     let syntax = &file.syntax;
+    while syntax.kind(node) == NodeKind::TupleExpr {
+        let children: Vec<usize> = syntax.children(node).into_iter().collect();
+        let [only] = children[..] else { break };
+        if syntax.kind(only) == NodeKind::LabeledExpr {
+            if argument_label(file, only).is_some() {
+                break;
+            }
+            let Some(inner) = argument_value(file, only) else { break };
+            node = inner;
+        } else {
+            node = only;
+        }
+    }
+    node
+}
+
+fn unshadowed_framework_name(
+    file: &SourceFile,
+    node: usize,
+    name: &'static str,
+    module: &'static str,
+) -> Option<&'static str> {
+    let (_, root) = framework_type_name(file, node, name, module)?;
+    (!generic_shadows(file, node, root)).then_some(root)
+}
+
+fn volatile_random_call(file: &SourceFile, callee: usize, arguments: usize) -> Option<VolatileKind> {
+    let syntax = &file.syntax;
+    if syntax.kind(callee) != NodeKind::MemberAccessExpr
+        || super::nodes::accessed_member(file, callee) != Some("random")
+    {
+        return None;
+    }
+    let base = syntax.children(callee).first()?;
+    let args: Vec<usize> =
+        syntax.children(arguments).into_iter().filter(|&c| syntax.kind(c) == NodeKind::LabeledExpr).collect();
+    let labels: Vec<Option<&str>> = args.iter().map(|&arg| argument_label(file, arg)).collect();
+    if matches!(labels[..], [] | [Some("using")]) {
+        return unshadowed_framework_name(file, base, "Bool", "Swift").map(VolatileKind::Other);
+    }
+    if matches!(labels[..], [Some("in")] | [Some("in"), Some("using")]) {
+        if let Some(root) = unshadowed_framework_name(file, base, "CGFloat", "CoreGraphics")
+            .or_else(|| unshadowed_framework_name(file, base, "CGFloat", "Foundation"))
+        {
+            return Some(VolatileKind::Other(root));
+        }
+        return RANDOM_INT_AND_FLOAT_TYPES
+            .iter()
+            .find_map(|&(name, module)| unshadowed_framework_name(file, base, name, module))
+            .map(VolatileKind::Other);
+    }
+    None
+}
+
+fn volatile_value_kind(file: &SourceFile, node: usize) -> Option<VolatileKind> {
+    let syntax = &file.syntax;
+    let node = unwrap_parens(file, node);
     match syntax.kind(node) {
         NodeKind::FunctionCallExpr => {
-            let Some((callee, arguments)) = constructor(file, node) else { return false };
-            if !syntax.children(arguments).is_empty() {
-                return false;
+            let [raw_callee, raw_args] = syntax.children(node).first_chunk()?;
+            if syntax.kind(raw_args) != NodeKind::ArgumentList {
+                return None;
             }
-            let name = node_text(file, callee).trim();
-            name == "UUID" || name == "Foundation.UUID"
+            let arg_count = syntax.children(raw_args).len();
+            if arg_count == 0
+                && let Some(root) = VOLATILE_ZERO_ARG_FUNCTIONS
+                    .iter()
+                    .find_map(|&(name, module)| unshadowed_framework_name(file, raw_callee, name, module))
+            {
+                return Some(VolatileKind::Other(root));
+            }
+            if arg_count == 1
+                && let Some(root) = unshadowed_framework_name(file, raw_callee, "arc4random_uniform", "Darwin")
+            {
+                return Some(VolatileKind::Other(root));
+            }
+            if let Some(kind) = volatile_random_call(file, raw_callee, raw_args) {
+                return Some(kind);
+            }
+            let (callee, arguments) = constructor(file, node)?;
+            if !syntax.children(arguments).is_empty() {
+                return None;
+            }
+            if let Some(root) = unshadowed_framework_name(file, callee, "UUID", "Foundation")
+                .or_else(|| unshadowed_framework_name(file, callee, "NSUUID", "Foundation"))
+            {
+                return Some(VolatileKind::Uuid(root));
+            }
+            if let Some(root) = unshadowed_framework_name(file, callee, "Date", "Foundation") {
+                return Some(VolatileKind::Date(root));
+            }
+            None
         }
         NodeKind::MemberAccessExpr => {
-            let parts = syntax.children(node);
-            let Some(base) = parts.first() else { return false };
-            node_text(file, node).rsplit('.').next().map(str::trim) == Some("uuidString")
-                && is_uuid_creation(file, base)
+            let member = super::nodes::accessed_member(file, node)?;
+            let base = syntax.children(node).first()?;
+            match member {
+                "now" => unshadowed_framework_name(file, base, "Date", "Foundation").map(VolatileKind::Date),
+                "globallyUniqueString" => {
+                    if syntax.kind(base) == NodeKind::MemberAccessExpr
+                        && super::nodes::accessed_member(file, base) == Some("processInfo")
+                        && let Some(process_info) = syntax.children(base).first()
+                    {
+                        unshadowed_framework_name(file, process_info, "ProcessInfo", "Foundation")
+                            .map(VolatileKind::Other)
+                    } else {
+                        None
+                    }
+                }
+                "uuidString" => match volatile_value_kind(file, base) {
+                    Some(VolatileKind::Uuid(root)) => Some(VolatileKind::Other(root)),
+                    _ => None,
+                },
+                "timeIntervalSince1970" | "timeIntervalSinceReferenceDate" => match volatile_value_kind(file, base) {
+                    Some(VolatileKind::Date(root)) => Some(VolatileKind::Other(root)),
+                    _ => None,
+                },
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -2678,18 +3405,18 @@ impl Norm for SwiftUiIdUuid {
     norm_meta! {
         id: "swiftui-id-uuid",
         group: Safety,
-        description: "Avoid `.id(UUID())` inside a SwiftUI `View.body`; generating a fresh `UUID` on every body evaluation destroys and recreates the subtree and resets its `@State`",
+        description: "Avoid passing a value that changes on every evaluation (such as `UUID()`, `Date()`, `Date.now`, `*.random(in:)`, `arc4random()`, `CFAbsoluteTimeGetCurrent()`, or `CACurrentMediaTime()`) to `.id(_:)` inside a SwiftUI `View.body`; generating a fresh ID on every body evaluation destroys and recreates the subtree and resets its `@State`",
         references: &["https://developer.apple.com/documentation/swiftui/view/id(_:)"],
         source: Community,
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-        if !file.text.contains("UUID(") || !file.text.contains(".id(") {
+        if !file.text.contains(".id") || !has_volatile_id_needle(&file.text) {
             return Ok(());
         }
         let syntax = &file.syntax;
-        let mut calls: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
-        calls.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+        let mut index = DeclIndex::new(file);
+        let mut calls: Option<Vec<usize>> = None;
         for property in &file.decls {
             if property.kind != SourceDeclKind::Var
                 || property.name.as_deref() != Some("body")
@@ -2699,11 +3426,16 @@ impl Norm for SwiftUiIdUuid {
                 continue;
             }
             let Some(owner) = property.parent else { continue };
-            let Some(view_root) = owner_view_root(file, owner) else { continue };
+            let Some(view_root) = index.owner_view_root(file, owner) else { continue };
             let Some((open, close)) = property.body else { continue };
+            let calls = calls.get_or_insert_with(|| {
+                let mut collected: Vec<_> = syntax.of_kind(NodeKind::FunctionCallExpr).collect();
+                collected.sort_unstable_by_key(|&call| syntax.nodes[call].start);
+                collected
+            });
             let start = file.tokens[open].end();
             let end = file.tokens[close].start();
-            for call in function_calls_within(syntax, &calls, start, end) {
+            for call in function_calls_within(syntax, calls, start, end) {
                 let node = &syntax.nodes[call];
                 if (node.end as usize) > end {
                     continue;
@@ -2713,28 +3445,29 @@ impl Norm for SwiftUiIdUuid {
                 }
                 let parts = syntax.children(call);
                 let Some(callee) = parts.first() else { continue };
-                if syntax.kind(callee) != NodeKind::MemberAccessExpr
-                    || node_text(file, callee).rsplit('.').next().map(str::trim) != Some("id")
-                {
+                if super::nodes::accessed_member(file, callee) != Some("id") {
                     continue;
                 }
                 let Some(list) = parts.iter().find(|&c| syntax.kind(c) == NodeKind::ArgumentList) else { continue };
                 let args: Vec<usize> =
                     syntax.children(list).into_iter().filter(|&c| syntax.kind(c) == NodeKind::LabeledExpr).collect();
-                if args.len() != 1 {
+                let [arg] = args[..] else { continue };
+                if argument_label(file, arg).is_some() {
                     continue;
                 }
-                let Some(arg_val) = syntax.children(args[0]).last() else { continue };
-                if !is_uuid_creation(file, arg_val) {
-                    continue;
-                }
+                let Some(arg_val) = argument_value(file, arg) else { continue };
+                let Some(kind) = volatile_value_kind(file, arg_val) else { continue };
+                let value_root = kind.root();
                 let val_node = syntax.nodes[arg_val];
                 reporter.report(
                     val_node.start as usize,
                     val_node.end as usize,
-                    "Do not pass a fresh `UUID()` to `.id(_:)` in `View.body`; use a stable identifier so SwiftUI does not destroy and recreate the view on every update.",
+                    "Do not pass a value that changes on every evaluation to `.id(_:)` in `View.body`; use a stable identifier so SwiftUI does not destroy and recreate the view on every update.",
                 );
                 reporter.unless(Query::Global(view_root.to_string()));
+                if value_root != view_root {
+                    reporter.unless(Query::Global(value_root.to_string()));
+                }
             }
         }
         Ok(())
@@ -2744,10 +3477,419 @@ impl Norm for SwiftUiIdUuid {
             valid: strings(&[
                 "import SwiftUI\n\nstruct Row: View {\n  let itemID: UUID\n  var body: some View {\n    Text(\"Row\").id(itemID)\n  }\n}",
                 "import SwiftUI\n\nstruct Row: View {\n  @State private var token = UUID()\n  var body: some View {\n    VStack { Text(\"Row\").id(token) }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(Date.distantPast)\n  }\n}",
             ]),
             invalid: strings(&[
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(UUID())\n  }\n}",
-                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    VStack {\n      Text(\"Row\").id(UUID().uuidString)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(UUID())\n                   ^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    VStack {\n      Text(\"Row\").id(UUID().uuidString)\n                     ^^^^^^^^^^^^^^^^^\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(Date.now)\n                   ^^^^^^^^\n  }\n}",
+                "import SwiftUI\n\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(Int.random(in: 0..<100))\n                   ^^^^^^^^^^^^^^^^^^^^^^^\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn identifiable_type_root(file: &SourceFile, ty: usize) -> Option<&'static str> {
+    let mut tokens = file.code_of(ty);
+    while let Some((&first, rest)) = tokens.split_first() {
+        let text = file.code_text(first);
+        if matches!(text, "nonisolated" | "@retroactive" | "@preconcurrency" | "@unchecked") {
+            tokens = rest;
+        } else if text == "@" {
+            tokens = rest.get(1..)?;
+        } else {
+            break;
+        }
+    }
+    let (token, root) = match *tokens {
+        [token] => (token, "Identifiable"),
+        [module, dot, token] if unquoted(file.code_text(module)) == "Swift" && file.code_text(dot) == "." => {
+            (token, "Swift")
+        }
+        _ => return None,
+    };
+    let start = file.code_token(token).start();
+    (unquoted(file.code_text(token)) == "Identifiable"
+        && !file.bindings().hides(root, start)
+        && !generic_shadows(file, ty, root))
+    .then_some(root)
+}
+
+fn inherited_type_identifiable_root(file: &SourceFile, entry: usize) -> Option<&'static str> {
+    let syntax = &file.syntax;
+    for child in syntax.children(entry) {
+        match syntax.kind(child) {
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                if let Some(root) = identifiable_type_root(file, child) {
+                    return Some(root);
+                }
+            }
+            NodeKind::AttributedType | NodeKind::CompositionType => {
+                if let Some(root) = inherited_type_identifiable_root(file, child) {
+                    return Some(root);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn identifiable_types(file: &SourceFile, decl_index: &DeclIndex<'_>) -> HashMap<String, &'static str> {
+    let syntax = &file.syntax;
+    let declared: HashSet<String> = (0..file.decls.len())
+        .filter(|&index| {
+            file.decls[index].name.is_some()
+                && matches!(
+                    file.decls[index].kind,
+                    SourceDeclKind::Struct
+                        | SourceDeclKind::Enum
+                        | SourceDeclKind::Class
+                        | SourceDeclKind::Actor
+                        | SourceDeclKind::Protocol
+                )
+        })
+        .map(|index| super::qualified_name(file, index))
+        .collect();
+    let resolve = |scope: &str, written: &str| {
+        let mut prefix = scope;
+        loop {
+            if prefix.is_empty() {
+                return written.to_string();
+            }
+            let candidate = format!("{prefix}.{written}");
+            if declared.contains(&candidate) {
+                return candidate;
+            }
+            prefix = prefix.rsplit_once('.').map_or("", |(outer, _)| outer);
+        }
+    };
+    let mut protocol_nodes: HashMap<usize, usize> = HashMap::new();
+    for node in syntax.of_kind(NodeKind::Decl(DeclKind::Protocol)) {
+        if let Some(first) = decl_at_node(file, node)
+            && file.decls[first].kind == SourceDeclKind::Protocol
+        {
+            protocol_nodes.insert(first, node);
+        }
+    }
+    let mut direct: HashMap<String, &'static str> = HashMap::new();
+    let mut inheritors: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pending: Vec<(String, &'static str)> = Vec::new();
+    for (index, decl) in file.decls.iter().enumerate() {
+        if !matches!(
+            decl.kind,
+            SourceDeclKind::Struct
+                | SourceDeclKind::Enum
+                | SourceDeclKind::Class
+                | SourceDeclKind::Actor
+                | SourceDeclKind::Protocol
+                | SourceDeclKind::Extension
+        ) || decl.name.is_none()
+        {
+            continue;
+        }
+        let Some(inherits) = decl.inherits.as_deref() else { continue };
+        let name = super::qualified_name(file, index);
+        let node = decl_index.syntax_node(index).or_else(|| protocol_nodes.get(&index).copied());
+        if let Some(node) = node
+            && let Some(clause) =
+                syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::InheritanceClause)
+            && let Some(root) =
+                syntax.children(clause).into_iter().find_map(|entry| inherited_type_identifiable_root(file, entry))
+        {
+            if direct.insert(name.clone(), root).is_none() {
+                pending.push((name.clone(), root));
+            }
+            continue;
+        }
+        for inherited in super::bugs::inherited_names(inherits) {
+            if matches!(inherited, "Identifiable") {
+                continue;
+            }
+            inheritors.entry(resolve(&name, inherited)).or_default().push(name.clone());
+        }
+    }
+    let mut resolved_map = direct;
+    while let Some((name, root)) = pending.pop() {
+        if let Some(children) = inheritors.get(name.as_str()) {
+            for child in children {
+                if resolved_map.insert(child.clone(), root).is_none() {
+                    pending.push((child.clone(), root));
+                }
+            }
+        }
+    }
+    resolved_map
+}
+
+fn accessor_is_getter(file: &SourceFile, accessor: usize) -> bool {
+    let tokens = file.code_of(accessor);
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = file.code_token(tokens[i]);
+        let text = token.text(&file.text);
+        if token.kind == crate::syntax::TokenKind::Attribute {
+            i += 1;
+            if text == "@" {
+                i += 1;
+            }
+            if i < tokens.len() && file.code_text(tokens[i]) == "(" {
+                let mut depth = 1usize;
+                i += 1;
+                while i < tokens.len() && depth > 0 {
+                    match file.code_text(tokens[i]) {
+                        "(" => depth += 1,
+                        ")" => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if matches!(text, "nonisolated" | "mutating" | "nonmutating") {
+            i += 1;
+            continue;
+        }
+        return text == "get";
+    }
+    false
+}
+
+fn getter_block(file: &SourceFile, var_node: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let find_block = |parent: usize| {
+        syntax
+            .children(parent)
+            .into_iter()
+            .find(|&child| matches!(syntax.kind(child), NodeKind::AccessorBlock | NodeKind::CodeBlock))
+    };
+    let block = find_block(var_node).or_else(|| {
+        syntax
+            .children(var_node)
+            .into_iter()
+            .filter(|&child| syntax.kind(child) == NodeKind::PatternBinding)
+            .find_map(find_block)
+    })?;
+    let mut accessors =
+        syntax.children(block).into_iter().filter(|&child| syntax.kind(child) == NodeKind::Accessor).peekable();
+    if accessors.peek().is_none() {
+        return syntax
+            .children(block)
+            .into_iter()
+            .find(|&child| syntax.kind(child) == NodeKind::CodeBlock)
+            .or(Some(block));
+    }
+    for accessor in accessors {
+        if accessor_is_getter(file, accessor) {
+            return syntax.children(accessor).into_iter().find(|&child| syntax.kind(child) == NodeKind::CodeBlock);
+        }
+    }
+    None
+}
+
+fn collect_returns_in_stmt(file: &SourceFile, stmt: usize, out: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    match syntax.kind(stmt) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(stmt).first() {
+                out.push(expr);
+            }
+        }
+        NodeKind::IfExpr | NodeKind::ElseClause => {
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_returns_in_stmt(file, inner, out);
+                        }
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => collect_returns_in_stmt(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::SwitchExpr => {
+            for child in syntax.children(stmt) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    for inner in block_statements(file, child) {
+                        collect_returns_in_stmt(file, inner, out);
+                    }
+                }
+            }
+        }
+        NodeKind::GuardStmt | NodeKind::DoStmt | NodeKind::ForStmt | NodeKind::WhileStmt | NodeKind::RepeatStmt => {
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock | NodeKind::CatchClause => {
+                        for inner in block_statements(file, child) {
+                            collect_returns_in_stmt(file, inner, out);
+                        }
+                    }
+                    NodeKind::ElseClause => collect_returns_in_stmt(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_outcomes(file: &SourceFile, block: usize, out: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    let statements: Vec<usize> = block_statements(file, block).collect();
+    let Some((&last, rest)) = statements.split_last() else { return };
+    for &stmt in rest {
+        collect_returns_in_stmt(file, stmt, out);
+    }
+    match syntax.kind(last) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(last).first() {
+                out.push(expr);
+            }
+        }
+        NodeKind::IfExpr => {
+            for child in syntax.children(last) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => collect_block_outcomes(file, child, out),
+                    NodeKind::IfExpr | NodeKind::ElseClause => collect_else_outcomes(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::SwitchExpr => {
+            for child in syntax.children(last) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    collect_block_outcomes(file, child, out);
+                }
+            }
+        }
+        NodeKind::GuardStmt | NodeKind::DoStmt | NodeKind::ForStmt | NodeKind::WhileStmt | NodeKind::RepeatStmt => {
+            collect_returns_in_stmt(file, last, out);
+        }
+        _ => out.push(last),
+    }
+}
+
+fn collect_else_outcomes(file: &SourceFile, node: usize, out: &mut Vec<usize>) {
+    let syntax = &file.syntax;
+    match syntax.kind(node) {
+        NodeKind::ElseClause => {
+            for child in syntax.children(node) {
+                collect_else_outcomes(file, child, out);
+            }
+        }
+        NodeKind::CodeBlock => collect_block_outcomes(file, node, out),
+        NodeKind::IfExpr => {
+            for child in syntax.children(node) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => collect_block_outcomes(file, child, out),
+                    NodeKind::IfExpr | NodeKind::ElseClause => collect_else_outcomes(file, child, out),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) struct UnstableIdentifiableId;
+
+impl Norm for UnstableIdentifiableId {
+    norm_meta! {
+        id: "unstable-identifiable-id",
+        group: Safety,
+        description: "Avoid returning a fresh value (such as `UUID()`, `Date()`, `Date.now`, `*.random(in:)`, `arc4random()`, `CFAbsoluteTimeGetCurrent()`, or `CACurrentMediaTime()`) from a computed `id` property on an `Identifiable` type; SwiftUI reads `id` repeatedly to track identity, so a changing value breaks animations, diffing, and view state",
+        references: &[
+            "https://developer.apple.com/documentation/swift/identifiable/id-swift.property",
+            "https://developer.apple.com/videos/play/wwdc2021/10022/",
+        ],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("Identifiable") || !file.text.contains("id") || !has_volatile_id_needle(&file.text) {
+            return Ok(());
+        }
+        let decl_index = DeclIndex::new(file);
+        let conforming = identifiable_types(file, &decl_index);
+        if conforming.is_empty() {
+            return Ok(());
+        }
+        for (index, property) in file.decls.iter().enumerate() {
+            if property.kind != SourceDeclKind::Var
+                || property.name.as_deref() != Some("id")
+                || !property.computed
+                || property.is_static()
+                || property.has_modifier("lazy")
+                || property.context != Context::TypeBody
+            {
+                continue;
+            }
+            let Some(owner) = property.parent else { continue };
+            if !matches!(
+                file.decls[owner].kind,
+                SourceDeclKind::Struct
+                    | SourceDeclKind::Class
+                    | SourceDeclKind::Enum
+                    | SourceDeclKind::Actor
+                    | SourceDeclKind::Extension
+            ) {
+                continue;
+            }
+            let owner_name = super::qualified_name(file, owner);
+            let Some(&identifiable_root) = conforming.get(owner_name.as_str()) else { continue };
+            let Some(var_node) = decl_index.syntax_node(index) else { continue };
+            let Some(block) = getter_block(file, var_node) else { continue };
+            let mut outcomes = Vec::new();
+            collect_block_outcomes(file, block, &mut outcomes);
+            if outcomes.is_empty() {
+                continue;
+            }
+            let mut roots: Vec<&'static str> = Vec::new();
+            let mut all_unstable = true;
+            for &expr in &outcomes {
+                if let Some(kind) = volatile_value_kind(file, expr) {
+                    let root = kind.root();
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                } else {
+                    all_unstable = false;
+                    break;
+                }
+            }
+            if !all_unstable {
+                continue;
+            }
+            let span = file.syntax.nodes[outcomes[0]];
+            reporter.report(
+                span.start as usize,
+                span.end as usize,
+                "Store a stable identifier instead of generating a fresh value in a computed `Identifiable.id`; reading `id` repeatedly will return different values and break SwiftUI identity.",
+            );
+            reporter.unless(Query::Global(identifiable_root.to_string()));
+            for root in roots {
+                if root != identifiable_root {
+                    reporter.unless(Query::Global(root.to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "struct Item: Identifiable {\n  let id = UUID()\n  let name: String\n}",
+                "struct Item: Identifiable {\n  let name: String\n  var id: String { name }\n}",
+            ]),
+            invalid: strings(&[
+                "struct Item: Identifiable {\n  var id: UUID { UUID() }\n                 ^^^^^^\n}",
+                "struct Item: Identifiable {\n  var id: Date { Date.now }\n                 ^^^^^^^^\n}",
             ]),
             ..Examples::default()
         }
@@ -3377,6 +4519,7 @@ impl Norm for DeprecatedSwiftUiApiNorm {
         ],
         source: Community,
         on_by_default: true,
+        options: &[crate::norm::OptionSpec::strings("apis", &DEPRECATED_SWIFTUI_APIS)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let selected = options.strings("apis", &DEPRECATED_SWIFTUI_APIS);
@@ -3904,6 +5047,829 @@ impl Norm for PreferObservableMacro {
             invalid: strings(&[
                 "import SwiftUI\n\nfinal class Store: ObservableObject {\n  @Published var value = 0\n}",
                 "import SwiftUI\n\nfinal class Store: ObservableObject {}\nstruct Screen: View { @StateObject private var store = Store(); var body: some View { Text(\"\") } }",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+const FOREACH_EXPENSIVE_METHODS: [&str; 9] =
+    ["filter", "map", "compactMap", "flatMap", "sorted", "reduce", "shuffled", "split", "components"];
+
+fn unwrap_grouped_expr(file: &SourceFile, mut node: usize) -> usize {
+    while let Some(inner) = grouped_expression(file, node) {
+        node = inner;
+    }
+    node
+}
+
+fn is_lazy_map_receiver(file: &SourceFile, node: usize) -> bool {
+    let node = unwrap_grouped_expr(file, node);
+    let syntax = &file.syntax;
+    if syntax.kind(node) == NodeKind::MemberAccessExpr {
+        return super::nodes::accessed_member(file, node) == Some("lazy");
+    }
+    if syntax.kind(node) == NodeKind::FunctionCallExpr
+        && let Some((receiver, name)) = modifier_call(file, node)
+        && unquoted(file.token_text(name)) == "map"
+    {
+        return is_lazy_map_receiver(file, receiver);
+    }
+    false
+}
+
+fn array_arg_rebuilds_collection(file: &SourceFile, arg_expr: usize) -> bool {
+    let arg_expr = unwrap_grouped_expr(file, arg_expr);
+    let syntax = &file.syntax;
+    if syntax.kind(arg_expr) == NodeKind::MemberAccessExpr
+        && matches!(super::nodes::accessed_member(file, arg_expr), Some("values" | "keys"))
+    {
+        return true;
+    }
+    if syntax.kind(arg_expr) == NodeKind::FunctionCallExpr
+        && let Some((_, name)) = modifier_call(file, arg_expr)
+        && matches!(unquoted(file.token_text(name)), "enumerated" | "reversed")
+    {
+        return true;
+    }
+    expr_rebuilds_collection(file, arg_expr)
+}
+
+fn is_expensive_collection_call(file: &SourceFile, call: usize) -> bool {
+    if let Some((receiver, name_tok)) = modifier_call(file, call) {
+        let name = unquoted(file.token_text(name_tok));
+        if FOREACH_EXPENSIVE_METHODS.contains(&name) {
+            return !(name == "map" && is_lazy_map_receiver(file, receiver));
+        }
+    }
+    let Some((callee, arguments)) = constructor(file, call) else { return false };
+    if framework_type_name(file, callee, "Dictionary", "Swift").is_some() && has_argument_label(file, call, "grouping")
+    {
+        return true;
+    }
+    if framework_type_name(file, callee, "Array", "Swift").is_some()
+        && let Some([arg]) = file.syntax.children(arguments).exact()
+        && argument_label(file, arg).is_none()
+        && let Some(arg_expr) = argument_value(file, arg)
+    {
+        return array_arg_rebuilds_collection(file, arg_expr);
+    }
+    false
+}
+
+fn direct_within(file: &SourceFile, root: usize, node: usize) -> bool {
+    if node == root {
+        return true;
+    }
+    let syntax = &file.syntax;
+    !syntax
+        .ancestors(node)
+        .take_while(|&ancestor| ancestor != root)
+        .any(|ancestor| matches!(syntax.kind(ancestor), NodeKind::ClosureExpr | NodeKind::Decl(_)))
+}
+
+fn expr_rebuilds_collection(file: &SourceFile, root: usize) -> bool {
+    let syntax = &file.syntax;
+    std::iter::once(root)
+        .filter(|&node| syntax.kind(node) == NodeKind::FunctionCallExpr)
+        .chain(syntax.of_kind_within(NodeKind::FunctionCallExpr, root))
+        .any(|call| direct_within(file, root, call) && is_expensive_collection_call(file, call))
+}
+
+fn computed_property_rebuilds_collection(file: &SourceFile, block: usize) -> bool {
+    let syntax = &file.syntax;
+    let has_loop = [NodeKind::ForStmt, NodeKind::WhileStmt, NodeKind::RepeatStmt]
+        .into_iter()
+        .any(|kind| syntax.of_kind_within(kind, block).any(|stmt| direct_within(file, block, stmt)));
+    if has_loop {
+        return true;
+    }
+    syntax
+        .of_kind_within(NodeKind::FunctionCallExpr, block)
+        .any(|call| direct_within(file, block, call) && is_expensive_collection_call(file, call))
+}
+
+fn simple_property_reference(file: &SourceFile, node: usize) -> Option<(&str, bool)> {
+    let syntax = &file.syntax;
+    let node = unwrap_grouped_expr(file, node);
+    match syntax.kind(node) {
+        NodeKind::DeclReferenceExpr => {
+            let name = unquoted(node_text(file, node).trim());
+            (name != "self").then_some((name, false))
+        }
+        NodeKind::MemberAccessExpr => {
+            let [base] = syntax.children(node).exact()?;
+            if syntax.kind(base) == NodeKind::DeclReferenceExpr
+                && node_text(file, base).trim() == "self"
+                && let Some(member) = super::nodes::accessed_member(file, node)
+            {
+                return Some((member, true));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(super) struct ForEachComputedData;
+
+impl Norm for ForEachComputedData {
+    norm_meta! {
+        id: "foreach-computed-data",
+        group: Lint,
+        description: "Precompute derived collections before passing them to `ForEach`. Inline collection transformations (such as `filter`, `map`, `compactMap`, `flatMap`, `sorted`, or `reduce`) and computed properties on the same type that rebuild a collection run on every SwiftUI body evaluation",
+        references: &[
+            "https://developer.apple.com/videos/play/wwdc2023/10160/",
+            "https://developer.apple.com/documentation/swiftui/foreach",
+            "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
+        ],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("ForEach") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let mut decl_index: Option<DeclIndex<'_>> = None;
+        let mut computed_props: Option<HashMap<(String, &str), Vec<usize>>> = None;
+        let mut expensive_cache: HashMap<usize, bool> = HashMap::new();
+
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((_, foreach_root)) = view_call(file, call, "ForEach") else { continue };
+            let Some(arguments) = call_arguments(file, call) else { continue };
+            let Some(first_arg) = syntax.children(arguments).first() else { continue };
+            if argument_label(file, first_arg).is_some() {
+                continue;
+            }
+            let Some(data_expr) = argument_value(file, first_arg) else { continue };
+
+            if expr_rebuilds_collection(file, data_expr) {
+                let (start, end) = super::nodes::node_range(file, data_expr);
+                reporter.report(
+                    start,
+                    end,
+                    "Avoid transforming collections inline in `ForEach`; precompute the derived collection outside `body` so SwiftUI does not rebuild it on every update.",
+                );
+                reporter.unless(Query::Global(foreach_root.to_string()));
+                continue;
+            }
+
+            let Some((prop_name, via_self)) = simple_property_reference(file, data_expr) else { continue };
+            let (start, end) = super::nodes::node_range(file, data_expr);
+            if !via_self
+                && file
+                    .bindings()
+                    .declared_by(prop_name, start)
+                    .is_some_and(|decl_idx| file.decls[decl_idx].context == Context::CodeBody)
+            {
+                continue;
+            }
+            let Some(owner_node) = syntax.ancestors(call).find(|&ancestor| {
+                matches!(
+                    syntax.kind(ancestor),
+                    NodeKind::Decl(
+                        DeclKind::Struct | DeclKind::Class | DeclKind::Enum | DeclKind::Actor | DeclKind::Extension
+                    )
+                )
+            }) else {
+                continue;
+            };
+            let Some(owner_decl) = decl_at_node(file, owner_node) else { continue };
+            let owner_name = super::qualified_name(file, owner_decl);
+            if owner_name.is_empty() {
+                continue;
+            }
+
+            let index = decl_index.get_or_insert_with(|| DeclIndex::new(file));
+            let props = computed_props.get_or_insert_with(|| {
+                let mut map: HashMap<(String, &str), Vec<usize>> = HashMap::new();
+                for (decl_idx, decl) in file.decls.iter().enumerate() {
+                    if decl.kind != SourceDeclKind::Var
+                        || !decl.computed
+                        || decl.is_static()
+                        || decl.context != Context::TypeBody
+                    {
+                        continue;
+                    }
+                    let (Some(parent), Some(name)) = (decl.parent, decl.name.as_deref()) else { continue };
+                    if !matches!(
+                        file.decls[parent].kind,
+                        SourceDeclKind::Struct
+                            | SourceDeclKind::Class
+                            | SourceDeclKind::Enum
+                            | SourceDeclKind::Actor
+                            | SourceDeclKind::Extension
+                    ) {
+                        continue;
+                    }
+                    map.entry((super::qualified_name(file, parent), name)).or_default().push(decl_idx);
+                }
+                map
+            });
+
+            let Some(candidates) = props.get(&(owner_name, prop_name)) else { continue };
+            let is_expensive = candidates.iter().copied().any(|prop_idx| {
+                *expensive_cache.entry(prop_idx).or_insert_with(|| {
+                    index
+                        .syntax_node(prop_idx)
+                        .and_then(|var_node| getter_block(file, var_node))
+                        .is_some_and(|block| computed_property_rebuilds_collection(file, block))
+                })
+            });
+            if is_expensive {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Avoid passing computed property `{prop_name}` that rebuilds a collection to `ForEach`; precompute and cache the derived collection outside `body`."
+                    ),
+                );
+                reporter.unless(Query::Global(foreach_root.to_string()));
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nstruct Rows: View {\n  let visibleItems: [Item]\n  var body: some View {\n    ForEach(visibleItems) { item in\n      Text(item.name)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let model: Model\n  var items: [Item] { model.items }\n  var body: some View {\n    ForEach(items) { item in\n      Text(item.name)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    ForEach(items.reversed()) { item in\n      Text(item.name)\n    }\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    ForEach(items.filter { $0.isActive }) { item in\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n      Text(item.name)\n    }\n  }\n}",
+                "import SwiftUI\n\nstruct Rows: View {\n  let items: [Item]\n  var filteredItems: [Item] { items.filter { $0.isActive } }\n  var body: some View {\n    ForEach(filteredItems) { item in\n            ^^^^^^^^^^^^^\n      Text(item.name)\n    }\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn extension_view_root(file: &SourceFile, extension: usize) -> Option<&'static str> {
+    let syntax = &file.syntax;
+    let extended_type = syntax
+        .children(extension)
+        .into_iter()
+        .find(|&child| matches!(syntax.kind(child), NodeKind::IdentifierType | NodeKind::MemberType))?;
+    let (_, root) = swiftui_name(file, extended_type, "View")?;
+    (!generic_shadows(file, extension, root)).then_some(root)
+}
+
+fn view_or_erased_returned(file: &SourceFile, decl: &crate::syntax::Decl, func_node: usize) -> bool {
+    if decl.has_attribute("@ViewBuilder") {
+        return true;
+    }
+    let syntax = &file.syntax;
+    let Some(signature) =
+        syntax.children(func_node).into_iter().find(|&part| syntax.kind(part) == NodeKind::FunctionSignature)
+    else {
+        return false;
+    };
+    let Some(clause) = syntax.children(signature).into_iter().find(|&part| syntax.kind(part) == NodeKind::ReturnClause)
+    else {
+        return false;
+    };
+    let Some(ret_ty) = syntax.children(clause).last() else { return false };
+    let tokens: Vec<&str> = file.code_of(ret_ty).iter().copied().map(|token| unquoted(file.code_text(token))).collect();
+    matches!(
+        tokens[..],
+        ["some", "View"]
+            | ["some", "SwiftUI", ".", "View"]
+            | ["any", "View"]
+            | ["any", "SwiftUI", ".", "View"]
+            | ["AnyView"]
+            | ["SwiftUI", ".", "AnyView"]
+    )
+}
+
+fn unwrap_any_view_expr(file: &SourceFile, mut expr: usize) -> usize {
+    let syntax = &file.syntax;
+    loop {
+        expr = unwrap_grouped_expr(file, expr);
+        if syntax.kind(expr) == NodeKind::FunctionCallExpr {
+            if view_call(file, expr, "AnyView").is_some()
+                && let Some(arguments) = call_arguments(file, expr)
+                && let Some([arg]) = syntax.children(arguments).exact()
+                && let Some(inner) = argument_value(file, arg)
+            {
+                expr = inner;
+                continue;
+            }
+            if let Some((receiver, name)) = modifier_call(file, expr)
+                && unquoted(file.token_text(name)) == "eraseToAnyView"
+            {
+                expr = receiver;
+                continue;
+            }
+        }
+        return expr;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModifierOutcome {
+    PlainSelf,
+    TransformedSelf,
+    Other,
+}
+
+fn classify_modifier_outcome(file: &SourceFile, expr: usize) -> ModifierOutcome {
+    let inner = unwrap_any_view_expr(file, expr);
+    let syntax = &file.syntax;
+    if syntax.kind(inner) == NodeKind::DeclReferenceExpr && node_text(file, inner).trim() == "self" {
+        return ModifierOutcome::PlainSelf;
+    }
+    let mentions_self =
+        syntax.of_kind_within(NodeKind::DeclReferenceExpr, inner).any(|node| node_text(file, node).trim() == "self");
+    if mentions_self { ModifierOutcome::TransformedSelf } else { ModifierOutcome::Other }
+}
+
+fn collect_expr_conditional_outcomes(
+    file: &SourceFile,
+    expr: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let expr = unwrap_grouped_expr(file, expr);
+    let syntax = &file.syntax;
+    match syntax.kind(expr) {
+        NodeKind::FunctionCallExpr => {
+            if let Some((_, group_root)) = view_call(file, expr, "Group")
+                && let Some(content) = foreach_content(file, expr)
+            {
+                let before_branch = *has_runtime_branch;
+                let before_out = out.len();
+                collect_modifier_block_outcomes(file, content, out, has_runtime_branch, group_roots);
+                if (*has_runtime_branch && !before_branch) || out.len() > before_out {
+                    if !group_roots.contains(&group_root) {
+                        group_roots.push(group_root);
+                    }
+                    return;
+                }
+            }
+            out.push(expr);
+        }
+        NodeKind::IfExpr => {
+            if availability_conditions(file, expr).is_some() {
+                for child in syntax.children(expr) {
+                    match syntax.kind(child) {
+                        NodeKind::CodeBlock => {
+                            collect_modifier_block_outcomes(file, child, out, has_runtime_branch, group_roots);
+                        }
+                        NodeKind::IfExpr | NodeKind::ElseClause => {
+                            collect_modifier_else_outcomes(file, child, out, has_runtime_branch, group_roots);
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            *has_runtime_branch = true;
+            for child in syntax.children(expr) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        collect_modifier_block_outcomes(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => {
+                        collect_modifier_else_outcomes(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::SwitchExpr => {
+            *has_runtime_branch = true;
+            for child in syntax.children(expr) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    collect_modifier_block_outcomes(file, child, out, has_runtime_branch, group_roots);
+                }
+            }
+        }
+        NodeKind::SequenceExpr => {
+            let parts: Vec<usize> = syntax.children(expr).into_iter().collect();
+            if let Some(pos) = parts.iter().position(|&part| syntax.kind(part) == NodeKind::TernaryExpr)
+                && let Some(then_expr) = syntax.children(parts[pos]).first()
+                && let Some(&else_expr) = parts.get(pos + 1)
+            {
+                *has_runtime_branch = true;
+                collect_expr_conditional_outcomes(file, then_expr, out, has_runtime_branch, group_roots);
+                collect_expr_conditional_outcomes(file, else_expr, out, has_runtime_branch, group_roots);
+                return;
+            }
+            out.push(expr);
+        }
+        _ => out.push(expr),
+    }
+}
+
+fn collect_modifier_returns(
+    file: &SourceFile,
+    stmt: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let syntax = &file.syntax;
+    match syntax.kind(stmt) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(stmt).first() {
+                collect_expr_conditional_outcomes(file, expr, out, has_runtime_branch, group_roots);
+            }
+        }
+        NodeKind::IfExpr => {
+            let runtime = availability_conditions(file, stmt).is_none();
+            let before = out.len();
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                        }
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => {
+                        collect_modifier_returns(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+            if runtime && out.len() > before {
+                *has_runtime_branch = true;
+            }
+        }
+        NodeKind::ElseClause => {
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                        }
+                    }
+                    NodeKind::IfExpr | NodeKind::ElseClause => {
+                        collect_modifier_returns(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        NodeKind::GuardStmt => {
+            let runtime = availability_conditions(file, stmt).is_none();
+            let before = out.len();
+            for child in syntax.children(stmt) {
+                match syntax.kind(child) {
+                    NodeKind::CodeBlock => {
+                        for inner in block_statements(file, child) {
+                            collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                        }
+                    }
+                    NodeKind::ElseClause => {
+                        collect_modifier_returns(file, child, out, has_runtime_branch, group_roots);
+                    }
+                    _ => {}
+                }
+            }
+            if runtime && out.len() > before {
+                *has_runtime_branch = true;
+            }
+        }
+        NodeKind::SwitchExpr => {
+            let before = out.len();
+            for child in syntax.children(stmt) {
+                if syntax.kind(child) == NodeKind::SwitchCase {
+                    for inner in block_statements(file, child) {
+                        collect_modifier_returns(file, inner, out, has_runtime_branch, group_roots);
+                    }
+                }
+            }
+            if out.len() > before {
+                *has_runtime_branch = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_modifier_else_outcomes(
+    file: &SourceFile,
+    node: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let syntax = &file.syntax;
+    match syntax.kind(node) {
+        NodeKind::ElseClause => {
+            for child in syntax.children(node) {
+                collect_modifier_else_outcomes(file, child, out, has_runtime_branch, group_roots);
+            }
+        }
+        NodeKind::CodeBlock => collect_modifier_block_outcomes(file, node, out, has_runtime_branch, group_roots),
+        NodeKind::IfExpr => collect_expr_conditional_outcomes(file, node, out, has_runtime_branch, group_roots),
+        _ => {}
+    }
+}
+
+fn collect_modifier_block_outcomes(
+    file: &SourceFile,
+    block: usize,
+    out: &mut Vec<usize>,
+    has_runtime_branch: &mut bool,
+    group_roots: &mut Vec<&'static str>,
+) {
+    let syntax = &file.syntax;
+    let statements: Vec<usize> = block_statements(file, block).collect();
+    let Some((&last, rest)) = statements.split_last() else { return };
+    for &stmt in rest {
+        collect_modifier_returns(file, stmt, out, has_runtime_branch, group_roots);
+    }
+    match syntax.kind(last) {
+        NodeKind::ReturnStmt => {
+            if let Some(expr) = syntax.children(last).first() {
+                collect_expr_conditional_outcomes(file, expr, out, has_runtime_branch, group_roots);
+            }
+        }
+        NodeKind::FunctionCallExpr | NodeKind::IfExpr | NodeKind::SwitchExpr | NodeKind::SequenceExpr => {
+            collect_expr_conditional_outcomes(file, last, out, has_runtime_branch, group_roots);
+        }
+        NodeKind::GuardStmt => {
+            collect_modifier_returns(file, last, out, has_runtime_branch, group_roots);
+        }
+        _ => out.push(last),
+    }
+}
+
+pub(super) struct SwiftUiConditionalModifierExtension;
+
+impl Norm for SwiftUiConditionalModifierExtension {
+    norm_meta! {
+        id: "swiftui-conditional-modifier-extension",
+        group: Safety,
+        description: "Avoid `extension View` methods that branch with `if` between `self` and a transformed view. Switching branches changes SwiftUI's structural view identity and resets child `@State` and animations",
+        references: &[
+            "https://developer.apple.com/videos/play/wwdc2021/10022/",
+            "https://developer.apple.com/documentation/swiftui/view",
+        ],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("extension") || !file.text.contains("View") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let mut decl_index: Option<DeclIndex<'_>> = None;
+        for ext_node in syntax.of_kind(NodeKind::Decl(DeclKind::Extension)) {
+            let Some(view_root) = extension_view_root(file, ext_node) else { continue };
+            let Some(ext_decl) = decl_at_node(file, ext_node) else { continue };
+            let index = decl_index.get_or_insert_with(|| DeclIndex::new(file));
+            for &child_decl in &file.decls[ext_decl].children {
+                let decl = &file.decls[child_decl];
+                if decl.kind != SourceDeclKind::Func || decl.context != Context::TypeBody || decl.is_static() {
+                    continue;
+                }
+                let Some(func_node) = index.syntax_node(child_decl) else { continue };
+                if !view_or_erased_returned(file, decl, func_node) {
+                    continue;
+                }
+                let Some(body) =
+                    syntax.children(func_node).into_iter().rev().find(|&part| syntax.kind(part) == NodeKind::CodeBlock)
+                else {
+                    continue;
+                };
+                let mut outcomes = Vec::new();
+                let mut has_runtime_branch = false;
+                let mut group_roots = Vec::new();
+                collect_modifier_block_outcomes(file, body, &mut outcomes, &mut has_runtime_branch, &mut group_roots);
+                if !has_runtime_branch || outcomes.len() < 2 {
+                    continue;
+                }
+                let mut plain_self = 0usize;
+                let mut transformed_self = 0usize;
+                for outcome in outcomes {
+                    match classify_modifier_outcome(file, outcome) {
+                        ModifierOutcome::PlainSelf => plain_self += 1,
+                        ModifierOutcome::TransformedSelf => transformed_self += 1,
+                        ModifierOutcome::Other => {}
+                    }
+                }
+                if transformed_self >= 1 && (plain_self >= 1 || transformed_self >= 2) {
+                    let token = &file.tokens[decl.name_token.unwrap_or(decl.keyword)];
+                    reporter.report(
+                        token.start(),
+                        token.end(),
+                        "Avoid conditionally applying modifiers in a `View` extension; branching between `self` and a modified view changes structural identity and resets child `@State` and animations. Prefer passing the condition to an inert modifier parameter instead.",
+                    );
+                    reporter.unless(Query::Global(view_root.to_string()));
+                    for group_root in group_roots {
+                        if group_root != view_root {
+                            reporter.unless(Query::Global(group_root.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nextension View {\n  func dimmed(_ isDimmed: Bool) -> some View {\n    self.opacity(isDimmed ? 0.5 : 1)\n  }\n}",
+                "import SwiftUI\n\nextension View {\n  @ViewBuilder\n  func adaptedPadding() -> some View {\n    if #available(iOS 17, *) {\n      self.padding()\n    } else {\n      self\n    }\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nextension View {\n  @ViewBuilder\n  func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {\n       ^^^^\n    if condition {\n      transform(self)\n    } else {\n      self\n    }\n  }\n}",
+                "import SwiftUI\n\nextension View {\n  func applyIf<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> AnyView {\n       ^^^^^^^\n    if condition {\n      return AnyView(transform(self))\n    } else {\n      return AnyView(self)\n    }\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+fn unwrap_optional_or_grouped_type(file: &SourceFile, mut ty: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    loop {
+        match syntax.kind(ty) {
+            NodeKind::FunctionType => return Some(ty),
+            NodeKind::AttributedType => {
+                ty = syntax.children(ty).into_iter().rev().find(|&child| syntax.kind(child) != NodeKind::Attribute)?;
+            }
+            NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
+                ty = syntax.children(ty).first()?;
+            }
+            NodeKind::TupleType => {
+                let [element] = syntax.children(ty).exact()?;
+                if syntax.kind(element) != NodeKind::TupleTypeElement {
+                    return None;
+                }
+                let [inner] = syntax.children(element).exact()?;
+                ty = inner;
+            }
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                let mut generic_clause = None;
+                for child in syntax.children(ty) {
+                    if syntax.kind(child) == NodeKind::GenericArgumentClause {
+                        generic_clause = Some(child);
+                    }
+                }
+                let clause = generic_clause?;
+                let prefix_tokens: Vec<&str> = file
+                    .code_of(ty)
+                    .iter()
+                    .copied()
+                    .take_while(|&token| file.code_text(token) != "<")
+                    .map(|token| unquoted(file.code_text(token)))
+                    .collect();
+                if !matches!(prefix_tokens[..], ["Optional"] | ["Swift", ".", "Optional"]) {
+                    return None;
+                }
+                let [inner] = syntax.children(clause).exact()?;
+                ty = inner;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn is_void_or_never_type(file: &SourceFile, mut ty: usize) -> bool {
+    let syntax = &file.syntax;
+    loop {
+        match syntax.kind(ty) {
+            NodeKind::AttributedType => {
+                let Some(inner) =
+                    syntax.children(ty).into_iter().rev().find(|&child| syntax.kind(child) != NodeKind::Attribute)
+                else {
+                    return false;
+                };
+                ty = inner;
+            }
+            NodeKind::TupleType => {
+                let children = syntax.children(ty);
+                if children.is_empty() {
+                    return true;
+                }
+                if let Some([element]) = children.exact()
+                    && syntax.kind(element) == NodeKind::TupleTypeElement
+                    && let Some([inner]) = syntax.children(element).exact()
+                {
+                    ty = inner;
+                    continue;
+                }
+                return false;
+            }
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                let tokens: Vec<&str> =
+                    file.code_of(ty).iter().copied().map(|token| unquoted(file.code_text(token))).collect();
+                return matches!(tokens[..], ["Void"] | ["Swift", ".", "Void"] | ["Never"] | ["Swift", ".", "Never"]);
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn is_zero_arg_returning_sync_closure_type(file: &SourceFile, ty: usize) -> bool {
+    let Some(fn_ty) = unwrap_optional_or_grouped_type(file, ty) else { return false };
+    let syntax = &file.syntax;
+    let children = syntax.children(fn_ty);
+    let (Some(params), Some(ret)) = (children.first(), children.last()) else { return false };
+    if params == ret || syntax.kind(params) != NodeKind::TupleType || !syntax.children(params).is_empty() {
+        return false;
+    }
+    if children.iter().any(|child| matches!(syntax.kind(child), NodeKind::EffectSpecifiers | NodeKind::ThrowsClause)) {
+        return false;
+    }
+    let between_start = syntax.nodes[params].end as usize;
+    let between_end = syntax.nodes[ret].start as usize;
+    if super::nodes::code_in(file, between_start, between_end)
+        .into_iter()
+        .any(|token| matches!(file.token_text(token), "async" | "throws" | "rethrows"))
+    {
+        return false;
+    }
+    !is_void_or_never_type(file, ret)
+}
+
+pub(super) struct SwiftUiStoredViewClosure;
+
+impl Norm for SwiftUiStoredViewClosure {
+    norm_meta! {
+        id: "swiftui-stored-view-closure",
+        group: Lint,
+        description: "Evaluate zero-argument view-building closures in the initializer and store the resulting view instead of storing the closure on a SwiftUI `View`",
+        references: &[
+            "https://developer.apple.com/documentation/xcode/understanding-and-improving-swiftui-performance",
+            "https://developer.apple.com/documentation/swiftui/viewbuilder",
+        ],
+        source: Community,
+        on_by_default: false,
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("->") || !file.text.contains("View") {
+            return Ok(());
+        }
+        let mut index = DeclIndex::new(file);
+        let mut ext_view_roots: HashMap<String, &'static str> = HashMap::new();
+        for (decl_idx, decl) in file.decls.iter().enumerate() {
+            if decl.kind != SourceDeclKind::Extension {
+                continue;
+            }
+            if let Some(ext_node) = index.syntax_node(decl_idx)
+                && let Some(root) = view_conformance(file, ext_node)
+            {
+                let name = super::qualified_name(file, decl_idx);
+                if !name.is_empty() {
+                    ext_view_roots.entry(name).or_insert(root);
+                }
+            }
+        }
+        for decl in &file.decls {
+            if decl.context != Context::TypeBody || !decl.is_stored_instance_property() {
+                continue;
+            }
+            let Some(owner) = decl.parent else { continue };
+            if !matches!(
+                file.decls[owner].kind,
+                SourceDeclKind::Struct | SourceDeclKind::Class | SourceDeclKind::Enum | SourceDeclKind::Actor
+            ) {
+                continue;
+            }
+            let view_root = index.owner_view_root(file, owner).or_else(|| {
+                let owner_name = super::qualified_name(file, owner);
+                ext_view_roots.get(owner_name.as_str()).copied()
+            });
+            let Some(view_root) = view_root else { continue };
+            for bound in file.bound_of(decl) {
+                let Some(annotation) = bound.annotation else { continue };
+                if !is_zero_arg_returning_sync_closure_type(file, annotation) {
+                    continue;
+                }
+                let token = &file.tokens[bound.token];
+                reporter.report(
+                    token.start(),
+                    token.end(),
+                    "Evaluate this view-building closure in the initializer and store the resulting view instead of storing the closure on a `View`.",
+                );
+                reporter.unless(Query::Global(view_root.to_string()));
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "import SwiftUI\n\nstruct Card<Content: View>: View {\n  let content: Content\n  init(@ViewBuilder content: () -> Content) {\n    self.content = content()\n  }\n  var body: some View { content }\n}",
+                "import SwiftUI\n\nstruct ActionRow<Row: View>: View {\n  let onTap: () -> Void\n  let row: (Item) -> Row\n  var body: some View { EmptyView() }\n}",
+            ]),
+            invalid: strings(&[
+                "import SwiftUI\n\nstruct Card<Content: View>: View {\n  @ViewBuilder let content: () -> Content\n                   ^^^^^^^\n  var body: some View { content() }\n}",
+                "import SwiftUI\n\nstruct HeaderCard<Header: View>: View {\n  let header: (() -> Header)?\n      ^^^^^^\n  var body: some View { header?() }\n}",
             ]),
             ..Examples::default()
         }
@@ -5128,6 +7094,9 @@ extension Row {
         assert!(ForEachConstantViews.pending());
         assert!(SyncReadOnMain.pending());
         assert!(GuardedLayoutWrite.pending());
+        assert!(UnstableIdentifiableId.pending());
+        assert!(ForEachComputedData.pending());
+        assert!(SwiftUiConditionalModifierExtension.pending());
     }
 
     #[test]
@@ -5283,7 +7252,7 @@ extension Row {
             "ZStack { if item.ok { Text(\"a\") } }",
             "VStack { AnyView(Text(\"a\")) }",
             "Text(item.name)",
-            "switch item.kind {\n        case .a: Text(\"a\")\n        default: EmptyView()\n        }",
+            "switch item.kind {\n        case .a: Text(\"a\")\n        default: Text(\"b\")\n        }",
             "if item.ok { Text(\"a\") }.padding()",
             "let erased = AnyView(Text(\"a\"))\n        Text(\"b\")",
             "Text(\"a\").onTapGesture { _ = items.map { return AnyView(Text(\"b\")) } }",
@@ -7333,7 +9302,7 @@ extension Row {
                 "import SwiftUI\nstruct Row: View {{\n  let load = {header}\n    try? Data(contentsOf: fileURL)\n  }}\n  var body: some View {{ Text(\"Row\") }}\n}}\n"
             )
         };
-        for header in ["{ @Sendable in", "{ @Sendable (url: URL) in", "{ [weak self] @Sendable in", "{ @concurrent in"]
+        for header in ["{ @Sendable in", "{ @Sendable (url: URL) in", "{ @Sendable [weak self] in", "{ @concurrent in"]
         {
             assert!(read_ranges(&property(header)).is_empty(), "{header}");
         }
@@ -7418,6 +9387,262 @@ extension Row {
     }
 
     #[test]
+    fn foreachConstantViews_WithEmptyViewBranchOrAvailableElse_ReportsVariableOrErasedViews() {
+        for content in [
+            "if item.isVisible { Text(item.name) } else { EmptyView() }",
+            "if item.isVisible { Text(item.name) } else { SwiftUI.EmptyView() }",
+            "if item.isVisible { Text(item.name) } else { EmptyView.init() }",
+            "if item.isVisible { Text(item.name) } else { Group { EmptyView() } }",
+            "if item.isVisible { EmptyView() } else { Text(item.name) }",
+            "if item.a { Text(\"a\") } else if item.b { EmptyView() } else { Text(\"c\") }",
+            "if #available(iOS 17, *) { Text(item.name) } else { Text(\"old\") }",
+        ] {
+            let source = rows_in("List", content);
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["if"], "{content}");
+        }
+        let avail_else = rows_in("List", "if #available(iOS 17, *) { Text(item.name) } else { Text(\"old\") }");
+        let avail_found = settled(ForEachConstantViews, &[&avail_else]);
+        assert!(avail_found[0][0].message.contains("`#available`"));
+        assert!(avail_found[0][0].message.contains("`AnyView`"));
+        assert!(!avail_found[0][0].message.contains("give it an `else`"));
+
+        for content in [
+            "switch item.kind {\n        case .a: Text(\"a\")\n        default: EmptyView()\n        }",
+            "switch item.kind {\n        case .a: Text(\"a\")\n        case .b: SwiftUI.EmptyView()\n        }",
+        ] {
+            let source = rows_in("List", content);
+            assert_eq!(ranges(ForEachConstantViews, &[&source]), ["switch"], "{content}");
+        }
+
+        for content in [
+            "if item.isVisible { Text(item.name) } else { Text(\"Hidden\") }",
+            "VStack { if item.isVisible { Text(item.name) } else { EmptyView() } }",
+            "if item.isVisible { EmptyView() } else { EmptyView() }",
+            "switch item.kind {\n        case .a: Text(\"a\")\n        default: Text(\"b\")\n        }",
+        ] {
+            let source = rows_in("List", content);
+            assert!(ranges(ForEachConstantViews, &[&source]).is_empty(), "{content}");
+        }
+
+        let else_empty = rows_in("List", "if item.isVisible { Text(item.name) } else { EmptyView() }");
+        assert!(settled(ForEachConstantViews, &[&else_empty, "struct EmptyView {}"])[0].is_empty());
+        let qualified_empty = rows_in("List", "if item.isVisible { Text(item.name) } else { SwiftUI.EmptyView() }");
+        assert!(settled(ForEachConstantViews, &[&qualified_empty, "struct SwiftUI {}"])[0].is_empty());
+        let grouped_empty = rows_in("List", "if item.isVisible { Text(item.name) } else { Group { EmptyView() } }");
+        assert!(settled(ForEachConstantViews, &[&grouped_empty, "struct Group {}"])[0].is_empty());
+        let switch_empty = rows_in(
+            "List",
+            "switch item.kind {\n        case .a: Text(\"a\")\n        default: EmptyView()\n        }",
+        );
+        assert!(settled(ForEachConstantViews, &[&switch_empty, "struct EmptyView {}"])[0].is_empty());
+    }
+
+    #[test]
+    fn syncReadOnMain_WithExplicitMainActorAndMainQueueClosures_ReportsTheRead() {
+        for source in [
+            "func load() { Task.detached { @MainActor in _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { Task.detached(priority: .userInitiated) { @MainActor in _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { Task.detached { @MainActor [fileURL] in _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { Task { @MainActor in _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() async { await MainActor.run { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() async { await MainActor.run(body: { _ = try? Data(contentsOf: fileURL) }) }\n",
+            "func load() async { _ = await MainActor.run(resultType: Data?.self) { try? Data(contentsOf: fileURL) } }\n",
+            "func load() async { await _Concurrency.MainActor.run { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() async { await Swift.MainActor.run { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { MainActor.assumeIsolated { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { MainActor.assumeIsolated({ _ = try? Data(contentsOf: fileURL) }) }\n",
+            "func load() { _Concurrency.MainActor.assumeIsolated { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { Swift.MainActor.assumeIsolated { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { DispatchQueue.main.asyncAndWait { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { DispatchQueue.main.asyncAndWait(execute: { _ = try? Data(contentsOf: fileURL) }) }\n",
+            "func load() { DispatchQueue.main.asyncAndWait(flags: .barrier) { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { Dispatch.DispatchQueue.main.asyncAndWait { _ = try? Data(contentsOf: fileURL) } }\n",
+            "func load() { Task.detached { @MainActor in Task { _ = try? Data(contentsOf: fileURL) } } }\n",
+            "func load() async { await MainActor.run { Task { _ = try? Data(contentsOf: fileURL) } } }\n",
+        ] {
+            assert_eq!(read_ranges(source), ["Data(contentsOf: fileURL)"], "{source}");
+        }
+
+        for source in [
+            "func load() async { await MainActor.run { Task.detached { _ = try? Data(contentsOf: fileURL) } } }\n",
+            "func load() { Task.detached { @MainActor in Task.detached { _ = try? Data(contentsOf: fileURL) } } }\n",
+            "func load() { Task.detached { @MainActor in DispatchQueue.global().async { _ = try? Data(contentsOf: fileURL) } } }\n",
+        ] {
+            assert!(read_ranges(source).is_empty(), "{source}");
+        }
+
+        let main_actor_run = "func load() async { await MainActor.run { _ = try? Data(contentsOf: fileURL) } }\n";
+        assert!(settled(SyncReadOnMain, &[main_actor_run, "struct MainActor {}"])[0].is_empty());
+        let assume = "func load() { MainActor.assumeIsolated { _ = try? Data(contentsOf: fileURL) } }\n";
+        assert!(settled(SyncReadOnMain, &[assume, "struct MainActor {}"])[0].is_empty());
+        let async_and_wait = "func load() { DispatchQueue.main.asyncAndWait { _ = try? Data(contentsOf: fileURL) } }\n";
+        assert!(settled(SyncReadOnMain, &[async_and_wait, "struct DispatchQueue {}"])[0].is_empty());
+
+        for helper_caller in [
+            "struct Loader {\n  func read() -> Data? { try? Data(contentsOf: fileURL) }\n  func go() { Task.detached { @MainActor in _ = read() } }\n}\n",
+            "struct Loader {\n  func read() -> Data? { try? Data(contentsOf: fileURL) }\n  func go() async { await MainActor.run { _ = read() } }\n}\n",
+            "struct Loader {\n  func read() -> Data? { try? Data(contentsOf: fileURL) }\n  func go() { MainActor.assumeIsolated { _ = read() } }\n}\n",
+            "struct Loader {\n  func read() -> Data? { try? Data(contentsOf: fileURL) }\n  func go() { DispatchQueue.main.asyncAndWait { _ = read() } }\n}\n",
+        ] {
+            assert_eq!(read_ranges(helper_caller), ["Data(contentsOf: fileURL)"], "{helper_caller}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithConcurrentClosuresAndFunctions_ReportsNothing() {
+        for source in [
+            "@MainActor\nfunc load() { Task { @concurrent in _ = try? Data(contentsOf: fileURL) } }\n",
+            "@MainActor\nfunc load() { Task { @concurrent [fileURL] in _ = try? Data(contentsOf: fileURL) } }\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").onAppear {\n      Task { @concurrent in _ = try? Data(contentsOf: fileURL) }\n    }\n  }\n}\n",
+            "func load() async { await MainActor.run { Task { @concurrent in _ = try? Data(contentsOf: fileURL) } } }\n",
+            "func load() { Task.detached { @MainActor in Task { @concurrent in _ = try? Data(contentsOf: fileURL) } } }\n",
+            "import SwiftUI\nstruct Row: View {\n  @concurrent func load() async { _ = try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\").task { await load() } }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  let load: @concurrent () async -> Data? = { try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\") }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  let load = { @concurrent () async in try? Data(contentsOf: fileURL) }\n  var body: some View { Text(\"Row\") }\n}\n",
+        ] {
+            assert!(read_ranges(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn syncReadOnMain_WithSendableLikeNamesCommentsOrForInInsidePropertyClosure_StillReports() {
+        for member in [
+            "let loadSendable = { try? Data(contentsOf: fileURL) }",
+            "let nonisolatedLoader = { try? Data(contentsOf: fileURL) }",
+            "let load /* @Sendable */ = { try? Data(contentsOf: fileURL) }",
+            "let load = { for x in items { _ = try? Data(contentsOf: x) } }",
+            "let load = { /* @Sendable */ for x in items { _ = try? Data(contentsOf: x) } }",
+            "let load = { let isSendable = true; for x in items { _ = try? Data(contentsOf: x) } }",
+            "let load: @MainActor @Sendable () -> Data? = { try? Data(contentsOf: fileURL) }",
+            "let load = { @MainActor @Sendable in try? Data(contentsOf: fileURL) }",
+            "let load: (@Sendable () -> Void) -> Data? = { _ in try? Data(contentsOf: fileURL) }",
+        ] {
+            let source = format!(
+                "import SwiftUI\nstruct Row: View {{\n  {member}\n  var body: some View {{ Text(\"Row\") }}\n}}\n"
+            );
+            assert_eq!(read_ranges(&source).len(), 1, "{member}");
+        }
+        for member in [
+            "let load: (@Sendable () -> Data?)? = { try? Data(contentsOf: fileURL) }",
+            "let load = { @Sendable [weak self] in try? Data(contentsOf: fileURL) }",
+        ] {
+            let source = format!(
+                "import SwiftUI\nstruct Row: View {{\n  {member}\n  var body: some View {{ Text(\"Row\") }}\n}}\n"
+            );
+            assert!(read_ranges(&source).is_empty(), "{member}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithFloatAndModuleQualifiedTransforms_ReportsTheWrite() {
+        let state = "@State private var value: CGFloat = 0";
+        for transform in [
+            "Float",
+            "Swift.Float",
+            "Swift.Double",
+            "Swift.Int",
+            "CoreGraphics.CGFloat",
+            "CoreFoundation.CGFloat",
+            "Foundation.CGFloat",
+            "SwiftUI.CGFloat",
+            "CoreGraphics.CGSize",
+            "CoreFoundation.CGSize",
+            "Foundation.CGSize",
+            "CoreGraphics.CGRect",
+            "CoreGraphics.CGPoint",
+        ] {
+            let modifier = format!(
+                ".onGeometryChange(for: {transform}.self) {{ proxy in\n        proxy.size.width\n      }} action: {{ next in\n        value = next\n      }}"
+            );
+            assert_eq!(layout_ranges(&panel(state, &modifier)), ["value = next"], "{transform}");
+        }
+        for transform in ["Other.CGFloat", "Other.Float", "Swift.Bool", "Swift.String"] {
+            let modifier = format!(
+                ".onGeometryChange(for: {transform}.self) {{ proxy in\n        proxy.size.width\n      }} action: {{ next in\n        value = next\n      }}"
+            );
+            assert!(layout_ranges(&panel(state, &modifier)).is_empty(), "{transform}");
+        }
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithUnrelatedComparison_StillReportsTheWrite() {
+        let state = "@State private var width: CGFloat = 0";
+        for action in [
+            "        if isEnabled == true { width = newWidth }",
+            "        if mode == .compact { width = newWidth }",
+            "        guard count > 0 else { return }\n        width = newWidth",
+            "        if isReady != false { width = newWidth }",
+            "        let ok = isEnabled == true\n        if ok { width = newWidth }",
+            "        if otherValue.isLess(than: limit) { width = newWidth }",
+        ] {
+            assert_eq!(layout_ranges(&panel(state, &geometry(action))), ["width = newWidth"], "{action}");
+        }
+        let model_source = format!(
+            "{}@Observable final class Model {{ var width: CGFloat = 0; var isEnabled = true }}\n",
+            panel(
+                "@State private var model = Model()",
+                &geometry("        if model.isEnabled == true { model.width = newWidth }")
+            )
+        );
+        assert_eq!(layout_ranges(&model_source), ["model.width = newWidth"]);
+    }
+
+    #[test]
+    fn guardedLayoutWrite_WithMethodComparisonsAndDerivedValues_ReportsNothing() {
+        let state = "@State private var width: CGFloat = 0";
+        for action in [
+            "        if newWidth.isLess(than: width) { width = newWidth }",
+            "        if !newWidth.isEqual(to: width) { width = newWidth }",
+            "        if newWidth.isLessThanOrEqualTo(100) { width = newWidth }",
+            "        guard !newWidth.isEqual(to: width) else { return }\n        width = newWidth",
+            "        let delta = abs(newWidth - width)\n        if delta > 1 { width = newWidth }",
+            "        let changed = !newWidth.isEqual(to: width)\n        if changed { width = newWidth }",
+            "        if newWidth.distance(to: width) > 1 { width = newWidth }",
+        ] {
+            assert!(layout_ranges(&panel(state, &geometry(action))).is_empty(), "{action}");
+        }
+        let two_arg = panel(
+            state,
+            ".onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { oldWidth, newWidth in\n        if abs(newWidth - oldWidth) > 1 { width = newWidth }\n      }",
+        );
+        assert!(layout_ranges(&two_arg).is_empty());
+        let size_equal = panel(
+            "@State private var size: CGSize = .zero",
+            ".onGeometryChange(for: CGSize.self, of: { $0.size }) { newSize in\n        if !newSize.equalTo(size) { size = newSize }\n      }",
+        );
+        assert!(layout_ranges(&size_equal).is_empty());
+    }
+
+    #[test]
+    fn mainHelperCalls_WithManyTypesAndCalls_FindsHelpersAndEdgesAccurately() {
+        use std::fmt::Write as _;
+
+        let mut source = String::from("import SwiftUI\n");
+        for i in 0..300 {
+            let _ = writeln!(source, "struct Dummy{i} {{ func f{i}() {{}} }}");
+        }
+        source.push_str(
+            "struct Rows: View {\n  func leaf() {}\n  func mid() { leaf() }\n  var body: some View {\n    VStack {\n",
+        );
+        for _ in 0..200 {
+            source.push_str("      let _ = mid()\n");
+        }
+        source.push_str("      Text(\"ok\")\n    }\n  }\n}\n");
+        source.push_str("extension Rows {\n  func extHelper() { leaf() }\n}\n");
+        let file = SourceFile::parse("Large.swift", source);
+        let mut directs = Vec::new();
+        let mut edges = Vec::new();
+        main_helper_calls(
+            &file,
+            |owner, called| directs.push((owner.to_string(), called.to_string())),
+            |owner, caller, called| edges.push((owner.to_string(), caller.to_string(), called.to_string())),
+        );
+        assert!(directs.iter().any(|(o, c)| o == "Rows" && c == "mid()"));
+        assert!(edges.iter().any(|(o, c, t)| o == "Rows" && c == "mid()" && t == "leaf()"));
+        assert!(edges.iter().any(|(o, c, t)| o == "Rows" && c == "extHelper()" && t == "leaf()"));
+    }
+
+    #[test]
     fn expensiveInitInBody_WithAGenericParameterNamedLikeTheFormatter_ReportsNothing() {
         let generic = "import SwiftUI\nprotocol Maker { init() }\nstruct Row<NumberFormatter: Maker>: View {\n  var body: some View {\n    let _ = NumberFormatter()\n    return Text(\"a\")\n  }\n}\n";
         assert!(ranges(ExpensiveInitInBody, &[generic]).is_empty());
@@ -7425,5 +9650,481 @@ extension Row {
         assert_eq!(ranges(ExpensiveInitInBody, &[plain]), ["NumberFormatter"]);
         let other = "import SwiftUI\nstruct Row<Item>: View {\n  var body: some View {\n    let _ = NumberFormatter()\n    return Text(\"a\")\n  }\n}\n";
         assert_eq!(ranges(ExpensiveInitInBody, &[other]), ["NumberFormatter"]);
+    }
+
+    #[test]
+    fn swiftUiIdUuid_WithVolatileExpressions_ReportsEachFreshValue() {
+        let cases = [
+            ("UUID()", "UUID()"),
+            ("UUID.init()", "UUID.init()"),
+            ("Foundation.UUID()", "Foundation.UUID()"),
+            ("Foundation.UUID.init()", "Foundation.UUID.init()"),
+            ("UUID().uuidString", "UUID().uuidString"),
+            ("UUID.init().uuidString", "UUID.init().uuidString"),
+            ("Foundation.UUID().uuidString", "Foundation.UUID().uuidString"),
+            ("NSUUID()", "NSUUID()"),
+            ("NSUUID().uuidString", "NSUUID().uuidString"),
+            ("Date()", "Date()"),
+            ("Date.init()", "Date.init()"),
+            ("Foundation.Date()", "Foundation.Date()"),
+            ("Foundation.Date.init()", "Foundation.Date.init()"),
+            ("Date.now", "Date.now"),
+            ("Foundation.Date.now", "Foundation.Date.now"),
+            ("Date().timeIntervalSince1970", "Date().timeIntervalSince1970"),
+            ("Date.now.timeIntervalSince1970", "Date.now.timeIntervalSince1970"),
+            ("Date().timeIntervalSinceReferenceDate", "Date().timeIntervalSinceReferenceDate"),
+            ("Int.random(in: 0..<100)", "Int.random(in: 0..<100)"),
+            ("Swift.Int.random(in: 0...100)", "Swift.Int.random(in: 0...100)"),
+            ("UInt.random(in: 1...10)", "UInt.random(in: 1...10)"),
+            ("Int64.random(in: 1...10)", "Int64.random(in: 1...10)"),
+            ("UInt32.random(in: 1...10)", "UInt32.random(in: 1...10)"),
+            ("Double.random(in: 0..<1)", "Double.random(in: 0..<1)"),
+            ("Float.random(in: 0..<1)", "Float.random(in: 0..<1)"),
+            ("Float16.random(in: 0..<1)", "Float16.random(in: 0..<1)"),
+            ("CGFloat.random(in: 0..<1)", "CGFloat.random(in: 0..<1)"),
+            ("CoreGraphics.CGFloat.random(in: 0..<1)", "CoreGraphics.CGFloat.random(in: 0..<1)"),
+            ("TimeInterval.random(in: 0..<1)", "TimeInterval.random(in: 0..<1)"),
+            ("Bool.random()", "Bool.random()"),
+            ("arc4random()", "arc4random()"),
+            ("Darwin.arc4random()", "Darwin.arc4random()"),
+            ("arc4random_uniform(100)", "arc4random_uniform(100)"),
+            ("Darwin.arc4random_uniform(100)", "Darwin.arc4random_uniform(100)"),
+            ("CFAbsoluteTimeGetCurrent()", "CFAbsoluteTimeGetCurrent()"),
+            ("CoreFoundation.CFAbsoluteTimeGetCurrent()", "CoreFoundation.CFAbsoluteTimeGetCurrent()"),
+            ("CACurrentMediaTime()", "CACurrentMediaTime()"),
+            ("QuartzCore.CACurrentMediaTime()", "QuartzCore.CACurrentMediaTime()"),
+            ("ProcessInfo.processInfo.globallyUniqueString", "ProcessInfo.processInfo.globallyUniqueString"),
+            ("(UUID())", "(UUID())"),
+            ("(Date.now)", "(Date.now)"),
+        ];
+        for (expr, expected) in cases {
+            let source = format!(
+                "import SwiftUI\nstruct Row: View {{\n  var body: some View {{\n    Text(\"Row\").id({expr})\n  }}\n}}\n"
+            );
+            assert_eq!(ranges(SwiftUiIdUuid, &[&source]), [expected], "{expr}");
+        }
+        let chained = "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    Text(\"Row\").id(UUID()).id(Date.now)\n  }\n}\n";
+        assert_eq!(ranges(SwiftUiIdUuid, &[chained]), ["UUID()", "Date.now"]);
+        let nested = "import SwiftUI\nstruct Row: View {\n  var body: some View {\n    VStack {\n      Text(\"Row\").id(Date.now)\n    }\n  }\n}\n";
+        assert_eq!(ranges(SwiftUiIdUuid, &[nested]), ["Date.now"]);
+    }
+
+    #[test]
+    fn swiftUiIdUuid_WithStableValuesAndShadowing_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nstruct Row: View {\n  @State private var token = UUID()\n  var body: some View { Text(\"a\").id(token) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  let itemID = UUID()\n  var body: some View { Text(\"a\").id(itemID) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  let stamp = Date()\n  var body: some View { Text(\"a\").id(stamp) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date(timeIntervalSince1970: 0)) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date(timeIntervalSinceReferenceDate: 0)) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date.distantPast) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date.distantFuture) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(UUID(uuidString: \"00000000-0000-0000-0000-000000000000\")) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(\"static\") }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(42) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  struct Date: Hashable { static let now = Date() }\n  var body: some View { Text(\"a\").id(Date()).id(Date.now) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  struct UUID: Hashable {}\n  var body: some View { Text(\"a\").id(UUID()) }\n}\n",
+            "import SwiftUI\nstruct Row: View {\n  struct Int { static func random(in r: Range<Swift.Int>) -> Swift.Int { 0 } }\n  var body: some View { Text(\"a\").id(Int.random(in: 0..<10)) }\n}\n",
+            "import SwiftUI\nstruct Row<Date: Hashable>: View {\n  var body: some View { Text(\"a\").id(Date()) }\n}\n",
+            "import SwiftUI\nstruct NotAView {\n  var body: some View { Text(\"a\").id(UUID()) }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(SwiftUiIdUuid, &[source]).is_empty(), "{source}");
+        }
+        let date_use = "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(Date.now) }\n}\n";
+        let uuid_use = "import SwiftUI\nstruct Row: View {\n  var body: some View { Text(\"a\").id(UUID()) }\n}\n";
+        assert!(ranges(SwiftUiIdUuid, &[date_use, "struct Date {}\n"]).is_empty());
+        assert!(ranges(SwiftUiIdUuid, &[uuid_use, "struct UUID {}\n"]).is_empty());
+        assert_eq!(ranges(SwiftUiIdUuid, &[date_use, "struct Unrelated {}\n"]), ["Date.now"]);
+    }
+
+    #[test]
+    fn unstableIdentifiableId_WithUnstableComputedId_ReportsEachCase() {
+        let cases = [
+            ("struct S: Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct S: Identifiable {\n  var id: UUID { return UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Identifiable {\n  var id: String { get { UUID().uuidString } }\n}\n",
+                vec!["UUID().uuidString"],
+            ),
+            ("struct S: Identifiable {\n  var id: UUID { get { UUID() } set {} }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Identifiable {\n  var id: String {\n    get {\n      let tag = \"x\"\n      _ = tag\n      return UUID().uuidString\n    }\n  }\n}\n",
+                vec!["UUID().uuidString"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: UUID {\n    set {}\n    @inline(__always) get { UUID() }\n  }\n}\n",
+                vec!["UUID()"],
+            ),
+            ("struct S: Identifiable {\n  var id: Date { Date . now }\n}\n", vec!["Date . now"]),
+            ("struct S: Identifiable {\n  typealias ID = UUID\n  var id: ID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Identifiable {\n  var id: Int {\n    let prefix = 0\n    _ = prefix\n    return Int.random(in: 0..<1000)\n  }\n}\n",
+                vec!["Int.random(in: 0..<1000)"],
+            ),
+            ("struct S: Identifiable {\n  var id: Date { Date() }\n}\n", vec!["Date()"]),
+            ("struct S: Identifiable {\n  var id: Date { Date.now }\n}\n", vec!["Date.now"]),
+            ("struct S: Identifiable {\n  var id: Date { Date.init() }\n}\n", vec!["Date.init()"]),
+            (
+                "struct S: Identifiable {\n  var id: TimeInterval { Date().timeIntervalSince1970 }\n}\n",
+                vec!["Date().timeIntervalSince1970"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: Double { Double.random(in: 0..<1) }\n}\n",
+                vec!["Double.random(in: 0..<1)"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: Float { Float.random(in: 0..<1) }\n}\n",
+                vec!["Float.random(in: 0..<1)"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: CGFloat { CGFloat.random(in: 0..<1) }\n}\n",
+                vec!["CGFloat.random(in: 0..<1)"],
+            ),
+            ("struct S: Identifiable {\n  var id: Bool { Bool.random() }\n}\n", vec!["Bool.random()"]),
+            ("struct S: Identifiable {\n  var id: UInt32 { arc4random() }\n}\n", vec!["arc4random()"]),
+            (
+                "struct S: Identifiable {\n  var id: UInt32 { arc4random_uniform(100) }\n}\n",
+                vec!["arc4random_uniform(100)"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: CFAbsoluteTime { CFAbsoluteTimeGetCurrent() }\n}\n",
+                vec!["CFAbsoluteTimeGetCurrent()"],
+            ),
+            (
+                "struct S: Identifiable {\n  var id: CFTimeInterval { CACurrentMediaTime() }\n}\n",
+                vec!["CACurrentMediaTime()"],
+            ),
+            ("struct S: Identifiable {\n  var id: String { NSUUID().uuidString }\n}\n", vec!["NSUUID().uuidString"]),
+            (
+                "struct S: Identifiable {\n  var id: String { ProcessInfo.processInfo.globallyUniqueString }\n}\n",
+                vec!["ProcessInfo.processInfo.globallyUniqueString"],
+            ),
+            ("class C: Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("enum E: Identifiable {\n  case a\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("actor A: Identifiable {\n  nonisolated var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct Foo {}\nextension Foo: Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct Foo: Identifiable {}\nextension Foo {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct Outer {\n  struct Inner {}\n}\nextension Outer.Inner: Identifiable {\n  var id: UUID { UUID() }\n}\n",
+                vec!["UUID()"],
+            ),
+            (
+                "struct Outer {\n  struct Inner: Identifiable {}\n}\nextension Outer.Inner {\n  var id: UUID { UUID() }\n}\n",
+                vec!["UUID()"],
+            ),
+            ("struct S: Swift.Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            ("struct S: nonisolated Identifiable {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "struct S: Hashable, Identifiable {\n  var id: Int { Int.random(in: 0...100) }\n}\n",
+                vec!["Int.random(in: 0...100)"],
+            ),
+            ("protocol MyId: Identifiable {}\nstruct S: MyId {\n  var id: UUID { UUID() }\n}\n", vec!["UUID()"]),
+            (
+                "class Base: Identifiable {\n  var id: String { \"a\" }\n}\nclass Sub: Base {\n  override var id: String { UUID().uuidString }\n}\n",
+                vec!["UUID().uuidString"],
+            ),
+            (
+                "struct S: Identifiable {\n  let flag: Bool\n  var id: UUID {\n    if flag { return UUID() } else { return UUID() }\n  }\n}\n",
+                vec!["UUID()"],
+            ),
+            (
+                "struct S: Identifiable {\n  let flag: Bool\n  var id: Int {\n    if flag { Int.random(in: 1...10) } else { Int.random(in: 11...20) }\n  }\n}\n",
+                vec!["Int.random(in: 1...10)"],
+            ),
+            (
+                "struct S: Identifiable {\n  let kind: Int\n  var id: Int {\n    switch kind {\n    case 0: Int.random(in: 1...10)\n    default: Int.random(in: 11...20)\n    }\n  }\n}\n",
+                vec!["Int.random(in: 1...10)"],
+            ),
+            ("struct S: Identifiable {\n  var id: UUID { (UUID()) }\n}\n", vec!["(UUID())"]),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(UnstableIdentifiableId, &[source]), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn unstableIdentifiableId_WithStableOrExcludedDeclarations_ReportsNothing() {
+        let valid_cases = [
+            "struct S: Identifiable {\n  let id = UUID()\n}\n",
+            "struct S: Identifiable {\n  var id = UUID()\n}\n",
+            "class S: Identifiable {\n  lazy var id = UUID()\n}\n",
+            "struct S: Identifiable {\n  var id: UUID = UUID() { didSet {} }\n}\n",
+            "struct S {\n  static var id: UUID { UUID() }\n}\n",
+            "class S {\n  class var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  let realID: String\n  var id: String { realID }\n  static var fallback: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  let name: String\n  var id: String { name }\n}\n",
+            "struct S: Identifiable {\n  var id: String { \"fixed\" }\n}\n",
+            "struct S: Identifiable {\n  var id: Date { Date.distantPast }\n}\n",
+            "struct S: Identifiable {\n  var id: Date { Date(timeIntervalSince1970: 0) }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let stored = UUID()\n  var id: UUID {\n    if flag { return stored } else { return UUID() }\n  }\n}\n",
+            "struct S: Identifiable {\n  let rawID: UUID?\n  var id: UUID {\n    guard let saved = rawID else { return UUID() }\n    return saved\n  }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let stored = UUID()\n  var id: UUID {\n    guard flag else { return stored }\n    return UUID()\n  }\n}\n",
+            "struct S: Identifiable {\n  let rawID: UUID?\n  var id: UUID { rawID ?? UUID() }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let saved: Int\n  var id: Int {\n    if flag { saved } else { Int.random(in: 1...10) }\n  }\n}\n",
+            "struct S: Identifiable {\n  let kind: Int\n  let saved: Int\n  var id: Int {\n    switch kind {\n    case 0: saved\n    default: Int.random(in: 1...10)\n    }\n  }\n}\n",
+            "struct S: Identifiable {\n  let flag: Bool\n  let stored = UUID()\n  var id: UUID {\n    if flag { return UUID() }\n    return stored\n  }\n}\n",
+            "struct NotId {\n  var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  let id = UUID()\n  var fresh: UUID { UUID() }\n}\n",
+            "struct Identifiable {}\nstruct S: Identifiable {\n  var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  struct UUID {}\n  var id: UUID { UUID() }\n}\n",
+            "struct S: Identifiable {\n  struct Date { static let now = Date() }\n  var id: Date { Date.now }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(UnstableIdentifiableId, &[source]).is_empty(), "{source}");
+        }
+        let item = "struct S: Identifiable {\n  var id: UUID { UUID() }\n}\n";
+        assert!(ranges(UnstableIdentifiableId, &[item, "protocol Identifiable {}\n"]).is_empty());
+        assert!(ranges(UnstableIdentifiableId, &[item, "struct UUID {}\n"]).is_empty());
+        assert_eq!(ranges(UnstableIdentifiableId, &[item, "struct Unrelated {}\n"]), ["UUID()"]);
+    }
+
+    #[test]
+    fn forEachComputedData_WithInlineTransformations_ReportsDataArgument() {
+        let cases = [
+            ("items.filter { $0.isActive }", "items.filter { $0.isActive }"),
+            ("items.sorted { $0.name < $1.name }", "items.sorted { $0.name < $1.name }"),
+            ("items.sorted(by: { $0.name < $1.name })", "items.sorted(by: { $0.name < $1.name })"),
+            ("items.sorted(using: KeyPathComparator(\\.name))", "items.sorted(using: KeyPathComparator(\\.name))"),
+            ("items.map { $0.name }", "items.map { $0.name }"),
+            ("items.compactMap { $0.isActive ? $0 : nil }", "items.compactMap { $0.isActive ? $0 : nil }"),
+            ("items.flatMap { $0.children }", "items.flatMap { $0.children }"),
+            ("items.reduce(into: []) { $0.append($1) }", "items.reduce(into: []) { $0.append($1) }"),
+            ("items.shuffled()", "items.shuffled()"),
+            ("items.lazy.filter { $0.isActive }", "items.lazy.filter { $0.isActive }"),
+            ("Array(items.enumerated())", "Array(items.enumerated())"),
+            ("Array(items.reversed())", "Array(items.reversed())"),
+            ("Array(dict.values)", "Array(dict.values)"),
+            ("Array(dict.keys)", "Array(dict.keys)"),
+            (
+                "Array(Dictionary(grouping: items, by: \\.group).keys)",
+                "Array(Dictionary(grouping: items, by: \\.group).keys)",
+            ),
+            ("items.filter(\\.isActive).sorted(by: <)", "items.filter(\\.isActive).sorted(by: <)"),
+            ("(items.filter { $0.isActive })", "(items.filter { $0.isActive })"),
+        ];
+        for (expr, expected) in cases {
+            let source = format!(
+                "import SwiftUI\nstruct Rows: View {{\n  let items: [Item]\n  var body: some View {{\n    ForEach({expr}, id: \\.id) {{ item in Text(item.name) }}\n  }}\n}}\n"
+            );
+            assert_eq!(ranges(ForEachComputedData, &[&source]), [expected], "{expr}");
+        }
+        let qualified = "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    SwiftUI.ForEach(items.filter { $0.ok }) { Text($0.name) }\n  }\n}\n";
+        assert_eq!(ranges(ForEachComputedData, &[qualified]), ["items.filter { $0.ok }"]);
+    }
+
+    #[test]
+    fn forEachComputedData_WithExpensiveComputedProperty_ReportsPropertyReference() {
+        let cases = [
+            ("var filteredItems: [Item] { items.filter { $0.isActive } }", "filteredItems", "filteredItems"),
+            (
+                "var sortedItems: [Item] { get { items.sorted { $0.name < $1.name } } }",
+                "self.sortedItems",
+                "self.sortedItems",
+            ),
+            ("var mappedItems: [String] { items.map(\\.name) }", "mappedItems", "mappedItems"),
+            (
+                "var loopedItems: [Item] {\n    var out: [Item] = []\n    for item in items where item.isActive { out.append(item) }\n    return out\n  }",
+                "loopedItems",
+                "loopedItems",
+            ),
+            (
+                "var groupedKeys: [String] { Array(Dictionary(grouping: items, by: \\.group).keys) }",
+                "groupedKeys",
+                "groupedKeys",
+            ),
+            ("var enumeratedItems: [(Int, Item)] { Array(items.enumerated()) }", "enumeratedItems", "enumeratedItems"),
+        ];
+        for (prop, arg, expected) in cases {
+            let source = format!(
+                "import SwiftUI\nstruct Rows: View {{\n  let items: [Item]\n  {prop}\n  var body: some View {{\n    ForEach({arg}, id: \\.id) {{ Text($0.name) }}\n  }}\n}}\n"
+            );
+            assert_eq!(ranges(ForEachComputedData, &[&source]), [expected], "{prop}");
+        }
+        let in_extension = "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View {\n    ForEach(activeItems) { Text($0.name) }\n  }\n}\nextension Rows {\n  var activeItems: [Item] { items.filter { $0.isActive } }\n}\n";
+        assert_eq!(ranges(ForEachComputedData, &[in_extension]), ["activeItems"]);
+    }
+
+    #[test]
+    fn forEachComputedData_WithLightweightOrSafeSources_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  @Binding var items: [Item]\n  var body: some View { ForEach($items) { $item in Text(item.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let model: Model\n  var items: [Item] { model.items }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let _items: [Item]\n  var items: [Item] { _items }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let a: [Item]\n  let b: [Item]\n  let flag: Bool\n  var items: [Item] { flag ? a : b }\n  var body: some View { ForEach(items) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.reversed()) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.lazy.map { $0 }) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.indices, id: \\.self) { Text(items[$0].name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.prefix(5)) { Text($0.name) } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View { ForEach(0..<10, id: \\.self) { Text(\"\\($0)\") } }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var filteredItems: [Item] { items.filter { $0.isActive } }\n  var body: some View {\n    let filteredItems = items\n    return ForEach(filteredItems) { Text($0.name) }\n  }\n}\n",
+            "import SwiftUI\nstruct Rows: View {\n  var body: some View {\n    ForEach(subviews: content) { subview in subview }\n  }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(ForEachComputedData, &[source]).is_empty(), "{source}");
+        }
+        let inline = "import SwiftUI\nstruct Rows: View {\n  let items: [Item]\n  var body: some View { ForEach(items.filter { $0.ok }) { Text($0.name) } }\n}\n";
+        assert!(settled(ForEachComputedData, &[inline, "struct ForEach<T> {}\n"])[0].is_empty());
+        assert_eq!(settled(ForEachComputedData, &[inline, "struct Unrelated {}\n"])[0].len(), 1);
+    }
+
+    #[test]
+    fn swiftUiConditionalModifierExtension_WithBranchingModifiers_ReportsMethodName() {
+        let cases = [
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {\n    if condition {\n      transform(self)\n    } else {\n      self\n    }\n  }\n}\n",
+                "`if`",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func ifLet<T, Content: View>(_ value: T?, transform: (Self, T) -> Content) -> some View {\n    if let value {\n      transform(self, value)\n    } else {\n      self\n    }\n  }\n}\n",
+                "ifLet",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func ifElse<T: View, F: View>(_ cond: Bool, if t: (Self) -> T, else f: (Self) -> F) -> some View {\n    if cond { t(self) } else { f(self) }\n  }\n}\n",
+                "ifElse",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func applyIf<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    if cond {\n      return AnyView(transform(self))\n    } else {\n      return AnyView(self)\n    }\n  }\n}\n",
+                "applyIf",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func earlyReturn<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    if cond { return AnyView(transform(self)) }\n    return AnyView(self)\n  }\n}\n",
+                "earlyReturn",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func guardReturn<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    guard cond else { return AnyView(self) }\n    return AnyView(transform(self))\n  }\n}\n",
+                "guardReturn",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func highlighted(_ isHighlighted: Bool) -> some View {\n    if isHighlighted {\n      self.bold()\n    } else {\n      self\n    }\n  }\n}\n",
+                "highlighted",
+            ),
+            (
+                "import SwiftUI\nextension SwiftUI.View {\n  func ternaryIf<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> AnyView {\n    cond ? AnyView(transform(self)) : AnyView(self)\n  }\n}\n",
+                "ternaryIf",
+            ),
+            (
+                "import SwiftUI\nextension View where Self: Equatable {\n  @ViewBuilder\n  func when(_ cond: Bool, transform: (Self) -> some View) -> some View {\n    if cond { transform(self) } else { self }\n  }\n}\n",
+                "when",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func mixedAvail(_ cond: Bool) -> some View {\n    if #available(iOS 17, *), cond {\n      self.padding()\n    } else {\n      self\n    }\n  }\n}\n",
+                "mixedAvail",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  func groupedIf<Content: View>(_ cond: Bool, transform: (Self) -> Content) -> some View {\n    Group {\n      if cond { transform(self) } else { self }\n    }\n  }\n}\n",
+                "groupedIf",
+            ),
+            (
+                "import SwiftUI\nextension View {\n  @ViewBuilder\n  func switched(_ style: Int) -> some View {\n    switch style {\n    case 1: self.bold()\n    default: self\n    }\n  }\n}\n",
+                "switched",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(SwiftUiConditionalModifierExtension, &[source]), [expected], "{source}");
+        }
+    }
+
+    #[test]
+    fn swiftUiConditionalModifierExtension_WithExcludedPatterns_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func adapted() -> some View {\n    if #available(iOS 17, *) { self.padding() } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func legacyAdapted() -> some View {\n    if #unavailable(iOS 17) { self.padding() } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func compileTime() -> some View {\n    #if DEBUG\n    self.border(.red)\n    #else\n    self\n    #endif\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  func dimmed(_ flag: Bool) -> some View {\n    self.opacity(flag ? 0.5 : 1.0)\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  @ViewBuilder\n  func showOnlyIf(_ flag: Bool) -> some View {\n    if flag { self } else { EmptyView() }\n  }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  let flag: Bool\n  var body: some View {\n    if flag { Text(\"A\") } else { Text(\"B\") }\n  }\n}\n",
+            "import SwiftUI\nextension MyType {\n  func `if`(_ cond: Bool, transform: (Self) -> Self) -> Self {\n    if cond { transform(self) } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension Other.View {\n  @ViewBuilder\n  func `if`<T: View>(_ cond: Bool, transform: (Self) -> T) -> some View {\n    if cond { transform(self) } else { self }\n  }\n}\n",
+            "import SwiftUI\nextension View {\n  func check(_ cond: Bool) -> Bool {\n    if cond { return true } else { return false }\n  }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(SwiftUiConditionalModifierExtension, &[source]).is_empty(), "{source}");
+        }
+        let ext = "import SwiftUI\nextension View {\n  @ViewBuilder\n  func `if`<T: View>(_ cond: Bool, transform: (Self) -> T) -> some View {\n    if cond { transform(self) } else { self }\n  }\n}\n";
+        assert!(settled(SwiftUiConditionalModifierExtension, &[ext, "protocol View {}\n"])[0].is_empty());
+        assert_eq!(settled(SwiftUiConditionalModifierExtension, &[ext, "struct Unrelated {}\n"])[0].len(), 1);
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_IsOffByDefaultAndNotPending() {
+        assert!(!SwiftUiStoredViewClosure.on_by_default());
+        assert!(!SwiftUiStoredViewClosure.pending());
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_WithZeroArgReturningClosuresOnView_ReportsPropertyName() {
+        let cases = [
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  @ViewBuilder let content: () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: @ViewBuilder () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: (() -> Content)?\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: (() -> Content)!\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: Optional<() -> Content>\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: Swift.Optional<() -> Content>\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: @MainActor () -> Content\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card: SwiftUI.View {\n  var content: () -> any View\n  var body: some View { EmptyView() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let header, footer: () -> Content\n  var body: some View { VStack { header(); footer() } }\n}\n",
+                vec!["header", "footer"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View> {\n  let content: () -> Content\n}\nextension Card: View {\n  var body: some View { content() }\n}\n",
+                vec!["content"],
+            ),
+            (
+                "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: (@ViewBuilder () -> Content)?\n  var body: some View { content?() }\n}\n",
+                vec!["content"],
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(ranges(SwiftUiStoredViewClosure, &[source]), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn swiftUiStoredViewClosure_WithExcludedClosuresAndTypes_ReportsNothing() {
+        let valid_cases = [
+            "import SwiftUI\nstruct Card: View {\n  let onTap: () -> Void\n  let action: () -> ()\n  let swiftVoid: () -> Swift.Void\n  let optionalAction: (() -> Void)?\n  let fatal: () -> Never\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card<Row: View>: View {\n  let row: (Item) -> Row\n  let keyed: (Int, String) -> Row\n  let unitParam: (()) -> Row\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  let fetch: () async -> String\n  let parse: () throws -> Int\n  var body: some View { EmptyView() }\n}\n",
+            "import SwiftUI\nstruct Card: View {\n  var computed: () -> Text { { Text(\"hi\") } }\n  static let staticBuilder: () -> Text = { Text(\"hi\") }\n  var body: some View { computed() }\n}\n",
+            "import SwiftUI\nstruct NotAView<Content> {\n  let content: () -> Content\n}\n",
+            "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: Content\n  init(@ViewBuilder content: () -> Content) { self.content = content() }\n  var body: some View { content }\n}\n",
+        ];
+        for source in valid_cases {
+            assert!(ranges(SwiftUiStoredViewClosure, &[source]).is_empty(), "{source}");
+        }
+        let card = "import SwiftUI\nstruct Card<Content: View>: View {\n  let content: () -> Content\n  var body: some View { content() }\n}\n";
+        assert!(settled(SwiftUiStoredViewClosure, &[card, "protocol View {}\n"])[0].is_empty());
+        assert_eq!(settled(SwiftUiStoredViewClosure, &[card, "struct Unrelated {}\n"])[0].len(), 1);
     }
 }

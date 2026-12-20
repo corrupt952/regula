@@ -373,6 +373,10 @@ impl Norm for AcronymCase {
         group: Naming,
         description: "Write an acronym in one case, `userID` or `urlString`, never `userId` (options: enforced_style, acronyms)",
         source: Community,
+        options: &[
+            crate::norm::OptionSpec::style("enforced_style", "supported_styles", &["upper", "consistent"]),
+            crate::norm::OptionSpec::strings("acronyms", ACRONYMS),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let style = options.style("enforced_style", "supported_styles", &["upper", "consistent"]);
@@ -604,6 +608,7 @@ impl Norm for ModifierOrder {
         source: Community,
         on_by_default: false,
         autocorrect: Safe,
+        options: &[crate::norm::OptionSpec::strings("order", &["access", "override", "final", "static"])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let order = options.strings("order", &["access", "override", "final", "static"]);
@@ -711,7 +716,10 @@ impl Norm for NoCustomOperator {
     }
     fn examples(&self) -> Examples {
         Examples {
-            valid: strings(&["static func + (a: V, b: V) -> V { a }", "func combine(_ a: V, _ b: V) -> V { a }"]),
+            valid: strings(&[
+                "struct V {\n  static func + (a: V, b: V) -> V { a }\n}",
+                "func combine(_ a: V, _ b: V) -> V { a }",
+            ]),
             invalid: strings(&["infix operator **: MultiplicationPrecedence", "prefix operator √"]),
             ..Examples::default()
         }

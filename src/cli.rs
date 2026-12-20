@@ -2652,15 +2652,16 @@ fn show(config: &Config, norms: &[Configured], ids: &[String]) -> i32 {
         if !configured.exclude.is_empty() {
             let _ = writeln!(out, "exclude = {}{}", patterns(&configured.exclude), from("exclude", " # "));
         }
-        let read = engine::options_read(norm);
-        for (key, default) in &read {
+        let entries = crate::norm::option_entries(norm.options());
+        for entry in &entries {
+            let key = entry.name;
             match configured.options.values.get(key) {
-                Some(value) if value != default => {
-                    let (value, default) = (todo::value(value), todo::value(default));
+                Some(value) if value != &entry.default => {
+                    let (value, default) = (todo::value(value), todo::value(&entry.default));
                     let _ = writeln!(out, "{key} = {value} # default {default}{}", from(key, "; "));
                 }
                 _ => {
-                    let _ = writeln!(out, "{key} = {} # default{}", todo::value(default), from(key, "; "));
+                    let _ = writeln!(out, "{key} = {} # default{}", todo::value(&entry.default), from(key, "; "));
                 }
             }
         }
@@ -2678,7 +2679,8 @@ fn show(config: &Config, norms: &[Configured], ids: &[String]) -> i32 {
             }
         }
         for (key, value) in configured.options.values.iter().filter(|(key, _)| {
-            !read.iter().any(|(known, _)| known == *key) && !declared.iter().any(|option| &option.name == *key)
+            !entries.iter().any(|entry| entry.name == key.as_str())
+                && !declared.iter().any(|option| &option.name == *key)
         }) {
             let _ = writeln!(out, "{key} = {}{}", todo::value(value), from(key, " # "));
         }

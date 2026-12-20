@@ -3,14 +3,15 @@ use std::collections::HashMap;
 use super::control_flow::{has_comment_between, statements};
 use super::nodes::{code_slice, node_code, node_range, node_text};
 use super::references::{
-    Resolved, annotation, constructed_collection, declared_elsewhere, local_written, plus_overloaded_here, reference,
-    resolve,
+    PlusOverloads, Resolved, annotation, constructed_collection, declaration, declared_elsewhere, has_observers,
+    local_written, plain_storage, reference, resolve,
 };
+use super::string_count::changed_words;
 use super::strings;
 use super::types::{written_nominal, written_value};
 use crate::module::Query;
 use crate::norm::{Edit, Examples, Norm, Options, Reporter};
-use crate::syntax::{NodeKind, SourceFile};
+use crate::syntax::{NodeKind, SourceFile, TokenKind};
 
 const MUTATING: &[&str] = &[
     "append",
@@ -63,6 +64,7 @@ impl Norm for DictionaryDefaultSubscript {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
+        let plus = PlusOverloads::of(file);
         for block in syntax
             .of_kind(NodeKind::CodeBlock)
             .chain(syntax.of_kind(NodeKind::ClosureExpr))
@@ -74,7 +76,7 @@ impl Norm for DictionaryDefaultSubscript {
             for (at, &statement) in list.iter().enumerate() {
                 if let Some(found) = binding(file, statement, &list, at, &mut last_use) {
                     report(reporter, found);
-                } else if let Some(found) = concatenation(file, statement) {
+                } else if let Some(found) = concatenation(file, statement, &plus) {
                     report(reporter, found);
                 }
             }
@@ -352,6 +354,15 @@ fn binding<'a>(
             }
         }
         NodeKind::IfExpr | NodeKind::GuardStmt => {
+            if syntax.kind(statement) == NodeKind::IfExpr {
+                let has_else =
+                    syntax.children(statement).into_iter().filter(|&c| syntax.kind(c) == NodeKind::CodeBlock).count()
+                        > 1
+                        || syntax.children(statement).into_iter().any(|c| syntax.kind(c) == NodeKind::IfExpr);
+                if has_else {
+                    return None;
+                }
+            }
             let conditions: Vec<usize> = syntax
                 .children(statement)
                 .into_iter()
@@ -371,14 +382,17 @@ fn binding<'a>(
         }
         _ => return None,
     };
-    let (base, _) = subscript(file, sub)?;
+    let (base, key_node) = subscript(file, sub)?;
     let dictionary = node_text(file, base).trim();
     let pending = receiver(file, base, source != Source::Default)?;
     let bare = dictionary.rsplit('.').next().unwrap_or(dictionary);
     let rest = scoped.as_deref().unwrap_or(following);
     let written = rest.iter().position(|&next| written_back(file, next, sub, name))?;
     let mutations = &rest[..written];
-    if mutations.is_empty() || !mutations.iter().all(|&next| is_mutation_of(file, next, name, bare)) {
+    if mutations.is_empty()
+        || !mutations.iter().all(|&next| is_mutation_of(file, next, name, bare))
+        || key_mutated_in(file, key_node, mutations)
+    {
         return None;
     }
     let used_later = if scoped.is_some() {
@@ -400,7 +414,7 @@ fn binding<'a>(
         _ => format!("{dictionary}[{key}]?"),
     };
     let fix = match (source, fallback) {
-        (Source::Default, Some(_)) => {
+        (Source::Default, Some(_)) if safe_to_fix_default(file, base, mutations) => {
             default_binding_fix(file, statement, mutations, rest[written], name, &suggestion).unwrap_or_default()
         }
         _ => Vec::new(),
@@ -414,6 +428,61 @@ fn binding<'a>(
         unless: pending,
         fix,
     })
+}
+
+fn key_mutated_in(file: &SourceFile, key: usize, mutations: &[usize]) -> bool {
+    let key_idents: Vec<&str> = code_slice(file, key)
+        .iter()
+        .filter_map(|&token| {
+            matches!(file.code_token(token).kind, TokenKind::Ident | TokenKind::RawIdent)
+                .then(|| file.code_text(token))
+                .filter(|&text| text != "self")
+        })
+        .collect();
+    if key_idents.is_empty() {
+        return false;
+    }
+    let syntax = &file.syntax;
+    mutations.iter().any(|&mutation| {
+        if changed_words(file, node_range(file, mutation), |word, _| key_idents.contains(&word)) {
+            return true;
+        }
+        syntax.descendants(mutation).chain([mutation]).any(|node| match syntax.kind(node) {
+            NodeKind::InOutExpr => code_slice(file, node).iter().any(|&tok| key_idents.contains(&file.code_text(tok))),
+            NodeKind::FunctionCallExpr => syntax
+                .children(node)
+                .first()
+                .filter(|&callee| syntax.kind(callee) == NodeKind::MemberAccessExpr)
+                .and_then(|callee| syntax.children(callee).first())
+                .is_some_and(|base| {
+                    code_slice(file, base).iter().any(|&tok| key_idents.contains(&file.code_text(tok)))
+                }),
+            _ => false,
+        })
+    })
+}
+
+fn safe_to_fix_default(file: &SourceFile, base: usize, mutations: &[usize]) -> bool {
+    if let Some(declared) = declaration(file, base) {
+        if !plain_storage(file, declared) || (mutations.len() > 1 && has_observers(file, declared)) {
+            return false;
+        }
+    } else if mutations.len() > 1 && file.syntax.kind(base) != NodeKind::DeclReferenceExpr {
+        return false;
+    }
+    if mutations.len() > 1 {
+        let syntax = &file.syntax;
+        let may_interrupt = mutations.iter().any(|&mutation| {
+            syntax
+                .descendants(mutation)
+                .chain([mutation])
+                .any(|node| matches!(syntax.kind(node), NodeKind::TryExpr | NodeKind::AwaitExpr))
+        });
+        if may_interrupt {
+            return false;
+        }
+    }
+    true
 }
 
 fn code_bounds(file: &SourceFile, node: usize) -> Option<(usize, usize)> {
@@ -448,11 +517,11 @@ fn default_binding_fix(
     Some(edits)
 }
 
-fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
+fn concatenation(file: &SourceFile, statement: usize, plus: &PlusOverloads<'_>) -> Option<Found> {
     let syntax = &file.syntax;
     (syntax.kind(statement) == NodeKind::SequenceExpr).then_some(())?;
-    let [target, assignment, group, plus, operand] = syntax.children(statement).exact()?;
-    (syntax.kind(assignment) == NodeKind::AssignmentExpr && node_text(file, plus).trim() == "+").then_some(())?;
+    let [target, assignment, group, plus_op, operand] = syntax.children(statement).exact()?;
+    (syntax.kind(assignment) == NodeKind::AssignmentExpr && node_text(file, plus_op).trim() == "+").then_some(())?;
     let (base, key) = subscript(file, target)?;
     (syntax.kind(group) == NodeKind::TupleExpr).then_some(())?;
     let [element] = syntax.children(group).exact()?;
@@ -462,7 +531,7 @@ fn concatenation(file: &SourceFile, statement: usize) -> Option<Found> {
         .then_some(())?;
     let mut pending = receiver(file, base, false)?;
     let value = value_nominal(file, base);
-    (!plus_overloaded_here(file, value)).then_some(())?;
+    (!plus.overloaded(value)).then_some(())?;
     let (start, end) = node_range(file, statement);
     let dictionary = node_text(file, base).trim();
     let subscripted =
@@ -847,12 +916,13 @@ mod tests {
             "  if var v = d[k] {\n    v.append(x)\n    d[k] = v\n    use(v)\n  }",
             "  if let v = d[k] {\n    var w = v\n    w.append(x)\n    d[k] = w\n  }",
             "  if var v = d[k] {\n    use(v)\n  } else {\n    d[k] = [x]\n  }",
+            "  if var v = d[k] {\n    v.append(x)\n    d[k] = v\n  } else {\n    fallback()\n  }",
+            "  if var v = d[k] {\n    v.append(x)\n    d[k] = v\n  } else {\n    d[k] = [x]\n  }",
+            "  if var v = d[k] {\n    v.append(x)\n    d[k] = v\n  } else if x > 0 {\n    fallback()\n  }",
             "  while var v = d[k] {\n    v.append(x)\n    d[k] = v\n  }",
         ] {
             assert_eq!(findings(&body(statements)).len(), 0, "{statements}");
         }
-        let reported = "  if var v = d[k] {\n    v.append(x)\n    d[k] = v\n  } else {\n    d[k] = [x]\n  }";
-        assert_eq!(findings(&body(reported)).len(), 1);
         let nested = "  if x > 0 {\n    guard var v = d[k] else { return }\n    v.append(x)\n    d[k] = v\n  }";
         assert_eq!(findings(&body(nested)).len(), 1);
     }
@@ -1063,5 +1133,44 @@ mod tests {
         let found = across(&[declaration, users]);
 
         assert_eq!(found[1].len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithObserversOrWrappers_DropsTheFix() {
+        let did_set_multi = "final class Store {\n  var count = 0\n  var groups: [String: [Int]] = [:] {\n    didSet { count += 1 }\n  }\n  func add(_ k: String) {\n    var v = groups[k] ?? []\n    v.append(1)\n    v.append(2)\n    groups[k] = v\n  }\n}\n";
+        let will_set_multi = "final class Store {\n  var groups: [String: [Int]] = [:] {\n    willSet { print(newValue.count) }\n  }\n  func add(_ k: String) {\n    var v = groups[k] ?? []\n    v.append(1)\n    v.append(2)\n    groups[k] = v\n  }\n}\n";
+        let did_set_named = "final class Store {\n  var groups: [String: [Int]] = [:] {\n    didSet(prev) { print(prev.count) }\n  }\n  func add(_ k: String) {\n    var v = groups[k] ?? []\n    v.append(1)\n    groups[k] = v\n  }\n}\n";
+        let published = "final class Store {\n  @Published var groups: [String: [Int]] = [:]\n  func add(_ k: String) {\n    var v = groups[k] ?? []\n    v.append(1)\n    v.append(2)\n    groups[k] = v\n  }\n}\n";
+        let computed = "final class Store {\n  private var backing: [String: [Int]] = [:]\n  var groups: [String: [Int]] {\n    get { backing }\n    set { backing = newValue }\n  }\n  func add(_ k: String) {\n    var v = groups[k] ?? []\n    v.append(1)\n    v.append(2)\n    groups[k] = v\n  }\n}\n";
+        let throwing_multi = "func f(_ d: inout [String: [Int]], _ k: String) throws {\n  var v = d[k] ?? []\n  v.append(1)\n  v.append(try next())\n  d[k] = v\n}\n";
+
+        for source in [did_set_multi, will_set_multi, did_set_named, published, computed, throwing_multi] {
+            assert_eq!(findings(source).len(), 1, "{source}");
+            assert_eq!(fixed(source), source, "{source}");
+        }
+
+        let plain_multi = "final class Store {\n  var groups: [String: [Int]] = [:]\n  func add(_ k: String) {\n    var v = groups[k] ?? []\n    v.append(1)\n    v.append(2)\n    groups[k] = v\n  }\n}\n";
+        assert_eq!(
+            fixed(plain_multi),
+            "final class Store {\n  var groups: [String: [Int]] = [:]\n  func add(_ k: String) {\n    groups[k, default: []].append(1)\n    groups[k, default: []].append(2)\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn dictionaryDefaultSubscript_WithKeyMutatedInsideMutations_ReportsNothing() {
+        let single_inout = "func f(_ d: inout [Int: [Int]], _ k: inout Int) {\n  var v = d[k] ?? []\n  v.append(nextKey(&k))\n  d[k] = v\n}\n";
+        let multi_inout = "func f(_ d: inout [Int: [Int]], _ k: inout Int) {\n  var v = d[k] ?? []\n  v.append(nextKey(&k))\n  v.append(2)\n  d[k] = v\n}\n";
+        let method_on_key = "func f(_ d: inout [Key: [Int]], _ k: inout Key) {\n  var v = d[k] ?? []\n  v.append(k.next())\n  v.append(2)\n  d[k] = v\n}\n";
+        for source in [single_inout, multi_inout, method_on_key] {
+            assert_eq!(findings(source).len(), 0, "{source}");
+            assert_eq!(fixed(source), source, "{source}");
+        }
+
+        let read_only_key = "func f(_ d: inout [Int: [Int]], _ k: Int) {\n  var v = d[k] ?? []\n  v.append(k)\n  v.append(2)\n  d[k] = v\n}\n";
+        assert_eq!(findings(read_only_key).len(), 1);
+        assert_eq!(
+            fixed(read_only_key),
+            "func f(_ d: inout [Int: [Int]], _ k: Int) {\n  d[k, default: []].append(k)\n  d[k, default: []].append(2)\n}\n"
+        );
     }
 }

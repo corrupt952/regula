@@ -243,6 +243,7 @@ impl Norm for NoSemaphoreAsyncBridge {
             return Ok(());
         }
         let syntax = &file.syntax;
+        let scan = Scan::new(file);
         let inside = |node: usize, closure: usize| syntax.ancestors(node).any(|ancestor| ancestor == closure);
         let mut waits: Vec<(usize, usize)> = Vec::new();
         let mut signals: Vec<(usize, usize, usize, usize, Vec<Query>)> = Vec::new();
@@ -260,7 +261,7 @@ impl Norm for NoSemaphoreAsyncBridge {
                 continue;
             }
             for task in syntax.ancestors(call) {
-                if let Some((closure, unless)) = started_task(file, task)
+                if let Some((closure, unless)) = scan.started_task(task)
                     && inside(call, closure)
                 {
                     signals.push((call, base, task, closure, unless));
@@ -271,15 +272,14 @@ impl Norm for NoSemaphoreAsyncBridge {
             return Ok(());
         }
         let waits: Vec<(usize, usize, Held)> =
-            waits.into_iter().filter_map(|(wait, base)| Some((wait, base, held_of(file, base, DEPTH)?))).collect();
+            waits.into_iter().filter_map(|(wait, base)| Some((wait, base, scan.held_of(base, DEPTH)?))).collect();
         let mut waits_of: HashMap<&Held, Vec<usize>> = HashMap::new();
         for (wait, _, held) in &waits {
             waits_of.entry(held).or_default().push(*wait);
         }
-        let scan = Scan::new(file);
         let mut signalled: HashMap<Held, Vec<(Option<usize>, Cond)>> = HashMap::new();
         for (_, base, task, closure, unless) in signals {
-            let Some(held) = held_of(file, base, DEPTH) else { continue };
+            let Some(held) = scan.held_of(base, DEPTH) else { continue };
             let Some(held_waits) = waits_of.get(&held) else { continue };
             if held_waits.iter().any(|&wait| inside(wait, closure)) {
                 continue;
@@ -288,6 +288,9 @@ impl Norm for NoSemaphoreAsyncBridge {
             let scopes = signalled.entry(held).or_default();
             scan.contexts(task, |branch| {
                 let cond = started.clone().and(branch.cond);
+                if cond.is_never() {
+                    return;
+                }
                 match scopes.iter_mut().find(|(scope, _)| *scope == branch.scope) {
                     Some((_, known)) => *known = known.clone().or(cond),
                     None => scopes.push((branch.scope, cond)),
@@ -306,6 +309,9 @@ impl Norm for NoSemaphoreAsyncBridge {
                     && let Some((_, task)) = scopes.iter().find(|(scope, _)| *scope == branch.scope)
                 {
                     let cond = branch.cond.and(task.clone());
+                    if cond.is_never() {
+                        return;
+                    }
                     paired = Some(match paired.take() {
                         Some(other) => other.or(cond),
                         None => cond,
@@ -313,7 +319,7 @@ impl Norm for NoSemaphoreAsyncBridge {
                 }
             });
             let Some(task) = paired else { continue };
-            let (Some(kind), Some(stable)) = (semaphore_type(file, held), stability.of(held)) else { continue };
+            let (Some(kind), Some(stable)) = (scan.semaphore_type(held), stability.of(held)) else { continue };
             let name = match syntax.kind(*base) {
                 NodeKind::DeclReferenceExpr => bare(node_text(file, *base).trim()).to_string(),
                 _ => spelled(file, *base),
@@ -369,50 +375,6 @@ impl Norm for NoSemaphoreAsyncBridge {
 struct Held {
     parameter: Option<usize>,
     path: Vec<usize>,
-}
-
-fn held_of(file: &SourceFile, base: usize, depth: usize) -> Option<Held> {
-    let depth = depth.checked_sub(1)?;
-    let syntax = &file.syntax;
-    match syntax.kind(base) {
-        NodeKind::DeclReferenceExpr => {
-            let name = bare(node_text(file, base).trim());
-            let at = syntax.nodes[base].start as usize;
-            if let Some(parameter) = file.bindings().parameter_of(name, at) {
-                return Some(Held { parameter: Some(parameter), path: Vec::new() });
-            }
-            let declared = file.bindings().declared_by(name, at)?;
-            file.decls[declared].kind.is_property().then(|| Held { parameter: None, path: vec![declared] })
-        }
-        NodeKind::MemberAccessExpr => {
-            let (declared, value) = member_decl(file, base, depth)?;
-            if !file.decls[declared].kind.is_property() {
-                return None;
-            }
-            let mut held = match value {
-                Some(value) => held_of(file, value, depth)?,
-                None => Held { parameter: None, path: Vec::new() },
-            };
-            held.path.push(declared);
-            Some(held)
-        }
-        _ => None,
-    }
-}
-
-fn semaphore_type(file: &SourceFile, held: &Held) -> Option<Vec<Query>> {
-    let Some(&declared) = held.path.last() else {
-        let written = parameter_type(file, held.parameter?)?;
-        return dispatch_type(file, written, "DispatchSemaphore", &[""]);
-    };
-    let decl = &file.decls[declared];
-    let bound = super::types::Types::bound_named(file, declared, bare(decl.name.as_deref()?))?;
-    if let Some(annotation) = bound.annotation {
-        return dispatch_type(file, annotation, "DispatchSemaphore", &[""]);
-    }
-    let value = bound.value?;
-    (file.syntax.kind(value) == NodeKind::FunctionCallExpr).then_some(())?;
-    dispatch_type(file, callee_of(file, value)?, "DispatchSemaphore", &["", ".init"])
 }
 
 struct Stability<'a> {
@@ -600,9 +562,10 @@ impl Norm for NoDispatchSyncInAsync {
         id: "no-dispatch-sync-in-async",
         scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
         group: Concurrency,
-        description: "Do not call `DispatchQueue.sync` or `asyncAndWait` in async code: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, or a closure such code runs before the call returns; it blocks a thread of the cooperative pool, which does not grow to cover it (option: report_main_sync_outside_async, also report `DispatchQueue.main.sync` where code is not async; default false)",
+        description: "Do not call `DispatchQueue.sync` or `asyncAndWait` in async code: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, or a closure such code runs before the call returns; it blocks a thread of the cooperative pool, which does not grow to cover it (option: report_main_sync_outside_async, also report `DispatchQueue.main.sync` or `asyncAndWait` where code is not async; default false)",
         references: &["https://developer.apple.com/videos/play/wwdc2021/10254/"],
         source: Community,
+        options: &[crate::norm::OptionSpec::boolean("report_main_sync_outside_async", false)],
     }
     fn pending(&self) -> bool {
         true
@@ -632,7 +595,7 @@ impl Norm for NoDispatchSyncInAsync {
             if asynchronous.is_none() && synchronous.is_none() {
                 continue;
             }
-            let Some(queue) = queue_of(file, base) else { continue };
+            let Some(queue) = scan.queue_of(base) else { continue };
             let (start, end) = node_range(file, call);
             if let Some(cond) = asynchronous {
                 reporter.report(
@@ -646,7 +609,7 @@ impl Norm for NoDispatchSyncInAsync {
                     reporter.unless(query);
                 }
             }
-            if let Some(cond) = synchronous.filter(|_| blocking == "sync")
+            if let Some(cond) = synchronous
                 && let Some(main) = main_uses
                     .get_or_init(|| main_queue_uses(file))
                     .iter()
@@ -655,7 +618,9 @@ impl Norm for NoDispatchSyncInAsync {
                 reporter.report(
                     start,
                     end,
-                    "`DispatchQueue.main.sync` deadlocks when it runs on the main thread; hop with `await MainActor.run { ... }` or `DispatchQueue.main.async` instead.",
+                    format!(
+                        "`DispatchQueue.main.{blocking}` deadlocks when it runs on the main thread; hop with `await MainActor.run {{ ... }}` or `DispatchQueue.main.async` instead."
+                    ),
                 );
                 for query in queue.into_iter().chain(main.unless.iter().cloned()).chain(cond.unless()) {
                     reporter.unless(query);
@@ -714,13 +679,384 @@ impl Norm for NoDispatchSyncInAsync {
 fn main_queue_uses(file: &SourceFile) -> Vec<super::nodes::Use> {
     let mut uses: Vec<_> = uses_of(file, "DispatchQueue.main.sync", false).collect();
     #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-    if file.text.contains("Dispatch.DispatchQueue") {
+    let qualified = file.text.contains("Dispatch.DispatchQueue");
+    if qualified {
         uses.extend(uses_of(file, "Dispatch.DispatchQueue.main.sync", false));
+    }
+    #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+    if file.text.contains("asyncAndWait") {
+        uses.extend(uses_of(file, "DispatchQueue.main.asyncAndWait", false));
+        if qualified {
+            uses.extend(uses_of(file, "Dispatch.DispatchQueue.main.asyncAndWait", false));
+        }
     }
     uses
 }
 
+pub(super) struct NoBlockingSleepInAsync;
+
+impl Norm for NoBlockingSleepInAsync {
+    norm_meta! {
+        id: "no-blocking-sleep-in-async",
+        scan_needs: crate::module::ScanNeeds::CLOSURES.with(crate::module::ScanNeeds::CLOSURE_EFFECTS),
+        group: Concurrency,
+        description: "Do not call `sleep`, `usleep` or `nanosleep` in async code or on `@MainActor`: an `async` function, initializer or accessor, an async closure, a `Task` or task group child, async top-level code, a closure such code runs before the call returns, or a synchronous `@MainActor` function, initializer, accessor, subscript, `isolated deinit`, closure or extension; the call blocks a thread of the cooperative pool (or the main thread) without suspending the task",
+        references: &["https://developer.apple.com/videos/play/wwdc2022/110350/"],
+        source: Community,
+    }
+    fn pending(&self) -> bool {
+        true
+    }
+    fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !file.text.contains("sleep") {
+            return Ok(());
+        }
+        let syntax = &file.syntax;
+        let scan = Scan::new(file);
+        let main_actor = MainActorIndex::new(file);
+        for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
+            let Some((label, callee_unless)) = blocking_sleep_call(file, &scan, call) else { continue };
+            let (mut asynchronous, mut on_main) = (None::<Cond>, None::<Cond>);
+            scan.contexts(call, |branch| {
+                if branch.asynchronous {
+                    asynchronous = Some(match asynchronous.take() {
+                        Some(cond) => cond.or(branch.cond),
+                        None => branch.cond,
+                    });
+                } else if let Some(scope) = branch.scope {
+                    let iso = main_actor.cond_of_scope(scope);
+                    let cond = branch.cond.and(iso);
+                    if !cond.is_never() {
+                        on_main = Some(match on_main.take() {
+                            Some(other) => other.or(cond),
+                            None => cond,
+                        });
+                    }
+                }
+            });
+            let (start, end) = node_range(file, call);
+            if let Some(cond) = asynchronous {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not call `{label}` in async code; it blocks a thread of the cooperative pool without suspending the task. Replace it with `try await Task.sleep(for: ...)`."
+                    ),
+                );
+                for query in callee_unless.iter().cloned().chain(cond.unless()) {
+                    reporter.unless(query);
+                }
+            }
+            if let Some(cond) = on_main {
+                reporter.report(
+                    start,
+                    end,
+                    format!(
+                        "Do not call `{label}` on `@MainActor`; it blocks the main thread. Move the work to an async context and replace it with `try await Task.sleep(for: ...)`."
+                    ),
+                );
+                for query in callee_unless.into_iter().chain(cond.unless()) {
+                    reporter.unless(query);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn examples(&self) -> Examples {
+        Examples {
+            valid: strings(&[
+                "func wait() async throws {\n  try await Task.sleep(for: .seconds(1))\n}",
+                "func wait() {\n  sleep(1)\n}",
+                "func wait() {\n  usleep(1000)\n}",
+                "func wait() async {\n  obj.sleep(1)\n}",
+                "func sleep(_ seconds: UInt32) {}\nfunc wait() async {\n  sleep(1)\n}",
+                "func wait() async {\n  DispatchQueue.global().async {\n    sleep(1)\n  }\n}",
+                "@MainActor\nfinal class Model {\n  nonisolated func wait() {\n    sleep(1)\n  }\n}",
+            ]),
+            invalid: strings(&[
+                "func wait() async {\n  sleep(1)\n}",
+                "func wait() async {\n  usleep(1000)\n}",
+                "func wait() async {\n  var ts = timespec(tv_sec: 0, tv_nsec: 1000)\n  nanosleep(&ts, nil)\n}",
+                "func wait() async {\n  Darwin.sleep(1)\n}",
+                "func wait() {\n  Task {\n    usleep(500)\n  }\n}",
+                "func wait() {\n  Task.detached {\n    sleep(1)\n  }\n}",
+                "@MainActor\nfunc wait() {\n  sleep(1)\n}",
+                "@MainActor\nfinal class Model {\n  func wait() {\n    usleep(1000)\n  }\n}",
+            ]),
+            ..Examples::default()
+        }
+    }
+}
+
+const SLEEP_MODULES: [&str; 6] = ["Darwin", "Foundation", "Dispatch", "Glibc", "Musl", "Android"];
+
+const EXTENSION_INERT_ATTRIBUTES: [&str; 5] = ["@available", "@objc", "@preconcurrency", "@_spi", "@usableFromInline"];
+
+fn sleep_arity(name: &str) -> Option<usize> {
+    match name {
+        "sleep" | "usleep" => Some(1),
+        "nanosleep" => Some(2),
+        _ => None,
+    }
+}
+
+fn has_unlabeled_args(file: &SourceFile, call: usize, expected: usize) -> bool {
+    let syntax = &file.syntax;
+    let parts = syntax.children(call);
+    if parts.iter().skip(1).any(|part| matches!(syntax.kind(part), NodeKind::ClosureExpr | NodeKind::TrailingClosure)) {
+        return false;
+    }
+    let Some(list) = parts.iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList) else {
+        return false;
+    };
+    let args: Vec<usize> =
+        syntax.children(list).into_iter().filter(|&part| syntax.kind(part) == NodeKind::LabeledExpr).collect();
+    if args.len() != expected {
+        return false;
+    }
+    args.into_iter().all(|arg| {
+        let Some(value) = syntax.children(arg).last() else { return false };
+        !matches!(
+            code_slice(file, arg),
+            [_, colon, ..]
+                if file.code_text(*colon) == ":"
+                    && file.code_token(*colon).end() <= syntax.nodes[value].start as usize
+        )
+    })
+}
+
+fn blocking_sleep_call(file: &SourceFile, scan: &Scan<'_>, call: usize) -> Option<(String, Vec<Query>)> {
+    let syntax = &file.syntax;
+    let callee = syntax.children(call).first()?;
+    match syntax.kind(callee) {
+        NodeKind::DeclReferenceExpr => {
+            let name = bare(node_text(file, callee).trim());
+            let arity = sleep_arity(name)?;
+            if !has_unlabeled_args(file, call, arity) {
+                return None;
+            }
+            let offset = syntax.nodes[callee].start as usize;
+            if scan.shadowed(name, offset) {
+                return None;
+            }
+            let mut unless = vec![Query::Global(name.to_string())];
+            if let Some(owner) = enclosing_type(file, offset) {
+                unless.push(Query::HasMember(super::qualified_name(file, owner), name.to_string()));
+            }
+            Some((name.to_string(), unless))
+        }
+        NodeKind::MemberAccessExpr => {
+            let member = member_name(file, callee)?;
+            let arity = sleep_arity(member)?;
+            let base = syntax.children(callee).first()?;
+            let module = spelled(file, base);
+            if !SLEEP_MODULES.contains(&module.as_str()) {
+                return None;
+            }
+            if !has_unlabeled_args(file, call, arity) {
+                return None;
+            }
+            if scan.shadowed(&module, syntax.nodes[base].start as usize) {
+                return None;
+            }
+            Some((format!("{module}.{member}"), vec![Query::Global(module)]))
+        }
+        _ => None,
+    }
+}
+
+fn is_main_actor_attribute(name: &str) -> bool {
+    matches!(name, "@MainActor" | "@_Concurrency.MainActor" | "@Swift.MainActor")
+}
+
+fn decl_has_main_actor(decl: &crate::syntax::Decl) -> bool {
+    decl.attributes.iter().any(|attr| is_main_actor_attribute(&attr.name))
+}
+
+struct MainActorIndex<'a> {
+    file: &'a SourceFile,
+    by_start: OnceCell<HashMap<usize, usize>>,
+}
+
+impl<'a> MainActorIndex<'a> {
+    fn new(file: &'a SourceFile) -> Self {
+        Self { file, by_start: OnceCell::new() }
+    }
+
+    fn decl_at(&self, node: usize) -> Option<usize> {
+        let file = self.file;
+        let by_start = self.by_start.get_or_init(|| {
+            let mut map = HashMap::with_capacity(file.decls.len());
+            for (index, decl) in file.decls.iter().enumerate() {
+                map.entry(file.decl_start(decl)).or_insert(index);
+            }
+            map
+        });
+        let start = file.syntax.nodes[node].start as usize;
+        by_start.get(&start).copied()
+    }
+
+    fn cond_of_scope(&self, scope: usize) -> Cond {
+        let file = self.file;
+        let syntax = &file.syntax;
+        match syntax.kind(scope) {
+            NodeKind::ClosureExpr => {
+                if self.closure_has_main_actor(scope) || self.annotated_main_actor(scope) {
+                    Cond::Always
+                } else {
+                    Cond::Never
+                }
+            }
+            NodeKind::Accessor => {
+                if direct_texts(file, scope).any(|text| text == "nonisolated") {
+                    return Cond::Never;
+                }
+                if syntax.children(scope).into_iter().any(|part| {
+                    syntax.kind(part) == NodeKind::Attribute && is_main_actor_attribute(node_text(file, part).trim())
+                }) {
+                    return Cond::Always;
+                }
+                let Some(owner) = syntax
+                    .ancestors(scope)
+                    .find(|&ancestor| {
+                        matches!(syntax.kind(ancestor), NodeKind::Decl(PortKind::Var | PortKind::Subscript))
+                    })
+                    .and_then(|node| self.decl_at(node))
+                else {
+                    return Cond::Never;
+                };
+                self.cond_of_decl(owner)
+            }
+            NodeKind::AccessorBlock => {
+                let Some(owner) = syntax
+                    .ancestors(scope)
+                    .find(|&ancestor| {
+                        matches!(syntax.kind(ancestor), NodeKind::Decl(PortKind::Var | PortKind::Subscript))
+                    })
+                    .and_then(|node| self.decl_at(node))
+                else {
+                    return Cond::Never;
+                };
+                self.cond_of_decl(owner)
+            }
+            NodeKind::Decl(PortKind::Func | PortKind::Init | PortKind::Subscript | PortKind::Deinit) => {
+                match self.decl_at(scope) {
+                    Some(index) => self.cond_of_decl(index),
+                    None => Cond::Never,
+                }
+            }
+            _ => Cond::Never,
+        }
+    }
+
+    fn closure_has_main_actor(&self, closure: usize) -> bool {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let Some(signature) =
+            syntax.children(closure).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureSignature)
+        else {
+            return false;
+        };
+        let sig_in = code_slice(file, signature)
+            .iter()
+            .find(|&&token| file.code_text(token) == "in")
+            .map(|&token| file.code_token(token).start());
+        syntax.children(signature).into_iter().any(|part| {
+            syntax.kind(part) == NodeKind::Attribute
+                && sig_in.is_none_or(|limit| (syntax.nodes[part].start as usize) < limit)
+                && is_main_actor_attribute(node_text(file, part).trim())
+        })
+    }
+
+    fn annotated_main_actor(&self, closure: usize) -> bool {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let Some(initializer) = syntax.parent(closure).filter(|&node| syntax.kind(node) == NodeKind::InitializerClause)
+        else {
+            return false;
+        };
+        let annotation = syntax
+            .parent(initializer)
+            .filter(|&node| syntax.kind(node) == NodeKind::PatternBinding)
+            .and_then(|binding| {
+                syntax.children(binding).into_iter().find(|&part| syntax.kind(part) == NodeKind::TypeAnnotation)
+            })
+            .and_then(|annotation| syntax.children(annotation).first());
+        let Some(mut written) = annotation else { return false };
+        loop {
+            match syntax.kind(written) {
+                NodeKind::TupleType if syntax.children(written).len() == 1 => {
+                    let Some(element) = syntax.children(written).first() else { return false };
+                    let Some(next) = syntax.children(element).last() else { return false };
+                    written = next;
+                }
+                NodeKind::AttributedType => {
+                    let parts = syntax.children(written);
+                    let has_main = parts.iter().any(|part| {
+                        syntax.kind(part) == NodeKind::Attribute
+                            && is_main_actor_attribute(node_text(file, part).trim())
+                    });
+                    if has_main {
+                        return true;
+                    }
+                    let Some(next) = parts.last() else { return false };
+                    written = next;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn cond_of_decl(&self, index: usize) -> Cond {
+        let file = self.file;
+        let mut current = Some(index);
+        while let Some(id) = current {
+            let decl = &file.decls[id];
+            if decl.has_modifier("nonisolated") {
+                return Cond::Never;
+            }
+            if decl_has_main_actor(decl) {
+                return Cond::Always;
+            }
+            if decl.kind == DeclKind::Deinit && !decl.has_modifier("isolated") {
+                return Cond::Never;
+            }
+            match (decl.context, decl.parent) {
+                (Context::TypeBody, Some(owner)) => {
+                    let owner_decl = &file.decls[owner];
+                    if owner_decl.has_modifier("nonisolated") {
+                        return Cond::Never;
+                    }
+                    if decl_has_main_actor(owner_decl) {
+                        return Cond::Always;
+                    }
+                    if owner_decl.kind == DeclKind::Extension {
+                        if owner_decl
+                            .attributes
+                            .iter()
+                            .any(|attr| !EXTENSION_INERT_ATTRIBUTES.contains(&attr.name.as_str()))
+                        {
+                            return Cond::Never;
+                        }
+                        let Some(name) = owner_decl.name.as_deref() else { return Cond::Never };
+                        return Cond::atom(Query::MainActorType(name.to_string()));
+                    }
+                    return Cond::Never;
+                }
+                (Context::CodeBody, Some(owner)) if decl.kind == DeclKind::Func => {
+                    current = Some(owner);
+                }
+                _ => return Cond::Never,
+            }
+        }
+        Cond::Never
+    }
+}
+
 const DEPTH: usize = 16;
+
+const MAX_WALK_STEPS: usize = 256;
 
 const TASK_GROUPS: [&str; 4] = ["TaskGroup", "ThrowingTaskGroup", "DiscardingTaskGroup", "ThrowingDiscardingTaskGroup"];
 
@@ -819,40 +1155,153 @@ const STANDARD_SEQUENCES: [&str; 11] = [
 struct Scan<'a> {
     file: &'a SourceFile,
     top_level_awaits: OnceCell<bool>,
+    generic_parameters: OnceCell<HashMap<&'a str, Vec<(usize, usize)>>>,
+    func_overloads: OnceCell<HashMap<Option<&'a str>, usize>>,
+    func_nodes: OnceCell<HashMap<usize, usize>>,
+    typealias_nodes: OnceCell<HashMap<usize, usize>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Cond {
     Always,
-    When(Query),
+    Never,
+    Atom(Query),
+    Not(Box<Cond>),
+    All(Vec<Cond>),
+    Any(Vec<Cond>),
+}
+
+fn balanced_either(items: Vec<Query>) -> Query {
+    fn build(slots: &mut [Option<Query>]) -> Query {
+        if slots.len() == 1 {
+            return slots[0].take().expect("balanced_either leaf is present");
+        }
+        let mid = slots.len() / 2;
+        let (left, right) = slots.split_at_mut(mid);
+        Query::Either(Box::new(build(left)), Box::new(build(right)))
+    }
+    debug_assert!(!items.is_empty());
+    let mut slots: Vec<Option<Query>> = items.into_iter().map(Some).collect();
+    build(&mut slots)
 }
 
 impl Cond {
+    fn atom(query: Query) -> Self {
+        Self::Atom(query)
+    }
+
     fn not(query: Query) -> Self {
-        Self::When(Query::Not(Box::new(query)))
+        Self::Not(Box::new(Self::Atom(query)))
+    }
+
+    fn is_never(&self) -> bool {
+        matches!(self, Self::Never)
+    }
+
+    fn negate(self) -> Self {
+        match self {
+            Self::Always => Self::Never,
+            Self::Never => Self::Always,
+            Self::Not(inner) => *inner,
+            other => Self::Not(Box::new(other)),
+        }
     }
 
     fn and(self, other: Self) -> Self {
         match (self, other) {
+            (Self::Never, _) | (_, Self::Never) => Self::Never,
             (Self::Always, other) | (other, Self::Always) => other,
-            (Self::When(left), Self::When(right)) => Self::When(Query::Not(Box::new(Query::Either(
-                Box::new(Query::Not(Box::new(left))),
-                Box::new(Query::Not(Box::new(right))),
-            )))),
+            (left, right) => {
+                let mut items = Vec::new();
+                for part in [left, right] {
+                    if !Self::push_all(&mut items, part) {
+                        return Self::Never;
+                    }
+                }
+                match items.len() {
+                    0 => Self::Always,
+                    1 => items.pop().expect("single item"),
+                    _ => Self::All(items),
+                }
+            }
+        }
+    }
+
+    fn push_all(items: &mut Vec<Self>, item: Self) -> bool {
+        match item {
+            Self::Always => true,
+            Self::Never => false,
+            Self::All(sub) => sub.into_iter().all(|inner| Self::push_all(items, inner)),
+            other => {
+                if items.contains(&other) {
+                    return true;
+                }
+                if items.contains(&other.clone().negate()) {
+                    return false;
+                }
+                items.push(other);
+                true
+            }
         }
     }
 
     fn or(self, other: Self) -> Self {
         match (self, other) {
             (Self::Always, _) | (_, Self::Always) => Self::Always,
-            (Self::When(left), Self::When(right)) => Self::When(Query::Either(Box::new(left), Box::new(right))),
+            (Self::Never, other) | (other, Self::Never) => other,
+            (left, right) => {
+                let mut items = Vec::new();
+                for part in [left, right] {
+                    if Self::push_any(&mut items, part) {
+                        return Self::Always;
+                    }
+                }
+                match items.len() {
+                    0 => Self::Never,
+                    1 => items.pop().expect("single item"),
+                    _ => Self::Any(items),
+                }
+            }
+        }
+    }
+
+    fn push_any(items: &mut Vec<Self>, item: Self) -> bool {
+        match item {
+            Self::Never => false,
+            Self::Always => true,
+            Self::Any(sub) => sub.into_iter().any(|inner| Self::push_any(items, inner)),
+            other => {
+                if items.contains(&other) {
+                    return false;
+                }
+                if items.contains(&other.clone().negate()) {
+                    return true;
+                }
+                items.push(other);
+                false
+            }
+        }
+    }
+
+    fn into_query(self) -> Query {
+        match self {
+            Self::Atom(query) => query,
+            Self::Not(inner) => match *inner {
+                Self::All(items) => balanced_either(items.into_iter().map(|item| item.negate().into_query()).collect()),
+                other => Query::Not(Box::new(other.into_query())),
+            },
+            Self::Any(items) => balanced_either(items.into_iter().map(Self::into_query).collect()),
+            Self::All(items) => Query::Not(Box::new(balanced_either(
+                items.into_iter().map(|item| item.negate().into_query()).collect(),
+            ))),
+            Self::Always | Self::Never => unreachable!("Always/Never are handled before into_query"),
         }
     }
 
     fn unless(self) -> Option<Query> {
         match self {
-            Self::Always => None,
-            Self::When(query) => Some(Query::Not(Box::new(query))),
+            Self::Always | Self::Never => None,
+            other => Some(other.negate().into_query()),
         }
     }
 }
@@ -863,9 +1312,22 @@ struct Branch {
     cond: Cond,
 }
 
+enum InlineStatus {
+    Inline(Vec<Query>),
+    Escaping,
+    Unknown,
+}
+
 impl<'a> Scan<'a> {
     fn new(file: &'a SourceFile) -> Self {
-        Self { file, top_level_awaits: OnceCell::new() }
+        Self {
+            file,
+            top_level_awaits: OnceCell::new(),
+            generic_parameters: OnceCell::new(),
+            func_overloads: OnceCell::new(),
+            func_nodes: OnceCell::new(),
+            typealias_nodes: OnceCell::new(),
+        }
     }
 
     fn contexts(&self, node: usize, mut each: impl FnMut(Branch)) {
@@ -875,7 +1337,11 @@ impl<'a> Scan<'a> {
     fn walk(&self, mut scope: Option<usize>, mut cond: Cond, each: &mut impl FnMut(Branch)) {
         let file = self.file;
         let syntax = &file.syntax;
+        let mut steps = 0usize;
         loop {
+            if cond.is_never() {
+                return;
+            }
             let Some(current) = scope else {
                 let asynchronous = *self.top_level_awaits.get_or_init(|| top_level_awaits(file));
                 each(Branch { scope, asynchronous, cond });
@@ -883,34 +1349,79 @@ impl<'a> Scan<'a> {
             };
             let asynchronous = match syntax.kind(current) {
                 NodeKind::ClosureExpr => {
-                    if let Some(unless) = async_closure(file, current) {
+                    if let Some(unless) = self.async_closure(current) {
                         let cond = unless.into_iter().fold(cond, |cond, query| cond.and(Cond::not(query)));
-                        each(Branch { scope, asynchronous: true, cond });
+                        if !cond.is_never() {
+                            each(Branch { scope, asynchronous: true, cond });
+                        }
                         return;
                     }
-                    if let Some(unless) = runs_inline(file, current) {
-                        let Some(shadowing) =
-                            unless.into_iter().reduce(|left, right| Query::Either(Box::new(left), Box::new(right)))
-                        else {
+                    match self.runs_inline(current) {
+                        InlineStatus::Inline(unless) if unless.is_empty() => {
                             scope = scope_of(file, current);
                             continue;
-                        };
-                        self.walk(scope_of(file, current), cond.clone().and(Cond::not(shadowing.clone())), each);
-                        cond = cond.and(Cond::When(shadowing));
+                        }
+                        InlineStatus::Escaping => false,
+                        status => {
+                            let shadowing = match status {
+                                InlineStatus::Inline(unless) => {
+                                    Some(unless.into_iter().fold(Cond::Never, |acc, query| acc.or(Cond::atom(query))))
+                                }
+                                InlineStatus::Unknown => None,
+                                InlineStatus::Escaping => unreachable!(),
+                            };
+                            let elsewhere = self.parameter_elsewhere(current);
+                            if steps >= MAX_WALK_STEPS {
+                                each(Branch { scope, asynchronous: false, cond });
+                                return;
+                            }
+                            steps += 1;
+                            match (shadowing, elsewhere) {
+                                (Some(shadow), Some([asynchronous, inline_param])) => {
+                                    let shadow_cond = cond.clone().and(shadow.clone());
+                                    let not_async = Cond::not(asynchronous.clone());
+                                    let async_branch = shadow_cond.clone().and(Cond::atom(asynchronous));
+                                    if !async_branch.is_never() {
+                                        each(Branch { scope, asynchronous: true, cond: async_branch });
+                                    }
+                                    let sync_branch =
+                                        shadow_cond.and(not_async.clone()).and(Cond::not(inline_param.clone()));
+                                    if !sync_branch.is_never() {
+                                        each(Branch { scope, asynchronous: false, cond: sync_branch });
+                                    }
+                                    let step_inline = shadow.negate().or(not_async.and(Cond::atom(inline_param)));
+                                    cond = cond.and(step_inline);
+                                    scope = scope_of(file, current);
+                                    continue;
+                                }
+                                (Some(shadow), None) => {
+                                    let sync_branch = cond.clone().and(shadow.clone());
+                                    if !sync_branch.is_never() {
+                                        each(Branch { scope, asynchronous: false, cond: sync_branch });
+                                    }
+                                    cond = cond.and(shadow.negate());
+                                    scope = scope_of(file, current);
+                                    continue;
+                                }
+                                (None, Some([asynchronous, inline_param])) => {
+                                    let not_async = Cond::not(asynchronous.clone());
+                                    let async_branch = cond.clone().and(Cond::atom(asynchronous));
+                                    if !async_branch.is_never() {
+                                        each(Branch { scope, asynchronous: true, cond: async_branch });
+                                    }
+                                    let sync_branch =
+                                        cond.clone().and(not_async.clone()).and(Cond::not(inline_param.clone()));
+                                    if !sync_branch.is_never() {
+                                        each(Branch { scope, asynchronous: false, cond: sync_branch });
+                                    }
+                                    cond = cond.and(not_async).and(Cond::atom(inline_param));
+                                    scope = scope_of(file, current);
+                                    continue;
+                                }
+                                (None, None) => false,
+                            }
+                        }
                     }
-                    if let Some([asynchronous, inline]) = parameter_elsewhere(file, current) {
-                        let not_async = Cond::not(asynchronous.clone());
-                        each(Branch { scope, asynchronous: true, cond: cond.clone().and(Cond::When(asynchronous)) });
-                        each(Branch {
-                            scope,
-                            asynchronous: false,
-                            cond: cond.clone().and(not_async.clone()).and(Cond::not(inline.clone())),
-                        });
-                        cond = cond.and(not_async).and(Cond::When(inline));
-                        scope = scope_of(file, current);
-                        continue;
-                    }
-                    false
                 }
                 NodeKind::Accessor => direct_texts(file, current).any(|text| text == "async"),
                 NodeKind::AccessorBlock | NodeKind::Decl(PortKind::Deinit | PortKind::Subscript) => false,
@@ -921,49 +1432,946 @@ impl<'a> Scan<'a> {
             return;
         }
     }
-}
 
-fn parameter_elsewhere(file: &SourceFile, closure: usize) -> Option<[Query; 2]> {
-    let syntax = &file.syntax;
-    let (call, _) = call_of_closure(file, closure)?;
-    let callee = callee_of(file, call)?;
-    let owner = match syntax.kind(callee) {
-        NodeKind::DeclReferenceExpr => ClosureOwner::Bare(
-            enclosing_type(file, syntax.nodes[callee].start as usize).map(|owner| super::qualified_name(file, owner)),
-        ),
-        NodeKind::MemberAccessExpr => ClosureOwner::Type(receiver_owner(file, syntax.children(callee).first()?)?),
-        _ => return None,
-    };
-    let (function, call) = super::safety::called_with(file, &super::types::Types::of(file), closure)?;
-    let query = |effect| Query::ClosureParameter {
-        function: function.clone(),
-        owner: owner.clone(),
-        call: call.clone(),
-        effect,
-    };
-    Some([query(ClosureEffect::Async), query(ClosureEffect::Inline)])
-}
-
-#[expect(clippy::disallowed_methods, reason = "a type's initializer is its `init` member")]
-fn receiver_owner(file: &SourceFile, receiver: usize) -> Option<String> {
-    let syntax = &file.syntax;
-    if syntax.kind(receiver) == NodeKind::DeclReferenceExpr
-        && matches!(node_text(file, receiver).trim(), "self" | "Self")
-    {
-        return Some(super::qualified_name(file, enclosing_type(file, syntax.nodes[receiver].start as usize)?));
-    }
-    let spelling = match source_of(file, receiver, DEPTH)? {
-        Source::Written(written) => spelled(file, unwrapped(file, written)),
-        Source::Value(value) if syntax.kind(value) == NodeKind::FunctionCallExpr => {
-            let name = spelled(file, callee_of(file, value)?);
-            name.strip_suffix(".init").map(str::to_string).unwrap_or(name)
+    fn held_of(&self, base: usize, depth: usize) -> Option<Held> {
+        let file = self.file;
+        let depth = depth.checked_sub(1)?;
+        let syntax = &file.syntax;
+        match syntax.kind(base) {
+            NodeKind::DeclReferenceExpr => {
+                let name = bare(node_text(file, base).trim());
+                let at = syntax.nodes[base].start as usize;
+                if let Some(parameter) = file.bindings().parameter_of(name, at) {
+                    return Some(Held { parameter: Some(parameter), path: Vec::new() });
+                }
+                let declared = file.bindings().declared_by(name, at)?;
+                file.decls[declared].kind.is_property().then(|| Held { parameter: None, path: vec![declared] })
+            }
+            NodeKind::MemberAccessExpr => {
+                let (declared, value) = self.member_decl(base, depth)?;
+                if !file.decls[declared].kind.is_property() {
+                    return None;
+                }
+                let mut held = match value {
+                    Some(value) => self.held_of(value, depth)?,
+                    None => Held { parameter: None, path: Vec::new() },
+                };
+                held.path.push(declared);
+                Some(held)
+            }
+            _ => None,
         }
-        Source::Value(_) => return None,
-    };
-    let plain = spelling
-        .split('.')
-        .all(|part| !part.is_empty() && part.chars().all(|character| character.is_alphanumeric() || character == '_'));
-    plain.then_some(spelling)
+    }
+
+    fn semaphore_type(&self, held: &Held) -> Option<Vec<Query>> {
+        let file = self.file;
+        let Some(&declared) = held.path.last() else {
+            let written = parameter_type(file, held.parameter?)?;
+            return self.dispatch_type(written, "DispatchSemaphore", &[""]);
+        };
+        let decl = &file.decls[declared];
+        let bound = super::types::Types::bound_named(file, declared, bare(decl.name.as_deref()?))?;
+        if let Some(annotation) = bound.annotation {
+            return self.dispatch_type(annotation, "DispatchSemaphore", &[""]);
+        }
+        let value = bound.value?;
+        (file.syntax.kind(value) == NodeKind::FunctionCallExpr).then_some(())?;
+        self.dispatch_type(callee_of(file, value)?, "DispatchSemaphore", &["", ".init"])
+    }
+
+    fn parameter_elsewhere(&self, closure: usize) -> Option<[Query; 2]> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let (call, _) = call_of_closure(file, closure)?;
+        let callee = callee_of(file, call)?;
+        let owner = match syntax.kind(callee) {
+            NodeKind::DeclReferenceExpr => ClosureOwner::Bare(
+                enclosing_type(file, syntax.nodes[callee].start as usize)
+                    .map(|owner| super::qualified_name(file, owner)),
+            ),
+            NodeKind::MemberAccessExpr => ClosureOwner::Type(self.receiver_owner(syntax.children(callee).first()?)?),
+            _ => return None,
+        };
+        let (function, call) = super::safety::called_with(file, &super::types::Types::of(file), closure)?;
+        let query = |effect| Query::ClosureParameter {
+            function: function.clone(),
+            owner: owner.clone(),
+            call: call.clone(),
+            effect,
+        };
+        Some([query(ClosureEffect::Async), query(ClosureEffect::Inline)])
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "a type's initializer is its `init` member")]
+    fn receiver_owner(&self, receiver: usize) -> Option<String> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        if syntax.kind(receiver) == NodeKind::DeclReferenceExpr
+            && matches!(node_text(file, receiver).trim(), "self" | "Self")
+        {
+            return Some(super::qualified_name(file, enclosing_type(file, syntax.nodes[receiver].start as usize)?));
+        }
+        let spelling = match self.source_of(receiver, DEPTH)? {
+            Source::Written(written) => spelled(file, unwrapped(file, written)),
+            Source::Value(value) if syntax.kind(value) == NodeKind::FunctionCallExpr => {
+                let name = spelled(file, callee_of(file, value)?);
+                name.strip_suffix(".init").map(str::to_string).unwrap_or(name)
+            }
+            Source::Value(_) => return None,
+        };
+        let plain = spelling.split('.').all(|part| {
+            !part.is_empty() && part.chars().all(|character| character.is_alphanumeric() || character == '_')
+        });
+        plain.then_some(spelling)
+    }
+
+    fn async_closure(&self, closure: usize) -> Option<Vec<Query>> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let signature =
+            syntax.children(closure).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureSignature);
+        if signature.is_some_and(|signature| effects_async(file, signature)) {
+            return Some(Vec::new());
+        }
+        if let Some((call, argument)) = call_of_closure(file, closure) {
+            if let Some((body, unless)) = self.started_task(call)
+                && body == closure
+            {
+                return Some(unless);
+            }
+            if let Some(unless) = self.group_body(closure).or_else(|| self.cancellation_operation(call, &argument)) {
+                return Some(unless);
+            }
+            let parameter = self.parameter_for(call, closure).and_then(|parameter| parameter_type(file, parameter));
+            if parameter.and_then(|written| self.function_type(written)).is_some_and(|function| function.asynchronous) {
+                return Some(Vec::new());
+            }
+        }
+        self.annotated_async(closure).then(Vec::new)
+    }
+
+    fn annotated_async(&self, closure: usize) -> bool {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let Some(initializer) = syntax.parent(closure).filter(|&node| syntax.kind(node) == NodeKind::InitializerClause)
+        else {
+            return false;
+        };
+        let annotation = syntax
+            .parent(initializer)
+            .filter(|&node| syntax.kind(node) == NodeKind::PatternBinding)
+            .and_then(|binding| {
+                syntax.children(binding).into_iter().find(|&part| syntax.kind(part) == NodeKind::TypeAnnotation)
+            })
+            .and_then(|annotation| syntax.children(annotation).first());
+        annotation.and_then(|written| self.function_type(written)).is_some_and(|function| function.asynchronous)
+    }
+
+    fn cancellation_operation(&self, call: usize, argument: &Argument<'_>) -> Option<Vec<Query>> {
+        let operation = match argument {
+            Argument::Labeled(label) => *label == "operation",
+            Argument::Trailing => !labeled_argument(self.file, call, "operation"),
+            _ => false,
+        };
+        if operation { self.named_function(call, "withTaskCancellationHandler") } else { None }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
+    fn named_function(&self, call: usize, name: &str) -> Option<Vec<Query>> {
+        let file = self.file;
+        let callee = callee_of(file, call)?;
+        let spelled = spelled(file, callee);
+        match spelled.strip_prefix("_Concurrency.") {
+            Some(rest) => (rest == name).then(Vec::new),
+            None => (spelled == name && !self.shadowed(name, file.syntax.nodes[callee].start as usize))
+                .then(|| vec![Query::Global(name.to_string())]),
+        }
+    }
+
+    fn runs_inline(&self, closure: usize) -> InlineStatus {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let Some((call, argument)) = call_of_closure(file, closure) else {
+            return InlineStatus::Unknown;
+        };
+        if matches!(argument, Argument::Invoked) {
+            return InlineStatus::Inline(Vec::new());
+        }
+        let Some(callee) = callee_of(file, call) else {
+            return InlineStatus::Unknown;
+        };
+        let receiver = syntax.children(callee).first();
+        if syntax.kind(callee) == NodeKind::MemberAccessExpr
+            && member_name(file, callee).is_some_and(|member| INLINE_METHODS.contains(&member))
+            && let Some(unless) = receiver.and_then(|receiver| self.standard_receiver(receiver, DEPTH))
+        {
+            return InlineStatus::Inline(unless);
+        }
+        if syntax.kind(callee) == NodeKind::DeclReferenceExpr {
+            let name = bare(node_text(file, callee).trim());
+            if INLINE_FUNCTIONS.contains(&name) && !self.shadowed(name, syntax.nodes[callee].start as usize) {
+                return InlineStatus::Inline(vec![Query::Global(name.to_string())]);
+            }
+        }
+        match self
+            .parameter_for(call, closure)
+            .and_then(|parameter| parameter_type(file, parameter))
+            .and_then(|written| self.function_type(written))
+        {
+            Some(function) if !function.escaping => InlineStatus::Inline(Vec::new()),
+            Some(_) => InlineStatus::Escaping,
+            None => InlineStatus::Unknown,
+        }
+    }
+
+    fn standard_receiver(&self, receiver: usize, depth: usize) -> Option<Vec<Query>> {
+        let file = self.file;
+        let depth = depth.checked_sub(1)?;
+        let syntax = &file.syntax;
+        let inner = syntax.children(receiver).first();
+        match syntax.kind(receiver) {
+            NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
+                let inner = inner?;
+                match self.source_of(inner, depth)? {
+                    Source::Written(written) => self.standard_type(unwrapped(file, written)),
+                    Source::Value(value) if value != inner => self.standard_receiver(value, depth),
+                    Source::Value(_) => None,
+                }
+            }
+            NodeKind::CollectionExpr | NodeKind::StringLiteralExpr => Some(Vec::new()),
+            NodeKind::TupleExpr => (syntax.children(receiver).len() == 1
+                && syntax
+                    .of_kind_within(NodeKind::BinaryOperatorExpr, receiver)
+                    .any(|operator| matches!(node_text(file, operator).trim(), "..<" | "...")))
+            .then(Vec::new),
+            NodeKind::FunctionCallExpr => {
+                let callee = callee_of(file, receiver)?;
+                match syntax.kind(callee) {
+                    NodeKind::DeclReferenceExpr => {
+                        let name = bare(node_text(file, callee).trim());
+                        (matches!(name, "zip" | "stride") && !self.shadowed(name, syntax.nodes[callee].start as usize))
+                            .then(|| vec![Query::Global(name.to_string())])
+                    }
+                    NodeKind::MemberAccessExpr => {
+                        if !member_name(file, callee).is_some_and(|member| EAGER_TRANSFORMS.contains(&member)) {
+                            return None;
+                        }
+                        self.standard_receiver(syntax.children(callee).first()?, depth)
+                    }
+                    _ => None,
+                }
+            }
+            NodeKind::MemberAccessExpr
+                if member_name(file, receiver)
+                    .is_some_and(|member| matches!(member, "indices" | "keys" | "values")) =>
+            {
+                self.standard_receiver(inner?, depth)
+            }
+            _ => match self.source_of(receiver, depth)? {
+                Source::Written(written) => self.standard_type(written),
+                Source::Value(value) if value != receiver => self.standard_receiver(value, depth),
+                Source::Value(_) => None,
+            },
+        }
+    }
+
+    fn standard_type(&self, written: usize) -> Option<Vec<Query>> {
+        let file = self.file;
+        match file.syntax.kind(written) {
+            NodeKind::ArrayType
+            | NodeKind::DictionaryType
+            | NodeKind::OptionalType
+            | NodeKind::ImplicitlyUnwrappedOptionalType => Some(Vec::new()),
+            NodeKind::IdentifierType => {
+                let name = spelled(file, written);
+                (STANDARD_SEQUENCES.contains(&name.as_str())
+                    && !self.shadowed(&name, file.syntax.nodes[written].start as usize))
+                .then(|| vec![Query::Global(name)])
+            }
+            _ => None,
+        }
+    }
+
+    fn started_task(&self, call: usize) -> Option<(usize, Vec<Query>)> {
+        self.task_body(call).or_else(|| self.added_task(call))
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
+    fn task_body(&self, call: usize) -> Option<(usize, Vec<Query>)> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        if syntax.kind(call) != NodeKind::FunctionCallExpr {
+            return None;
+        }
+        let callee = syntax.children(call).first()?;
+        #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
+        if !node_text(file, callee).contains("Task") {
+            return None;
+        }
+        let spelled = spelled(file, callee);
+        let (qualified, rest) = match spelled.strip_prefix("_Concurrency.") {
+            Some(rest) => (true, rest),
+            None => (false, spelled.as_str()),
+        };
+        if !rest.strip_prefix("Task").is_some_and(|start| TASK_STARTS.contains(&start)) {
+            return None;
+        }
+        if !qualified && self.shadowed("Task", syntax.nodes[callee].start as usize) {
+            return None;
+        }
+        let closure = closure_argument(file, call, "operation")?;
+        Some((closure, if qualified { Vec::new() } else { vec![Query::Global("Task".to_string())] }))
+    }
+
+    fn added_task(&self, call: usize) -> Option<(usize, Vec<Query>)> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        if syntax.kind(call) != NodeKind::FunctionCallExpr {
+            return None;
+        }
+        let callee = syntax.children(call).first()?;
+        if !member_name(file, callee).is_some_and(|member| ADD_TASK.contains(&member)) {
+            return None;
+        }
+        let mut base = syntax.children(callee).first()?;
+        while syntax.kind(base) == NodeKind::OptionalChainingExpr {
+            base = syntax.children(base).first()?;
+        }
+        let unless = self.task_group(base)?;
+        Some((closure_argument(file, call, "operation")?, unless))
+    }
+
+    fn task_group(&self, base: usize) -> Option<Vec<Query>> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        if syntax.kind(base) == NodeKind::DeclReferenceExpr
+            && let Some(closure) = binding_closure(file, base)
+        {
+            return self.group_body(closure);
+        }
+        let Source::Written(written) = self.source_of(base, DEPTH)? else { return None };
+        let written = without_specifiers(file, written);
+        let spelled = spelled(file, written);
+        let group = TASK_GROUPS.iter().find(|&&group| group == spelled)?;
+        (!self.shadowed(group, syntax.nodes[written].start as usize)).then(|| vec![Query::Global((*group).to_string())])
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
+    fn group_body(&self, closure: usize) -> Option<Vec<Query>> {
+        let file = self.file;
+        let (call, argument) = call_of_closure(file, closure)?;
+        if !matches!(argument, Argument::Trailing | Argument::Labeled("body")) {
+            return None;
+        }
+        let callee = callee_of(file, call)?;
+        let spelled = spelled(file, callee);
+        match spelled.strip_prefix("_Concurrency.") {
+            Some(rest) => TASK_GROUP_SCOPES.contains(&rest).then(Vec::new),
+            None => (TASK_GROUP_SCOPES.contains(&spelled.as_str())
+                && !self.shadowed(&spelled, file.syntax.nodes[callee].start as usize))
+            .then(|| vec![Query::Global(spelled)]),
+        }
+    }
+
+    fn queue_of(&self, base: usize) -> Option<Vec<Query>> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        match self.source_of(base, DEPTH)? {
+            Source::Written(written) => self.dispatch_type(unwrapped(file, written), "DispatchQueue", &[""]),
+            Source::Value(value) => match syntax.kind(value) {
+                NodeKind::FunctionCallExpr => {
+                    self.dispatch_type(callee_of(file, value)?, "DispatchQueue", &["", ".init", ".global"])
+                }
+                NodeKind::MemberAccessExpr => self.dispatch_type(value, "DispatchQueue", &[".main"]),
+                _ => None,
+            },
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`Dispatch.` qualifies a name with the Dispatch module, and a type's members follow its name after `.`"
+    )]
+    fn dispatch_type(&self, spelling: usize, name: &str, members: &[&str]) -> Option<Vec<Query>> {
+        let file = self.file;
+        let spelled = spelled(file, spelling);
+        let (root, rest) = match spelled.strip_prefix("Dispatch.") {
+            Some(qualified) => ("Dispatch", qualified.strip_prefix(name)?),
+            None => (name, spelled.strip_prefix(name)?),
+        };
+        let offset = file.syntax.nodes[spelling].start as usize;
+        (members.contains(&rest) && !self.shadowed(root, offset)).then(|| vec![Query::Global(root.to_string())])
+    }
+
+    fn shadowed(&self, name: &str, offset: usize) -> bool {
+        let file = self.file;
+        if file.bindings().hides(name, offset) {
+            return true;
+        }
+        let generic_parameters = self.generic_parameters.get_or_init(|| {
+            let syntax = &file.syntax;
+            let mut by_name: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::new();
+            for parameter in syntax.of_kind(NodeKind::GenericParameter) {
+                let Some(declared) = code_slice(file, parameter)
+                    .iter()
+                    .map(|&token| file.code_text(token))
+                    .find(|&text| text != "each")
+                    .map(bare)
+                else {
+                    continue;
+                };
+                if let Some(owner) = syntax.parent(parameter).and_then(|clause| syntax.parent(clause)) {
+                    by_name.entry(declared).or_default().push(node_range(file, owner));
+                }
+            }
+            by_name
+        });
+        generic_parameters
+            .get(name)
+            .is_some_and(|ranges| ranges.iter().any(|&(start, end)| start <= offset && offset < end))
+    }
+
+    fn source_of(&self, expression: usize, depth: usize) -> Option<Source> {
+        let file = self.file;
+        let depth = depth.checked_sub(1)?;
+        let syntax = &file.syntax;
+        match syntax.kind(expression) {
+            NodeKind::DeclReferenceExpr => {
+                let name = bare(node_text(file, expression).trim());
+                let at = syntax.nodes[expression].start as usize;
+                if let Some(parameter) = file.bindings().parameter_of(name, at) {
+                    return parameter_type(file, parameter).map(Source::Written);
+                }
+                self.declared_source(file.bindings().declared_by(name, at)?, depth)
+            }
+            NodeKind::MemberAccessExpr => match self.member_decl(expression, depth) {
+                Some((declared, _)) => self.declared_source(declared, depth),
+                None => Some(Source::Value(expression)),
+            },
+            NodeKind::FunctionCallExpr => {
+                match callee_of(file, expression).and_then(|callee| self.same_file_function(callee)) {
+                    Some(function) => self.return_type(function).map(Source::Written),
+                    None => Some(Source::Value(expression)),
+                }
+            }
+            NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
+                self.source_of(syntax.children(expression).first()?, depth)
+            }
+            _ => Some(Source::Value(expression)),
+        }
+    }
+
+    fn declared_source(&self, declared: usize, depth: usize) -> Option<Source> {
+        let file = self.file;
+        let decl = &file.decls[declared];
+        if !decl.kind.is_property() {
+            return None;
+        }
+        let bound = super::types::Types::bound_named(file, declared, bare(decl.name.as_deref()?))?;
+        match bound.annotation {
+            Some(annotation) => Some(Source::Written(annotation)),
+            None => self.source_of(bound.value?, depth),
+        }
+    }
+
+    fn member_decl(&self, access: usize, depth: usize) -> Option<(usize, Option<usize>)> {
+        let file = self.file;
+        let depth = depth.checked_sub(1)?;
+        let syntax = &file.syntax;
+        if syntax.kind(access) != NodeKind::MemberAccessExpr {
+            return None;
+        }
+        let member = member_name(file, access)?;
+        let base = syntax.children(access).first()?;
+        let at = syntax.nodes[access].start as usize;
+        if syntax.kind(base) == NodeKind::DeclReferenceExpr {
+            match node_text(file, base).trim() {
+                "self" => return self_member(file, at, member).map(|declared| (declared, None)),
+                "Self" => {
+                    return member_of_type(file, enclosing_type(file, at)?, member).map(|declared| (declared, None));
+                }
+                _ => {}
+            }
+        }
+        if let Some(owner) = self.named_type(base, depth) {
+            return member_of_type(file, owner, member).map(|declared| (declared, None));
+        }
+        let owner = self.value_type(base, depth)?;
+        member_of_type(file, owner, member).map(|declared| (declared, Some(base)))
+    }
+
+    fn named_type(&self, expression: usize, depth: usize) -> Option<usize> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let declared = match syntax.kind(expression) {
+            NodeKind::DeclReferenceExpr => file
+                .bindings()
+                .declared_by(bare(node_text(file, expression).trim()), syntax.nodes[expression].start as usize)?,
+            NodeKind::MemberAccessExpr => self.member_decl(expression, depth)?.0,
+            _ => return None,
+        };
+        file.decls[declared].kind.is_type().then_some(declared)
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "a type's initializer is its `init` member")]
+    fn value_type(&self, expression: usize, depth: usize) -> Option<usize> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let (spelling, name) = match self.source_of(expression, depth)? {
+            Source::Written(written) => (written, spelled(file, written)),
+            Source::Value(value) if syntax.kind(value) == NodeKind::FunctionCallExpr => {
+                let callee = callee_of(file, value)?;
+                let name = spelled(file, callee);
+                (callee, name.strip_suffix(".init").map(str::to_string).unwrap_or(name))
+            }
+            Source::Value(_) => return None,
+        };
+        let declared = file.bindings().declared_by(&name, syntax.nodes[spelling].start as usize)?;
+        file.decls[declared].kind.is_type().then_some(declared)
+    }
+
+    fn same_file_function(&self, callee: usize) -> Option<usize> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let declared = match syntax.kind(callee) {
+            NodeKind::DeclReferenceExpr => {
+                let at = syntax.nodes[callee].start as usize;
+                let name = bare(node_text(file, callee).trim());
+                let declared = file.bindings().declared_by(name, at)?;
+                let member_of_enclosing =
+                    || enclosing_type(file, at).and_then(|owner| member_of_type(file, owner, name)) == Some(declared);
+                (file.decls[declared].context != Context::TypeBody || member_of_enclosing()).then_some(declared)?
+            }
+            NodeKind::MemberAccessExpr => self.member_decl(callee, DEPTH)?.0,
+            _ => return None,
+        };
+        let decl = &file.decls[declared];
+        if decl.kind != DeclKind::Func {
+            return None;
+        }
+        let overloads = self.func_overloads.get_or_init(|| {
+            let mut counts: HashMap<Option<&'a str>, usize> = HashMap::new();
+            for other in &file.decls {
+                if other.kind == DeclKind::Func {
+                    *counts.entry(other.name.as_deref()).or_insert(0) += 1;
+                }
+            }
+            counts
+        });
+        (overloads.get(&decl.name.as_deref()).copied() == Some(1)).then_some(declared)
+    }
+
+    fn function_node(&self, function: usize) -> Option<usize> {
+        let file = self.file;
+        let start = file.decl_start(&file.decls[function]);
+        let nodes = self.func_nodes.get_or_init(|| {
+            let mut by_start = HashMap::new();
+            for node in file.syntax.of_kind(NodeKind::Decl(PortKind::Func)) {
+                by_start.entry(file.syntax.nodes[node].start as usize).or_insert(node);
+            }
+            by_start
+        });
+        nodes.get(&start).copied()
+    }
+
+    fn typealias_rhs(&self, node: usize) -> Option<usize> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let name = bare(code_slice(file, node).first().map(|&token| file.code_text(token))?);
+        let declared = file.bindings().declared_by(name, syntax.nodes[node].start as usize)?;
+        if file.decls[declared].kind != DeclKind::Typealias {
+            return None;
+        }
+        let start = file.decl_start(&file.decls[declared]);
+        let nodes = self.typealias_nodes.get_or_init(|| {
+            let mut by_start = HashMap::new();
+            for candidate in syntax.of_kind(NodeKind::Decl(PortKind::Typealias)) {
+                by_start.entry(syntax.nodes[candidate].start as usize).or_insert(candidate);
+            }
+            by_start
+        });
+        let decl_node = *nodes.get(&start)?;
+        syntax.children(decl_node).into_iter().find(|&part| {
+            !matches!(
+                syntax.kind(part),
+                NodeKind::Attribute | NodeKind::GenericParameterClause | NodeKind::GenericWhereClause
+            )
+        })
+    }
+
+    fn signature_part(&self, function: usize, kind: NodeKind) -> Option<usize> {
+        let syntax = &self.file.syntax;
+        let node = self.function_node(function)?;
+        let signature =
+            syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::FunctionSignature)?;
+        syntax.children(signature).into_iter().find(|&part| syntax.kind(part) == kind)
+    }
+
+    fn return_type(&self, function: usize) -> Option<usize> {
+        self.file.syntax.children(self.signature_part(function, NodeKind::ReturnClause)?).last()
+    }
+
+    fn parameter_for(&self, call: usize, target_closure: usize) -> Option<usize> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let function = self.same_file_function(callee_of(file, call)?)?;
+        let clause = self.signature_part(function, NodeKind::ParameterClause)?;
+        let mut params = Vec::new();
+        for node in syntax.children(clause).into_iter().filter(|&part| syntax.kind(part) == NodeKind::Parameter) {
+            let tokens = code_slice(file, node);
+            let mut variadic = false;
+            for &token in tokens {
+                let text = file.code_text(token);
+                if text == "=" {
+                    break;
+                }
+                if text == "repeat" {
+                    return None;
+                }
+                if text == "..." {
+                    variadic = true;
+                }
+            }
+            let label = direct_texts(file, node).next().map(bare).unwrap_or("_");
+            let initializer =
+                syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::InitializerClause);
+            let defaulted = initializer.is_some();
+            let accepts_closure = self.parameter_accepts_trailing_closure(node, initializer);
+            params.push(ParamInfo { node, label, defaulted, variadic, accepts_closure });
+        }
+
+        let mut explicit: Vec<(Option<&str>, bool)> = Vec::new();
+        let mut first_trailing: Option<bool> = None;
+        let mut extra_trailing: Vec<(&str, bool)> = Vec::new();
+        for part in syntax.children(call).into_iter().skip(1) {
+            match syntax.kind(part) {
+                NodeKind::ArgumentList => {
+                    for arg in syntax.children(part) {
+                        if syntax.kind(arg) != NodeKind::LabeledExpr {
+                            continue;
+                        }
+                        let value = syntax.children(arg).last();
+                        let label = match (code_slice(file, arg), value) {
+                            ([label, colon, ..], Some(value))
+                                if file.code_text(*colon) == ":"
+                                    && file.code_token(*colon).end() <= syntax.nodes[value].start as usize =>
+                            {
+                                Some(bare(file.code_text(*label)))
+                            }
+                            _ => None,
+                        };
+                        explicit.push((label, value == Some(target_closure)));
+                    }
+                }
+                NodeKind::ClosureExpr => {
+                    first_trailing = Some(part == target_closure);
+                }
+                NodeKind::TrailingClosure => {
+                    let label = bare(file.code_text(*code_slice(file, part).first()?));
+                    let value = syntax.children(part).last();
+                    extra_trailing.push((label, value == Some(target_closure)));
+                }
+                _ => {}
+            }
+        }
+
+        let Some(first_is_target) = first_trailing else {
+            let (cursor, target) = match_explicit(&params, &explicit)?;
+            return params[cursor..].iter().all(ParamInfo::optional).then_some(target).flatten();
+        };
+
+        if !extra_trailing.is_empty() {
+            // SE-0286: multiple trailing closures use Forward Scan only.
+            let (cursor, mut target) = match_explicit(&params, &explicit)?;
+            let mut first_idx = None;
+            for (idx, param) in params.iter().enumerate().skip(cursor) {
+                match param.accepts_closure {
+                    ClosureAccept::Yes => {
+                        first_idx = Some(idx);
+                        break;
+                    }
+                    ClosureAccept::Maybe => return None,
+                    ClosureAccept::No => {
+                        if !param.optional() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            let first_idx = first_idx?;
+            if first_is_target {
+                target = Some(params[first_idx].node);
+            }
+            let mut extra_cursor = first_idx + 1;
+            for (label, is_target) in extra_trailing {
+                let mut matched = None;
+                for (idx, param) in params.iter().enumerate().skip(extra_cursor) {
+                    if param.label == label {
+                        matched = Some(idx);
+                        break;
+                    }
+                    if !param.optional() {
+                        return None;
+                    }
+                }
+                let idx = matched?;
+                if is_target {
+                    target = Some(params[idx].node);
+                }
+                extra_cursor = idx + 1;
+            }
+            return params[extra_cursor..].iter().all(ParamInfo::optional).then_some(target).flatten();
+        }
+
+        // SE-0286: single trailing closure tries Forward Scan first and falls back to Backward Scan.
+        let mut ambiguous = false;
+        let forward = (|| -> Option<(usize, Option<usize>)> {
+            let (cursor, mut target) = match_explicit(&params, &explicit)?;
+            let mut matched = None;
+            for (idx, param) in params.iter().enumerate().skip(cursor) {
+                match param.accepts_closure {
+                    ClosureAccept::Yes => {
+                        matched = Some(idx);
+                        break;
+                    }
+                    ClosureAccept::Maybe => {
+                        ambiguous = true;
+                        return None;
+                    }
+                    ClosureAccept::No => {
+                        if !param.optional() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            let idx = matched?;
+            if !params[idx + 1..].iter().all(ParamInfo::optional) {
+                return None;
+            }
+            if first_is_target {
+                target = Some(params[idx].node);
+            }
+            Some((idx, target))
+        })();
+        if ambiguous {
+            return None;
+        }
+
+        let backward = (|| -> Option<(usize, Option<usize>)> {
+            for idx in (0..params.len()).rev() {
+                match params[idx].accepts_closure {
+                    ClosureAccept::Maybe => {
+                        ambiguous = true;
+                        return None;
+                    }
+                    ClosureAccept::Yes => {
+                        let remaining: Vec<ParamInfo<'_>> =
+                            params.iter().enumerate().filter(|&(i, _)| i != idx).map(|(_, &param)| param).collect();
+                        if let Some((cursor, mut target)) = match_explicit(&remaining, &explicit)
+                            && remaining[cursor..].iter().all(ParamInfo::optional)
+                        {
+                            if first_is_target {
+                                target = Some(params[idx].node);
+                            }
+                            return Some((idx, target));
+                        }
+                        return None;
+                    }
+                    ClosureAccept::No => {
+                        if !params[idx].optional() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            None
+        })();
+        if ambiguous {
+            return None;
+        }
+
+        match (forward, backward) {
+            (Some((f, target)), Some((b, _))) if f == b => target,
+            (Some((_, target)), None) | (None, Some((_, target))) => target,
+            _ => None,
+        }
+    }
+
+    fn parameter_accepts_trailing_closure(&self, parameter: usize, initializer: Option<usize>) -> ClosureAccept {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let Some(written) = parameter_type(file, parameter) else {
+            return ClosureAccept::No;
+        };
+        if has_autoclosure(file, parameter) || has_autoclosure(file, written) {
+            return ClosureAccept::No;
+        }
+        if self.function_type(written).is_some() {
+            return ClosureAccept::Yes;
+        }
+        if initializer.is_some_and(|clause| {
+            syntax.children(clause).last().is_some_and(|expr| syntax.kind(expr) == NodeKind::ClosureExpr)
+        }) {
+            return ClosureAccept::Maybe;
+        }
+        ClosureAccept::No
+    }
+
+    fn function_type(&self, written: usize) -> Option<FunctionType> {
+        let file = self.file;
+        let syntax = &file.syntax;
+        let mut node = written;
+        let mut escaping = false;
+        let mut alias_depth = 8usize;
+        loop {
+            match syntax.kind(node) {
+                NodeKind::AttributedType => {
+                    let parts = syntax.children(node);
+                    escaping |= parts.iter().any(|part| {
+                        syntax.kind(part) == NodeKind::Attribute && node_text(file, part).trim() == "@escaping"
+                    });
+                    let inner = parts.last()?;
+                    let inner_start = syntax.nodes[inner].start as usize;
+                    escaping |= code_slice(file, node)
+                        .iter()
+                        .take_while(|&&token| file.code_token(token).start() < inner_start)
+                        .any(|&token| file.code_text(token) == "inout");
+                    node = inner;
+                }
+                NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
+                    escaping = true;
+                    node = syntax.children(node).first()?;
+                }
+                NodeKind::IdentifierType | NodeKind::MemberType => {
+                    if let Some(inner) = optional_generic_inner(file, node) {
+                        escaping = true;
+                        node = inner;
+                    } else if syntax.kind(node) == NodeKind::IdentifierType
+                        && let Some(next_depth) = alias_depth.checked_sub(1)
+                        && let Some(rhs) = self.typealias_rhs(node)
+                    {
+                        alias_depth = next_depth;
+                        node = rhs;
+                    } else {
+                        return None;
+                    }
+                }
+                NodeKind::TupleType if syntax.children(node).len() == 1 => {
+                    let element = syntax.children(node).first()?;
+                    node = syntax.children(element).last()?;
+                }
+                NodeKind::FunctionType => {
+                    let asynchronous =
+                        direct_texts(file, node).take_while(|&text| text != "->").any(|text| text == "async");
+                    return Some(FunctionType { escaping, asynchronous });
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureAccept {
+    Yes,
+    Maybe,
+    No,
+}
+
+#[derive(Clone, Copy)]
+struct ParamInfo<'a> {
+    node: usize,
+    label: &'a str,
+    defaulted: bool,
+    variadic: bool,
+    accepts_closure: ClosureAccept,
+}
+
+impl ParamInfo<'_> {
+    fn optional(&self) -> bool {
+        self.defaulted || self.variadic
+    }
+}
+
+fn match_explicit(params: &[ParamInfo<'_>], explicit: &[(Option<&str>, bool)]) -> Option<(usize, Option<usize>)> {
+    let mut cursor = 0usize;
+    let mut active_variadic = None::<usize>;
+    let mut target = None::<usize>;
+    for &(arg_label, is_target) in explicit {
+        if let Some(label) = arg_label {
+            active_variadic = None;
+            let mut matched = None;
+            for (idx, param) in params.iter().enumerate().skip(cursor) {
+                if param.label == label {
+                    matched = Some(idx);
+                    break;
+                }
+                if !param.optional() {
+                    return None;
+                }
+            }
+            let idx = matched?;
+            if is_target {
+                target = Some(params[idx].node);
+            }
+            if params[idx].variadic {
+                active_variadic = Some(idx);
+            }
+            cursor = idx + 1;
+        } else {
+            if let Some(variadic_idx) = active_variadic {
+                if is_target {
+                    target = Some(params[variadic_idx].node);
+                }
+                continue;
+            }
+            let mut matched = None;
+            for (idx, param) in params.iter().enumerate().skip(cursor) {
+                if param.label == "_" {
+                    matched = Some(idx);
+                    break;
+                }
+                if !param.optional() {
+                    return None;
+                }
+            }
+            let idx = matched?;
+            if is_target {
+                target = Some(params[idx].node);
+            }
+            if params[idx].variadic {
+                active_variadic = Some(idx);
+            }
+            cursor = idx + 1;
+        }
+    }
+    Some((cursor, target))
+}
+
+fn has_autoclosure(file: &SourceFile, node: usize) -> bool {
+    let syntax = &file.syntax;
+    syntax
+        .children(node)
+        .into_iter()
+        .any(|part| syntax.kind(part) == NodeKind::Attribute && node_text(file, part).trim() == "@autoclosure")
+}
+
+fn optional_generic_inner(file: &SourceFile, node: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let clause =
+        syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::GenericArgumentClause)?;
+    let clause_start = syntax.nodes[clause].start as usize;
+    let head: Vec<&str> = code_slice(file, node)
+        .iter()
+        .take_while(|&&token| file.code_token(token).start() < clause_start)
+        .map(|&token| bare(file.code_text(token)))
+        .collect();
+    if !matches!(head.as_slice(), ["Optional"] | ["Swift", ".", "Optional"]) {
+        return None;
+    }
+    let args = syntax.children(clause);
+    (args.len() == 1).then(|| args.first()).flatten()
 }
 
 fn scope_of(file: &SourceFile, node: usize) -> Option<usize> {
@@ -1011,166 +2419,15 @@ fn direct_texts(file: &SourceFile, node: usize) -> impl Iterator<Item = &str> {
         .map(|&token| file.code_text(token))
 }
 
-fn async_closure(file: &SourceFile, closure: usize) -> Option<Vec<Query>> {
-    let syntax = &file.syntax;
-    let signature = syntax.children(closure).into_iter().find(|&part| syntax.kind(part) == NodeKind::ClosureSignature);
-    if signature.is_some_and(|signature| effects_async(file, signature)) {
-        return Some(Vec::new());
-    }
-    if let Some((call, argument)) = call_of_closure(file, closure) {
-        if let Some((body, unless)) = started_task(file, call)
-            && body == closure
-        {
-            return Some(unless);
-        }
-        if let Some(unless) = group_body(file, closure).or_else(|| cancellation_operation(file, call, &argument)) {
-            return Some(unless);
-        }
-        let parameter = parameter_for(file, call, &argument).and_then(|parameter| parameter_type(file, parameter));
-        if parameter.and_then(|written| function_type(file, written)).is_some_and(|function| function.asynchronous) {
-            return Some(Vec::new());
-        }
-    }
-    annotated_async(file, closure).then(Vec::new)
-}
-
 fn effects_async(file: &SourceFile, signature: usize) -> bool {
     direct_texts(file, signature).take_while(|&text| !matches!(text, "->" | "in")).any(|text| text == "async")
-}
-
-fn annotated_async(file: &SourceFile, closure: usize) -> bool {
-    let syntax = &file.syntax;
-    let Some(initializer) = syntax.parent(closure).filter(|&node| syntax.kind(node) == NodeKind::InitializerClause)
-    else {
-        return false;
-    };
-    let annotation = syntax
-        .parent(initializer)
-        .filter(|&node| syntax.kind(node) == NodeKind::PatternBinding)
-        .and_then(|binding| {
-            syntax.children(binding).into_iter().find(|&part| syntax.kind(part) == NodeKind::TypeAnnotation)
-        })
-        .and_then(|annotation| syntax.children(annotation).first());
-    annotation.and_then(|written| function_type(file, written)).is_some_and(|function| function.asynchronous)
-}
-
-fn cancellation_operation(file: &SourceFile, call: usize, argument: &Argument<'_>) -> Option<Vec<Query>> {
-    let operation = match argument {
-        Argument::Labeled(label) => *label == "operation",
-        Argument::Trailing => !labeled_argument(file, call, "operation"),
-        _ => false,
-    };
-    if operation { named_function(file, call, "withTaskCancellationHandler") } else { None }
-}
-
-#[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
-fn named_function(file: &SourceFile, call: usize, name: &str) -> Option<Vec<Query>> {
-    let callee = callee_of(file, call)?;
-    let spelled = spelled(file, callee);
-    match spelled.strip_prefix("_Concurrency.") {
-        Some(rest) => (rest == name).then(Vec::new),
-        None => (spelled == name && !shadowed(file, name, file.syntax.nodes[callee].start as usize))
-            .then(|| vec![Query::Global(name.to_string())]),
-    }
-}
-
-fn runs_inline(file: &SourceFile, closure: usize) -> Option<Vec<Query>> {
-    let syntax = &file.syntax;
-    let (call, argument) = call_of_closure(file, closure)?;
-    if matches!(argument, Argument::Invoked) {
-        return Some(Vec::new());
-    }
-    let callee = callee_of(file, call)?;
-    let receiver = syntax.children(callee).first();
-    if syntax.kind(callee) == NodeKind::MemberAccessExpr
-        && member_name(file, callee).is_some_and(|member| INLINE_METHODS.contains(&member))
-        && let Some(unless) = receiver.and_then(|receiver| standard_receiver(file, receiver, DEPTH))
-    {
-        return Some(unless);
-    }
-    if syntax.kind(callee) == NodeKind::DeclReferenceExpr {
-        let name = bare(node_text(file, callee).trim());
-        if INLINE_FUNCTIONS.contains(&name) && !shadowed(file, name, syntax.nodes[callee].start as usize) {
-            return Some(vec![Query::Global(name.to_string())]);
-        }
-    }
-    parameter_for(file, call, &argument)
-        .and_then(|parameter| parameter_type(file, parameter))
-        .and_then(|written| function_type(file, written))
-        .is_some_and(|function| !function.escaping)
-        .then(Vec::new)
-}
-
-fn standard_receiver(file: &SourceFile, receiver: usize, depth: usize) -> Option<Vec<Query>> {
-    let depth = depth.checked_sub(1)?;
-    let syntax = &file.syntax;
-    let inner = syntax.children(receiver).first();
-    match syntax.kind(receiver) {
-        NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
-            let inner = inner?;
-            match source_of(file, inner, depth)? {
-                Source::Written(written) => standard_type(file, unwrapped(file, written)),
-                Source::Value(value) if value != inner => standard_receiver(file, value, depth),
-                Source::Value(_) => None,
-            }
-        }
-        NodeKind::CollectionExpr | NodeKind::StringLiteralExpr => Some(Vec::new()),
-        NodeKind::TupleExpr => (syntax.children(receiver).len() == 1
-            && syntax
-                .of_kind_within(NodeKind::BinaryOperatorExpr, receiver)
-                .any(|operator| matches!(node_text(file, operator).trim(), "..<" | "...")))
-        .then(Vec::new),
-        NodeKind::FunctionCallExpr => {
-            let callee = callee_of(file, receiver)?;
-            match syntax.kind(callee) {
-                NodeKind::DeclReferenceExpr => {
-                    let name = bare(node_text(file, callee).trim());
-                    (matches!(name, "zip" | "stride") && !shadowed(file, name, syntax.nodes[callee].start as usize))
-                        .then(|| vec![Query::Global(name.to_string())])
-                }
-                NodeKind::MemberAccessExpr => {
-                    if !member_name(file, callee).is_some_and(|member| EAGER_TRANSFORMS.contains(&member)) {
-                        return None;
-                    }
-                    standard_receiver(file, syntax.children(callee).first()?, depth)
-                }
-                _ => None,
-            }
-        }
-        NodeKind::MemberAccessExpr
-            if member_name(file, receiver).is_some_and(|member| matches!(member, "indices" | "keys" | "values")) =>
-        {
-            standard_receiver(file, inner?, depth)
-        }
-        _ => match source_of(file, receiver, depth)? {
-            Source::Written(written) => standard_type(file, written),
-            Source::Value(value) if value != receiver => standard_receiver(file, value, depth),
-            Source::Value(_) => None,
-        },
-    }
-}
-
-fn standard_type(file: &SourceFile, written: usize) -> Option<Vec<Query>> {
-    match file.syntax.kind(written) {
-        NodeKind::ArrayType
-        | NodeKind::DictionaryType
-        | NodeKind::OptionalType
-        | NodeKind::ImplicitlyUnwrappedOptionalType => Some(Vec::new()),
-        NodeKind::IdentifierType => {
-            let name = spelled(file, written);
-            (STANDARD_SEQUENCES.contains(&name.as_str())
-                && !shadowed(file, &name, file.syntax.nodes[written].start as usize))
-            .then(|| vec![Query::Global(name)])
-        }
-        _ => None,
-    }
 }
 
 enum Argument<'a> {
     Invoked,
     Trailing,
     Labeled(&'a str),
-    Positional(usize),
+    Positional,
 }
 
 fn call_of_closure(file: &SourceFile, closure: usize) -> Option<(usize, Argument<'_>)> {
@@ -1191,7 +2448,7 @@ fn call_of_closure(file: &SourceFile, closure: usize) -> Option<(usize, Argument
                 {
                     Argument::Labeled(bare(file.code_text(*label)))
                 }
-                _ => Argument::Positional(syntax.children(list).into_iter().position(|item| item == parent)?),
+                _ => Argument::Positional,
             };
             Some((call, argument))
         }
@@ -1240,67 +2497,6 @@ fn callee_of(file: &SourceFile, call: usize) -> Option<usize> {
     Some(callee)
 }
 
-fn started_task(file: &SourceFile, call: usize) -> Option<(usize, Vec<Query>)> {
-    task_body(file, call).or_else(|| added_task(file, call))
-}
-
-#[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
-fn task_body(file: &SourceFile, call: usize) -> Option<(usize, Vec<Query>)> {
-    let syntax = &file.syntax;
-    if syntax.kind(call) != NodeKind::FunctionCallExpr {
-        return None;
-    }
-    let callee = syntax.children(call).first()?;
-    #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
-    if !node_text(file, callee).contains("Task") {
-        return None;
-    }
-    let spelled = spelled(file, callee);
-    let (qualified, rest) = match spelled.strip_prefix("_Concurrency.") {
-        Some(rest) => (true, rest),
-        None => (false, spelled.as_str()),
-    };
-    if !rest.strip_prefix("Task").is_some_and(|start| TASK_STARTS.contains(&start)) {
-        return None;
-    }
-    if !qualified && shadowed(file, "Task", syntax.nodes[callee].start as usize) {
-        return None;
-    }
-    let closure = closure_argument(file, call, "operation")?;
-    Some((closure, if qualified { Vec::new() } else { vec![Query::Global("Task".to_string())] }))
-}
-
-fn added_task(file: &SourceFile, call: usize) -> Option<(usize, Vec<Query>)> {
-    let syntax = &file.syntax;
-    if syntax.kind(call) != NodeKind::FunctionCallExpr {
-        return None;
-    }
-    let callee = syntax.children(call).first()?;
-    if !member_name(file, callee).is_some_and(|member| ADD_TASK.contains(&member)) {
-        return None;
-    }
-    let mut base = syntax.children(callee).first()?;
-    while syntax.kind(base) == NodeKind::OptionalChainingExpr {
-        base = syntax.children(base).first()?;
-    }
-    let unless = task_group(file, base)?;
-    Some((closure_argument(file, call, "operation")?, unless))
-}
-
-fn task_group(file: &SourceFile, base: usize) -> Option<Vec<Query>> {
-    let syntax = &file.syntax;
-    if syntax.kind(base) == NodeKind::DeclReferenceExpr
-        && let Some(closure) = binding_closure(file, base)
-    {
-        return group_body(file, closure);
-    }
-    let Source::Written(written) = source_of(file, base, DEPTH)? else { return None };
-    let written = without_specifiers(file, written);
-    let spelled = spelled(file, written);
-    let group = TASK_GROUPS.iter().find(|&&group| group == spelled)?;
-    (!shadowed(file, group, syntax.nodes[written].start as usize)).then(|| vec![Query::Global((*group).to_string())])
-}
-
 fn binding_closure(file: &SourceFile, reference: usize) -> Option<usize> {
     let syntax = &file.syntax;
     let text = node_text(file, reference).trim();
@@ -1310,64 +2506,6 @@ fn binding_closure(file: &SourceFile, reference: usize) -> Option<usize> {
     }
     let span = file.bindings().innermost_span(bare(text), syntax.nodes[reference].start as usize)?;
     closures.find(|&closure| node_range(file, closure) == span)
-}
-
-#[expect(clippy::disallowed_methods, reason = "`_Concurrency.` qualifies a name with Swift's concurrency module")]
-fn group_body(file: &SourceFile, closure: usize) -> Option<Vec<Query>> {
-    let (call, argument) = call_of_closure(file, closure)?;
-    if !matches!(argument, Argument::Trailing | Argument::Labeled("body")) {
-        return None;
-    }
-    let callee = callee_of(file, call)?;
-    let spelled = spelled(file, callee);
-    match spelled.strip_prefix("_Concurrency.") {
-        Some(rest) => TASK_GROUP_SCOPES.contains(&rest).then(Vec::new),
-        None => (TASK_GROUP_SCOPES.contains(&spelled.as_str())
-            && !shadowed(file, &spelled, file.syntax.nodes[callee].start as usize))
-        .then(|| vec![Query::Global(spelled)]),
-    }
-}
-
-fn queue_of(file: &SourceFile, base: usize) -> Option<Vec<Query>> {
-    let syntax = &file.syntax;
-    match source_of(file, base, DEPTH)? {
-        Source::Written(written) => dispatch_type(file, unwrapped(file, written), "DispatchQueue", &[""]),
-        Source::Value(value) => match syntax.kind(value) {
-            NodeKind::FunctionCallExpr => {
-                dispatch_type(file, callee_of(file, value)?, "DispatchQueue", &["", ".init", ".global"])
-            }
-            NodeKind::MemberAccessExpr => dispatch_type(file, value, "DispatchQueue", &[".main"]),
-            _ => None,
-        },
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "`Dispatch.` qualifies a name with the Dispatch module, and a type's members follow its name after `.`"
-)]
-fn dispatch_type(file: &SourceFile, spelling: usize, name: &str, members: &[&str]) -> Option<Vec<Query>> {
-    let spelled = spelled(file, spelling);
-    let (root, rest) = match spelled.strip_prefix("Dispatch.") {
-        Some(qualified) => ("Dispatch", qualified.strip_prefix(name)?),
-        None => (name, spelled.strip_prefix(name)?),
-    };
-    let offset = file.syntax.nodes[spelling].start as usize;
-    (members.contains(&rest) && !shadowed(file, root, offset)).then(|| vec![Query::Global(root.to_string())])
-}
-
-fn shadowed(file: &SourceFile, name: &str, offset: usize) -> bool {
-    let syntax = &file.syntax;
-    file.bindings().hides(name, offset)
-        || syntax.of_kind(NodeKind::GenericParameter).any(|parameter| {
-            let declared =
-                code_slice(file, parameter).iter().map(|&token| file.code_text(token)).find(|&text| text != "each");
-            declared.is_some_and(|declared| bare(declared) == name)
-                && syntax.parent(parameter).and_then(|clause| syntax.parent(clause)).is_some_and(|owner| {
-                    let (start, end) = node_range(file, owner);
-                    start <= offset && offset < end
-                })
-        })
 }
 
 fn spelled(file: &SourceFile, node: usize) -> String {
@@ -1404,155 +2542,6 @@ enum Source {
     Value(usize),
 }
 
-fn source_of(file: &SourceFile, expression: usize, depth: usize) -> Option<Source> {
-    let depth = depth.checked_sub(1)?;
-    let syntax = &file.syntax;
-    match syntax.kind(expression) {
-        NodeKind::DeclReferenceExpr => {
-            let name = bare(node_text(file, expression).trim());
-            let at = syntax.nodes[expression].start as usize;
-            if let Some(parameter) = file.bindings().parameter_of(name, at) {
-                return parameter_type(file, parameter).map(Source::Written);
-            }
-            declared_source(file, file.bindings().declared_by(name, at)?, depth)
-        }
-        NodeKind::MemberAccessExpr => match member_decl(file, expression, depth) {
-            Some((declared, _)) => declared_source(file, declared, depth),
-            None => Some(Source::Value(expression)),
-        },
-        NodeKind::FunctionCallExpr => {
-            match callee_of(file, expression).and_then(|callee| same_file_function(file, callee)) {
-                Some(function) => return_type(file, function).map(Source::Written),
-                None => Some(Source::Value(expression)),
-            }
-        }
-        NodeKind::OptionalChainingExpr | NodeKind::ForceUnwrapExpr => {
-            source_of(file, syntax.children(expression).first()?, depth)
-        }
-        _ => Some(Source::Value(expression)),
-    }
-}
-
-fn declared_source(file: &SourceFile, declared: usize, depth: usize) -> Option<Source> {
-    let decl = &file.decls[declared];
-    if !decl.kind.is_property() {
-        return None;
-    }
-    let bound = super::types::Types::bound_named(file, declared, bare(decl.name.as_deref()?))?;
-    match bound.annotation {
-        Some(annotation) => Some(Source::Written(annotation)),
-        None => source_of(file, bound.value?, depth),
-    }
-}
-
-fn member_decl(file: &SourceFile, access: usize, depth: usize) -> Option<(usize, Option<usize>)> {
-    let depth = depth.checked_sub(1)?;
-    let syntax = &file.syntax;
-    if syntax.kind(access) != NodeKind::MemberAccessExpr {
-        return None;
-    }
-    let member = member_name(file, access)?;
-    let base = syntax.children(access).first()?;
-    let at = syntax.nodes[access].start as usize;
-    if syntax.kind(base) == NodeKind::DeclReferenceExpr {
-        match node_text(file, base).trim() {
-            "self" => return self_member(file, at, member).map(|declared| (declared, None)),
-            "Self" => return member_of_type(file, enclosing_type(file, at)?, member).map(|declared| (declared, None)),
-            _ => {}
-        }
-    }
-    if let Some(owner) = named_type(file, base, depth) {
-        return member_of_type(file, owner, member).map(|declared| (declared, None));
-    }
-    let owner = value_type(file, base, depth)?;
-    member_of_type(file, owner, member).map(|declared| (declared, Some(base)))
-}
-
-fn named_type(file: &SourceFile, expression: usize, depth: usize) -> Option<usize> {
-    let syntax = &file.syntax;
-    let declared = match syntax.kind(expression) {
-        NodeKind::DeclReferenceExpr => file
-            .bindings()
-            .declared_by(bare(node_text(file, expression).trim()), syntax.nodes[expression].start as usize)?,
-        NodeKind::MemberAccessExpr => member_decl(file, expression, depth)?.0,
-        _ => return None,
-    };
-    file.decls[declared].kind.is_type().then_some(declared)
-}
-
-#[expect(clippy::disallowed_methods, reason = "a type's initializer is its `init` member")]
-fn value_type(file: &SourceFile, expression: usize, depth: usize) -> Option<usize> {
-    let syntax = &file.syntax;
-    let (spelling, name) = match source_of(file, expression, depth)? {
-        Source::Written(written) => (written, spelled(file, written)),
-        Source::Value(value) if syntax.kind(value) == NodeKind::FunctionCallExpr => {
-            let callee = callee_of(file, value)?;
-            let name = spelled(file, callee);
-            (callee, name.strip_suffix(".init").map(str::to_string).unwrap_or(name))
-        }
-        Source::Value(_) => return None,
-    };
-    let declared = file.bindings().declared_by(&name, syntax.nodes[spelling].start as usize)?;
-    file.decls[declared].kind.is_type().then_some(declared)
-}
-
-fn same_file_function(file: &SourceFile, callee: usize) -> Option<usize> {
-    let syntax = &file.syntax;
-    let declared = match syntax.kind(callee) {
-        NodeKind::DeclReferenceExpr => {
-            let at = syntax.nodes[callee].start as usize;
-            let name = bare(node_text(file, callee).trim());
-            let declared = file.bindings().declared_by(name, at)?;
-            let member_of_enclosing =
-                || enclosing_type(file, at).and_then(|owner| member_of_type(file, owner, name)) == Some(declared);
-            (file.decls[declared].context != Context::TypeBody || member_of_enclosing()).then_some(declared)?
-        }
-        NodeKind::MemberAccessExpr => member_decl(file, callee, DEPTH)?.0,
-        _ => return None,
-    };
-    let decl = &file.decls[declared];
-    let overloads = file.decls.iter().filter(|other| other.kind == DeclKind::Func && other.name == decl.name).count();
-    (decl.kind == DeclKind::Func && overloads == 1).then_some(declared)
-}
-
-fn function_node(file: &SourceFile, function: usize) -> Option<usize> {
-    let start = file.decl_start(&file.decls[function]);
-    file.syntax.of_kind(NodeKind::Decl(PortKind::Func)).find(|&node| file.syntax.nodes[node].start as usize == start)
-}
-
-fn signature_part(file: &SourceFile, function: usize, kind: NodeKind) -> Option<usize> {
-    let syntax = &file.syntax;
-    let node = function_node(file, function)?;
-    let signature = syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::FunctionSignature)?;
-    syntax.children(signature).into_iter().find(|&part| syntax.kind(part) == kind)
-}
-
-fn return_type(file: &SourceFile, function: usize) -> Option<usize> {
-    file.syntax.children(signature_part(file, function, NodeKind::ReturnClause)?).last()
-}
-
-fn parameter_for(file: &SourceFile, call: usize, argument: &Argument<'_>) -> Option<usize> {
-    let syntax = &file.syntax;
-    let function = same_file_function(file, callee_of(file, call)?)?;
-    let clause = signature_part(file, function, NodeKind::ParameterClause)?;
-    let parameters: Vec<usize> =
-        syntax.children(clause).into_iter().filter(|&part| syntax.kind(part) == NodeKind::Parameter).collect();
-    match argument {
-        Argument::Trailing => {
-            let more = syntax.children(call).into_iter().any(|part| syntax.kind(part) == NodeKind::TrailingClosure);
-            (!more).then(|| parameters.last().copied()).flatten()
-        }
-        Argument::Labeled(label) => {
-            parameters.into_iter().find(|&parameter| direct_texts(file, parameter).next() == Some(*label))
-        }
-        Argument::Positional(index) => {
-            let list = syntax.children(call).into_iter().find(|&part| syntax.kind(part) == NodeKind::ArgumentList)?;
-            (syntax.children(list).len() == parameters.len()).then(|| parameters.get(*index).copied()).flatten()
-        }
-        Argument::Invoked => None,
-    }
-}
-
 fn parameter_type(file: &SourceFile, parameter: usize) -> Option<usize> {
     let syntax = &file.syntax;
     syntax
@@ -1564,38 +2553,6 @@ fn parameter_type(file: &SourceFile, parameter: usize) -> Option<usize> {
 struct FunctionType {
     escaping: bool,
     asynchronous: bool,
-}
-
-fn function_type(file: &SourceFile, written: usize) -> Option<FunctionType> {
-    let syntax = &file.syntax;
-    let mut node = written;
-    let mut escaping = false;
-    loop {
-        match syntax.kind(node) {
-            NodeKind::AttributedType => {
-                let parts = syntax.children(node);
-                escaping |= parts.iter().any(|part| {
-                    syntax.kind(part) == NodeKind::Attribute
-                        && matches!(node_text(file, part).trim(), "@escaping" | "@Sendable")
-                });
-                node = parts.last()?;
-            }
-            NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
-                escaping = true;
-                node = syntax.children(node).first()?;
-            }
-            NodeKind::TupleType if syntax.children(node).len() == 1 => {
-                let element = syntax.children(node).first()?;
-                node = syntax.children(element).last()?;
-            }
-            NodeKind::FunctionType => {
-                let asynchronous =
-                    direct_texts(file, node).take_while(|&text| text != "->").any(|text| text == "async");
-                return Some(FunctionType { escaping, asynchronous });
-            }
-            _ => return None,
-        }
-    }
 }
 
 fn without_specifiers(file: &SourceFile, written: usize) -> usize {
@@ -2343,8 +3300,8 @@ mod tests {
         let declaration = "func run(_ body: @Sendable () -> Void) {}\n";
         let together = format!("{source}{declaration}");
 
-        assert_eq!(sync_in(&[source, declaration]), Found::new());
-        assert_eq!(sync_in(&[&together]), Found::new());
+        assert_eq!(sync_in(&[source, declaration]), [sync_at(source, "q.sync { work() }")]);
+        assert_eq!(sync_in(&[&together]), [sync_at(&together, "q.sync { work() }")]);
     }
 
     #[test]
@@ -2386,7 +3343,7 @@ mod tests {
                 &main_option(true),
                 "func read(_ queue: DispatchQueue) {\n  DispatchQueue.main.asyncAndWait { work() }\n}\n"
             ),
-            0
+            1
         );
     }
 
@@ -3101,7 +4058,7 @@ mod tests {
         assert_eq!(sync_in(&[RUN_IN_ASYNC, plain]), [sync_at(RUN_IN_ASYNC, "q.sync { work() }")]);
         assert_eq!(sync_in(&[RUN_IN_SYNC, plain]), Found::new());
         assert_eq!(sync_in(&[RUN_IN_ASYNC, escaping]), Found::new());
-        assert_eq!(sync_in(&[RUN_IN_ASYNC, sendable]), Found::new());
+        assert_eq!(sync_in(&[RUN_IN_ASYNC, sendable]), [sync_at(RUN_IN_ASYNC, "q.sync { work() }")]);
         assert_eq!(sync_in(&[RUN_IN_ASYNC, optional]), Found::new());
         assert_eq!(sync_in(&[RUN_IN_SYNC, asynchronous]), [sync_at(RUN_IN_SYNC, "q.sync { work() }")]);
         assert_eq!(sync_in(&[RUN_IN_ASYNC, asynchronous]), [sync_at(RUN_IN_ASYNC, "q.sync { work() }")]);
@@ -3240,5 +4197,510 @@ mod tests {
         assert_eq!(sync_in(&[conforming, protocol]), [sync_at(conforming, "queue.sync {}")]);
         assert_eq!(sync_in(&[child, escaping]), Found::new());
         assert_eq!(sync_in(&[child, unrelated]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithDeeplyNestedAutoreleasepool_FinishesQuicklyWithoutOverflow() {
+        let depth = 24;
+        let mut source = String::from("func f(_ q: DispatchQueue) async {\n");
+        for _ in 0..depth {
+            source.push_str("  autoreleasepool {\n");
+        }
+        source.push_str("    q.sync { work() }\n");
+        for _ in 0..depth {
+            source.push_str("  }\n");
+        }
+        source.push_str("}\n");
+        let shadowed = "func autoreleasepool(_ body: @escaping () -> Void) {}\n";
+
+        let started = std::time::Instant::now();
+        assert_eq!(sync_in(&[&source]), [sync_at(&source, "q.sync { work() }")]);
+        assert_eq!(sync_in(&[&source, shadowed]), Found::new());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithDeeplyNestedArrayForEach_FinishesQuicklyWithoutOverflow() {
+        let depth = 24;
+        let mut source = String::from("func f(_ q: DispatchQueue, _ items: Array<Int>) async {\n");
+        for _ in 0..depth {
+            source.push_str("  items.forEach { _ in\n");
+        }
+        source.push_str("    q.sync { work() }\n");
+        for _ in 0..depth {
+            source.push_str("  }\n");
+        }
+        source.push_str("}\n");
+        let shadowed = "struct Array<T> {\n  func forEach(_ body: @escaping (T) -> Void) {}\n}\n";
+
+        let started = std::time::Instant::now();
+        assert_eq!(sync_in(&[&source]), [sync_at(&source, "q.sync { work() }")]);
+        assert_eq!(sync_in(&[&source, shadowed]), Found::new());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn noSemaphoreAsyncBridge_WithDeeplyNestedAutoreleasepool_FinishesQuicklyWithoutOverflow() {
+        let depth = 24;
+        let mut source =
+            String::from("func f() {\n  let done = DispatchSemaphore(value: 0)\n  Task {\n    done.signal()\n  }\n");
+        for _ in 0..depth {
+            source.push_str("  autoreleasepool {\n");
+        }
+        source.push_str("    done.wait()\n");
+        for _ in 0..depth {
+            source.push_str("  }\n");
+        }
+        source.push_str("}\n");
+        let shadowed = "func autoreleasepool(_ body: @escaping () -> Void) {}\n";
+
+        let started = std::time::Instant::now();
+        assert_eq!(bridge_in(&[&source]), [bridge_at(&source, "done", "done.wait()")]);
+        assert_eq!(bridge_in(&[&source, shadowed]), Found::new());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithDeeplyNestedDistinctInlineCalls_FinishesQuicklyWithoutOverflow() {
+        use std::fmt::Write as _;
+        let depth = 30;
+        let mut helpers = String::new();
+        let mut source = String::from("func f(_ q: DispatchQueue, _ items: Array<Int>, _ x: Int) async {\n");
+        for i in 0..depth {
+            let _ = writeln!(helpers, "func wrap{i}(_ body: () -> Void) {{ body() }}");
+            match i % 3 {
+                0 => source.push_str("  autoreleasepool {\n"),
+                1 => source.push_str("  withExtendedLifetime(x) {\n"),
+                _ => {
+                    let _ = writeln!(source, "  wrap{i} {{");
+                }
+            }
+        }
+        source.push_str("    q.sync { work() }\n");
+        for _ in 0..depth {
+            source.push_str("  }\n");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        assert_eq!(sync_in(&[&source, &helpers]), [sync_at(&source, "q.sync { work() }")]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithSendableClosureParameterVariants_MatchesSwiftSemantics() {
+        let inline_decls = [
+            "func run(_ body: @Sendable () -> Void) {}\n",
+            "func run(_ body: ((@Sendable () -> Void))) {}\n",
+            "typealias Action = @Sendable () -> Void\nfunc run(_ body: Action) {}\n",
+        ];
+        for decl in inline_decls {
+            let together_async = format!("{RUN_IN_ASYNC}{decl}");
+            let together_sync = format!("{RUN_IN_SYNC}{decl}");
+            assert_eq!(sync_in(&[RUN_IN_ASYNC, decl]), [sync_at(RUN_IN_ASYNC, "q.sync { work() }")], "cross: {decl}");
+            assert_eq!(sync_in(&[&together_async]), [sync_at(&together_async, "q.sync { work() }")], "same: {decl}");
+            assert_eq!(sync_in(&[RUN_IN_SYNC, decl]), Found::new(), "cross sync: {decl}");
+            assert_eq!(sync_in(&[&together_sync]), Found::new(), "same sync: {decl}");
+        }
+
+        let escaping_decls = [
+            "func run(_ body: @escaping @Sendable () -> Void) {}\n",
+            "func run(_ body: @Sendable @escaping () -> Void) {}\n",
+            "func run(_ body: (@Sendable () -> Void)?) {}\n",
+            "func run(_ body: (@Sendable () -> Void)!) {}\n",
+            "func run(_ body: Optional<@Sendable () -> Void>) {}\n",
+            "func run(_ body: Swift.Optional<@Sendable () -> Void>) {}\n",
+            "typealias Action = @Sendable () -> Void\nfunc run(_ body: @escaping Action) {}\n",
+            "typealias OptAction = (@Sendable () -> Void)?\nfunc run(_ body: OptAction) {}\n",
+            "typealias Loop = Loop\nfunc run(_ body: Loop) {}\n",
+        ];
+        for decl in escaping_decls {
+            let together = format!("{RUN_IN_ASYNC}{decl}");
+            assert_eq!(sync_in(&[RUN_IN_ASYNC, decl]), Found::new(), "cross: {decl}");
+            assert_eq!(sync_in(&[&together]), Found::new(), "same: {decl}");
+        }
+
+        let async_decls = [
+            "func run(_ body: @Sendable () async -> Void) async {}\n",
+            "func run(_ body: @escaping @Sendable () async -> Void) {}\n",
+            "func run(_ body: (@Sendable () async -> Void)?) {}\n",
+            "func run(_ body: Optional<@Sendable () async -> Void>) {}\n",
+            "typealias AsyncAction = @Sendable () async -> Void\nfunc run(_ body: AsyncAction) async {}\n",
+        ];
+        for decl in async_decls {
+            let together_sync = format!("{RUN_IN_SYNC}{decl}");
+            let together_async = format!("{RUN_IN_ASYNC}{decl}");
+            assert_eq!(
+                sync_in(&[RUN_IN_SYNC, decl]),
+                [sync_at(RUN_IN_SYNC, "q.sync { work() }")],
+                "cross sync: {decl}"
+            );
+            assert_eq!(sync_in(&[&together_sync]), [sync_at(&together_sync, "q.sync { work() }")], "same sync: {decl}");
+            assert_eq!(
+                sync_in(&[RUN_IN_ASYNC, decl]),
+                [sync_at(RUN_IN_ASYNC, "q.sync { work() }")],
+                "cross async: {decl}"
+            );
+            assert_eq!(
+                sync_in(&[&together_async]),
+                [sync_at(&together_async, "q.sync { work() }")],
+                "same async: {decl}"
+            );
+        }
+    }
+
+    #[test]
+    fn noSemaphoreAsyncBridge_WithSendableClosureParameters_MatchesSwiftSemantics() {
+        let across = "func f() {\n  let done = DispatchSemaphore(value: 0)\n  Task {\n    done.signal()\n  }\n  run {\n    done.wait()\n  }\n}\n";
+        let sendable = "func run(_ body: @Sendable () -> Void) {}\n";
+        let escaping = "func run(_ body: @escaping @Sendable () -> Void) {}\n";
+        let optional = "func run(_ body: (@Sendable () -> Void)?) {}\n";
+
+        let together_sendable = format!("{across}{sendable}");
+        let together_escaping = format!("{across}{escaping}");
+        let together_optional = format!("{across}{optional}");
+
+        assert_eq!(bridge_in(&[across, sendable]), [bridge_at(across, "done", "done.wait()")]);
+        assert_eq!(bridge_in(&[&together_sendable]), [bridge_at(&together_sendable, "done", "done.wait()")]);
+        assert_eq!(bridge_in(&[across, escaping]), Found::new());
+        assert_eq!(bridge_in(&[&together_escaping]), Found::new());
+        assert_eq!(bridge_in(&[across, optional]), Found::new());
+        assert_eq!(bridge_in(&[&together_optional]), Found::new());
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithTheMainOption_ReportsMainAsyncAndWaitOutsideAsyncCode() {
+        let deadlock = MAIN_SYNC_DEADLOCK.replace("`DispatchQueue.main.sync`", "`DispatchQueue.main.asyncAndWait`");
+        let async_msg = SYNC_IN_ASYNC.replace("`sync`", "`asyncAndWait`");
+
+        let direct = "func f(_ workItem: DispatchWorkItem) {\n  DispatchQueue.main.asyncAndWait { a() }\n  DispatchQueue.main.asyncAndWait(flags: .barrier) { b() }\n  DispatchQueue.main.asyncAndWait(execute: workItem)\n  Dispatch.DispatchQueue.main.asyncAndWait { c() }\n  let q = DispatchQueue.main\n  q.asyncAndWait { d() }\n}\n";
+        let found = crate::module::settled_with(NoDispatchSyncInAsync, &[direct], Vec::new(), &main_option(true));
+        assert_eq!(
+            found_in(found.into_iter().next().unwrap()),
+            [
+                at(direct, "DispatchQueue.main.asyncAndWait { a() }", &deadlock),
+                at(direct, "DispatchQueue.main.asyncAndWait(flags: .barrier) { b() }", &deadlock),
+                at(direct, "DispatchQueue.main.asyncAndWait(execute: workItem)", &deadlock),
+                at(direct, "Dispatch.DispatchQueue.main.asyncAndWait { c() }", &deadlock),
+                at(direct, "q.asyncAndWait { d() }", &deadlock),
+            ]
+        );
+
+        let in_async = "func f() async {\n  DispatchQueue.main.asyncAndWait { work() }\n}\n";
+        let found_async =
+            crate::module::settled_with(NoDispatchSyncInAsync, &[in_async], Vec::new(), &main_option(true));
+        assert_eq!(
+            found_in(found_async.into_iter().next().unwrap()),
+            [at(in_async, "DispatchQueue.main.asyncAndWait { work() }", &async_msg)]
+        );
+
+        let other = "func f(_ q: DispatchQueue) {\n  q.asyncAndWait { a() }\n  DispatchQueue.global().asyncAndWait { b() }\n}\n";
+        assert_eq!(found_with(&main_option(true), other), 0);
+        assert_eq!(found_with(&main_option(false), direct), 0);
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithMultipleTrailingClosuresInSameFile_MatchesFirstByForwardScan() {
+        let both = "func run(_ first: () -> Void, second: () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { a() }\n  } second: {\n    q.sync { b() }\n  }\n}\n";
+        assert_eq!(sync_in(&[both]), [sync_at(both, "q.sync { a() }"), sync_at(both, "q.sync { b() }")]);
+
+        let first_inline = "func run(first: () -> Void, second: @escaping () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { a() }\n  } second: {\n    q.sync { b() }\n  }\n}\n";
+        assert_eq!(sync_in(&[first_inline]), [sync_at(first_inline, "q.sync { a() }")]);
+
+        let first_escaping = "func run(first: @escaping () -> Void, second: () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { a() }\n  } second: {\n    q.sync { b() }\n  }\n}\n";
+        assert_eq!(sync_in(&[first_escaping]), [sync_at(first_escaping, "q.sync { b() }")]);
+
+        let skip_default = "func run(a: Int = 0, first: () -> Void, second: () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { a() }\n  } second: {}\n}\n";
+        assert_eq!(sync_in(&[skip_default]), [sync_at(skip_default, "q.sync { a() }")]);
+
+        let forward_not_mid = "func run(first: () -> Void = {}, mid: @escaping () -> Void = {}, second: () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { a() }\n  } second: {}\n}\n";
+        assert_eq!(sync_in(&[forward_not_mid]), [sync_at(forward_not_mid, "q.sync { a() }")]);
+
+        let local_fn = "func f(_ q: DispatchQueue) async {\n  func run(_ first: () -> Void, second: @escaping () -> Void) {}\n  run {\n    q.sync { a() }\n  } second: {\n    q.sync { b() }\n  }\n}\n";
+        assert_eq!(sync_in(&[local_fn]), [sync_at(local_fn, "q.sync { a() }")]);
+        assert_eq!(found_with(&Options::default(), local_fn), 1);
+
+        let async_first = "func run(first: @escaping () async -> Void, second: () -> Void) {}\nfunc f(_ q: DispatchQueue) {\n  run {\n    q.sync { a() }\n  } second: {\n    q.sync { b() }\n  }\n}\n";
+        assert_eq!(sync_in(&[async_first]), [sync_at(async_first, "q.sync { a() }")]);
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithDefaultArgumentsInSameFile_MatchesClosureParametersSafely() {
+        assert_sync_reports_only(
+            &[
+                "func run(_ body: () -> Void, flag: Bool = true) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n",
+                "func run(a: Int = 0, body: () -> Void, b: Int = 0) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n",
+                "func run(a: @escaping () -> Void = {}, b: Int = 0, c: () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n",
+                "func run(a: () -> Void, b: Int = 0) {}\nfunc f(_ q: DispatchQueue) async {\n  run(b: 1) {\n    q.sync { work() }\n  }\n}\n",
+                "func run(_ body: () -> Void, flag: Bool = true) {}\nfunc f(_ q: DispatchQueue) async {\n  run({\n    q.sync { work() }\n  })\n}\n",
+                "func run(x: Int = 0, _ body: () -> Void, flag: Bool = true) {}\nfunc f(_ q: DispatchQueue) async {\n  run({\n    q.sync { work() }\n  })\n}\n",
+                "func run(_ xs: Int..., body: () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run(1, 2) {\n    q.sync { work() }\n  }\n}\n",
+                "func run(body: () -> Void, cond: @autoclosure () -> Bool = true) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n",
+                "func run(x: Int = 0, x body: () -> Void) {}\nfunc f(_ q: DispatchQueue) async {\n  run(x: 1, x: {\n    q.sync { work() }\n  })\n}\n",
+            ],
+            "q.sync { work() }",
+        );
+
+        assert_sync_reports_nothing(&[
+            "func run(_ body: @escaping () -> Void, second: () -> Void = {}) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n",
+            "func run(a: () -> Void = {}, b: @escaping () -> Void = {}) {}\nfunc f(_ q: DispatchQueue) async {\n  run {\n    q.sync { work() }\n  }\n}\n",
+        ]);
+    }
+
+    #[test]
+    fn noDispatchSyncInAsync_WithManyFunctionsAndGenericParameters_FinishesInLinearTime() {
+        use std::fmt::Write as _;
+        let mut source = String::new();
+        for number in 0..400 {
+            let _ = writeln!(source, "func helper{number}<T{number}>(_ x: T{number}, _ body: () -> Void) {{ body() }}");
+        }
+        source.push_str("func f(_ q: DispatchQueue) async {\n");
+        for number in 0..400 {
+            let _ = writeln!(source, "  helper{number}({number}) {{ q.sync {{ work() }} }}");
+        }
+        source.push_str("}\n");
+
+        let started = std::time::Instant::now();
+        let found = sync_in(&[&source]);
+        let elapsed = started.elapsed();
+
+        assert_eq!(found.len(), 400);
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    fn sleep_in(sources: &[&str]) -> Found {
+        found_in(crate::module::settled(NoBlockingSleepInAsync, sources).remove(0))
+    }
+
+    fn sleep_async_msg(callee: &str) -> String {
+        format!(
+            "Do not call `{callee}` in async code; it blocks a thread of the cooperative pool without suspending the task. Replace it with `try await Task.sleep(for: ...)`."
+        )
+    }
+
+    fn sleep_main_msg(callee: &str) -> String {
+        format!(
+            "Do not call `{callee}` on `@MainActor`; it blocks the main thread. Move the work to an async context and replace it with `try await Task.sleep(for: ...)`."
+        )
+    }
+
+    fn assert_sleep_async_only(sources: &[&str], text: &str, callee: &str) {
+        let message = sleep_async_msg(callee);
+        for source in sources {
+            assert_eq!(sleep_in(&[source]), [at(source, text, &message)], "{source}");
+        }
+    }
+
+    fn assert_sleep_main_only(sources: &[&str], text: &str, callee: &str) {
+        let message = sleep_main_msg(callee);
+        for source in sources {
+            assert_eq!(sleep_in(&[source]), [at(source, text, &message)], "{source}");
+        }
+    }
+
+    fn assert_sleep_nothing(sources: &[&str]) {
+        for source in sources {
+            assert_eq!(sleep_in(&[source]), Found::new(), "{source}");
+        }
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_IsPendingAndChecksEveryPathByDefault() {
+        assert!(NoBlockingSleepInAsync.pending());
+        assert!(NoBlockingSleepInAsync.default_exclude().is_empty());
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InAsyncFunctions_ReportsBareSleepCalls() {
+        assert_sleep_async_only(
+            &[
+                "func f() async {\n  sleep(1)\n}\n",
+                "func f() async throws {\n  _ = sleep(1)\n}\n",
+                "func f() async {\n  if ready {\n    sleep(1)\n  }\n}\n",
+                "struct S {\n  init() async {\n    sleep(1)\n  }\n}\n",
+                "struct S {\n  var v: Int {\n    get async {\n      sleep(1)\n      return 1\n    }\n  }\n}\n",
+                "actor A {\n  func f() async {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nfunc f() async {\n  sleep(1)\n}\n",
+                "@MainActor\nfinal class M {\n  nonisolated func f() async {\n    sleep(1)\n  }\n}\n",
+            ],
+            "sleep(1)",
+            "sleep",
+        );
+        assert_sleep_async_only(
+            &["func f() async {\n  usleep(1000)\n}\n", "func f() async {\n  _ = usleep(1000)\n}\n"],
+            "usleep(1000)",
+            "usleep",
+        );
+        assert_sleep_async_only(
+            &["func f() async {\n  var ts = timespec(tv_sec: 0, tv_nsec: 1000)\n  nanosleep(&ts, nil)\n}\n"],
+            "nanosleep(&ts, nil)",
+            "nanosleep",
+        );
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InAsyncFunctions_ReportsNanosleepWithRemainder() {
+        let source = "func f() async {\n  var ts = timespec(tv_sec: 0, tv_nsec: 1000)\n  var rem = timespec(tv_sec: 0, tv_nsec: 0)\n  _ = nanosleep(&ts, &rem)\n}\n";
+        assert_eq!(sleep_in(&[source]), [at(source, "nanosleep(&ts, &rem)", &sleep_async_msg("nanosleep"))]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithModuleQualifiers_ReportsEachCall() {
+        for module in ["Darwin", "Foundation", "Dispatch", "Glibc", "Musl", "Android"] {
+            let sleep_call = format!("{module}.sleep(1)");
+            let usleep_call = format!("{module}.usleep(500)");
+            let nanosleep_call = format!("{module}.nanosleep(&ts, nil)");
+            let source = format!(
+                "func f() async {{\n  var ts = timespec(tv_sec: 0, tv_nsec: 1)\n  _ = {sleep_call}\n  _ = {usleep_call}\n  _ = {nanosleep_call}\n}}\n"
+            );
+            assert_eq!(
+                sleep_in(&[&source]),
+                [
+                    at(&source, &sleep_call, &sleep_async_msg(&format!("{module}.sleep"))),
+                    at(&source, &usleep_call, &sleep_async_msg(&format!("{module}.usleep"))),
+                    at(&source, &nanosleep_call, &sleep_async_msg(&format!("{module}.nanosleep"))),
+                ],
+                "{module}"
+            );
+        }
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InTasksAndTaskGroupsAndAsyncClosures_ReportsTheCall() {
+        assert_sleep_async_only(
+            &[
+                "func f() {\n  Task {\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  Task.detached {\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  Task.detached(priority: .low) {\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  Task { @MainActor in\n    usleep(500)\n  }\n}\n",
+                "func f() async {\n  await withTaskGroup(of: Void.self) { group in\n    group.addTask {\n      usleep(500)\n    }\n  }\n}\n",
+                "func f() async {\n  await withTaskGroup(of: Void.self) { group in\n    group.addTaskUnlessCancelled {\n      usleep(500)\n    }\n  }\n}\n",
+                "func f() {\n  let run = { () async in\n    usleep(500)\n  }\n}\n",
+                "func f() {\n  let run: () async -> Void = {\n    usleep(500)\n  }\n}\n",
+                "await prepare()\nusleep(500)\n",
+                "func f(_ items: [Int]) async {\n  items.forEach { _ in\n    usleep(500)\n  }\n}\n",
+                "func f() async {\n  autoreleasepool {\n    usleep(500)\n  }\n}\n",
+            ],
+            "usleep(500)",
+            "usleep",
+        );
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithInlineAndAsyncClosureParametersAcrossFiles_FollowsEffects() {
+        let plain = "func run(_ body: () -> Void) {}\n";
+        let sendable = "func run(_ body: @Sendable () -> Void) {}\n";
+        let escaping = "func run(_ body: @escaping () -> Void) {}\n";
+        let async_param = "func run(_ body: @escaping () async -> Void) {}\n";
+        let in_async = "func f() async {\n  run {\n    sleep(1)\n  }\n}\n";
+        let in_sync = "func f() {\n  run {\n    sleep(1)\n  }\n}\n";
+        let in_main = "@MainActor\nfunc f() {\n  run {\n    sleep(1)\n  }\n}\n";
+
+        assert_eq!(sleep_in(&[in_async, plain]), [at(in_async, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_async, sendable]), [at(in_async, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_async, escaping]), Found::new());
+        assert_eq!(sleep_in(&[in_sync, async_param]), [at(in_sync, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_main, plain]), [at(in_main, "sleep(1)", &sleep_main_msg("sleep"))]);
+        assert_eq!(sleep_in(&[in_main, escaping]), Found::new());
+        assert_eq!(sleep_in(&[in_main, async_param]), [at(in_main, "sleep(1)", &sleep_async_msg("sleep"))]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InMainActorSynchronousContexts_ReportsMainThreadMessage() {
+        assert_sleep_main_only(
+            &[
+                "@MainActor\nfunc f() {\n  sleep(1)\n}\n",
+                "@MainActor\nfinal class M {\n  func f() {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nstruct S {\n  init() {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nstruct S {\n  var value: Int {\n    sleep(1)\n    return 1\n  }\n}\n",
+                "@MainActor\nstruct S {\n  var value: Int {\n    get {\n      sleep(1)\n      return 1\n    }\n  }\n}\n",
+                "@MainActor\nstruct S {\n  subscript(i: Int) -> Int {\n    sleep(1)\n    return i\n  }\n}\n",
+                "@MainActor\nfinal class M {\n  isolated deinit {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nfunc outer() {\n  func inner() {\n    sleep(1)\n  }\n  inner()\n}\n",
+                "@MainActor\nextension String {\n  func f() {\n    sleep(1)\n  }\n}\n",
+                "struct S {\n  @MainActor var value: Int {\n    sleep(1)\n    return 1\n  }\n}\n",
+                "func f() {\n  let run = { @MainActor in\n    sleep(1)\n  }\n}\n",
+                "func f() {\n  let run: @MainActor () -> Void = {\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nfunc f(_ items: [Int]) {\n  items.forEach { _ in\n    sleep(1)\n  }\n}\n",
+                "@MainActor\nstruct S {}\nextension S {\n  func f() {\n    sleep(1)\n  }\n}\n",
+            ],
+            "sleep(1)",
+            "sleep",
+        );
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InExtensionOfMainActorTypeInAnotherFile_FollowsTypeIsolation() {
+        let model = "@MainActor\nfinal class Model {}\n";
+        let plain = "final class Model {}\n";
+        let ext = "extension Model {\n  func f() {\n    sleep(1)\n  }\n}\n";
+        let nonisolated_ext = "nonisolated extension Model {\n  func f() {\n    sleep(1)\n  }\n}\n";
+        let other_actor_ext = "@DatabaseActor extension Model {\n  func f() {\n    sleep(1)\n  }\n}\n";
+
+        assert_eq!(sleep_in(&[ext, model]), [at(ext, "sleep(1)", &sleep_main_msg("sleep"))]);
+        assert_eq!(sleep_in(&[ext, plain]), Found::new());
+        assert_eq!(sleep_in(&[nonisolated_ext, model]), Found::new());
+        assert_eq!(sleep_in(&[other_actor_ext, model]), Found::new());
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_InSwift6NonisolatedContexts_ReportsNothing() {
+        assert_sleep_nothing(&[
+            "func f() {\n  sleep(1)\n  usleep(1000)\n  var ts = timespec(tv_sec: 0, tv_nsec: 1)\n  nanosleep(&ts, nil)\n}\n",
+            "let ts = timespec(tv_sec: 0, tv_nsec: 1)\nsleep(1)\nusleep(1000)\n",
+            "func f() async {\n  DispatchQueue.global().async {\n    sleep(1)\n  }\n}\n",
+            "actor A {\n  func f() {\n    sleep(1)\n  }\n}\n",
+            "@MainActor\nfinal class M {\n  nonisolated func f() {\n    sleep(1)\n  }\n  nonisolated var value: Int {\n    sleep(1)\n    return 1\n  }\n  deinit {\n    sleep(1)\n  }\n  struct Nested {\n    func f() {\n      sleep(1)\n    }\n  }\n}\n",
+            "func f() async {\n  let later: @Sendable () -> Void = {\n    sleep(1)\n  }\n  keep(later)\n}\n",
+            "@MainActor\nfunc f() {\n  let later: @Sendable () -> Void = {\n    sleep(1)\n  }\n  keep(later)\n}\n",
+            "func f() async {\n  func inner() {\n    sleep(1)\n  }\n  later(inner)\n}\n",
+        ]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithNonDarwinSleepCalls_ReportsNothing() {
+        assert_sleep_nothing(&[
+            "func f() async throws {\n  try await Task.sleep(for: .seconds(1))\n  try await Task.sleep(nanoseconds: 1_000)\n}\n",
+            "func f() async {\n  obj.sleep(1)\n  self.sleep(1)\n  clock.usleep(100)\n  timer.nanosleep(&ts, nil)\n  MyDarwin.sleep(1)\n}\n",
+            "func f() async {\n  Thread.sleep(forTimeInterval: 1)\n}\n",
+            "func f() async {\n  sleep(seconds: 1)\n  usleep(microseconds: 100)\n  nanosleep(&ts)\n  sleep()\n  sleep(1, 2)\n  let fn = sleep\n  use(fn)\n}\n",
+            "func f() async {\n  let text = \"sleep(1) usleep(1) nanosleep(&ts, nil)\"\n  // sleep(1)\n  /* usleep(1) */\n  use(text)\n}\n",
+        ]);
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithShadowedSleepOrModule_ReportsNothingForShadowedSpelling() {
+        let local_fn = "func f() async {\n  func sleep(_ x: UInt32) {}\n  sleep(1)\n}\n";
+        let local_with_darwin = "func f() async {\n  func sleep(_ x: UInt32) {}\n  sleep(1)\n  Darwin.sleep(1)\n}\n";
+        let param = "func f(sleep: (Int) -> Void) async {\n  sleep(1)\n}\n";
+        let member = "struct S {\n  func sleep(_ x: Int) {}\n  func f() async {\n    sleep(1)\n  }\n}\n";
+        let same_file_global = "func sleep(_ x: UInt32) {}\nfunc f() async {\n  sleep(1)\n}\n";
+        let generic_param = "func f<sleep>(_ x: sleep) async {\n  sleep(1)\n}\n";
+        let shadow_darwin_same =
+            "struct Darwin {\n  static func sleep(_ x: Int) {}\n}\nfunc f() async {\n  Darwin.sleep(1)\n}\n";
+        let bare_call = "func f() async {\n  sleep(1)\n}\n";
+        let other_file_global = "func sleep(_ x: UInt32) {}\n";
+        let ext_call = "extension S {\n  func f() async {\n    sleep(1)\n  }\n}\n";
+        let other_file_member = "struct S {\n  func sleep(_ x: Int) {}\n}\n";
+        let darwin_call = "func f() async {\n  Darwin.sleep(1)\n}\n";
+        let other_file_darwin = "enum Darwin {\n  static func sleep(_ x: Int) {}\n}\n";
+
+        assert_sleep_nothing(&[local_fn, param, member, same_file_global, generic_param, shadow_darwin_same]);
+        assert_eq!(
+            sleep_in(&[local_with_darwin]),
+            [at(local_with_darwin, "Darwin.sleep(1)", &sleep_async_msg("Darwin.sleep"))]
+        );
+        assert_eq!(sleep_in(&[bare_call, other_file_global]), Found::new());
+        assert_eq!(sleep_in(&[ext_call, other_file_member]), Found::new());
+        assert_eq!(sleep_in(&[darwin_call, other_file_darwin]), Found::new());
+    }
+
+    #[test]
+    fn noBlockingSleepInAsync_WithConditionalCompilationAndStringInterpolation_ReportsTheCall() {
+        let cond = "func f() async {\n#if DEBUG\n  sleep(1)\n#endif\n}\n";
+        let interp = "func f() async {\n  print(\"\\(sleep(1))\")\n}\n";
+
+        assert_eq!(sleep_in(&[cond]), [at(cond, "sleep(1)", &sleep_async_msg("sleep"))]);
+        assert_eq!(sleep_in(&[interp]), [at(interp, "sleep(1)", &sleep_async_msg("sleep"))]);
     }
 }

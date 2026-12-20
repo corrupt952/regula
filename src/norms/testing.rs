@@ -332,6 +332,10 @@ fn joined_camel(name: &str) -> Option<String> {
     Some(out)
 }
 
+const TEST_NAME_STYLES: &[&str] = &["lower_camel", "segments"];
+const LOWER_CAMEL_TEST_PATTERN: &str = r"^[a-z][A-Za-z0-9]*$";
+const SEGMENTS_TEST_PATTERN: &str = r"^[a-z][A-Za-z0-9]*_[A-Z][A-Za-z0-9]*_[A-Z][A-Za-z0-9]*$";
+
 pub(super) struct TestNameShape;
 
 impl Norm for TestNameShape {
@@ -339,16 +343,21 @@ impl Norm for TestNameShape {
         id: "test-name-shape",
         group: Testing,
         on_by_default: false,
-        description: "Name a `@Test` function in lowerCamelCase without underscores, or `method_Condition_Expected` with `enforced_style = \"segments\"`; `pattern` replaces the style's form (options: enforced_style, pattern)"
+        description: "Name a `@Test` function in lowerCamelCase without underscores, or `method_Condition_Expected` with `enforced_style = \"segments\"`; `pattern` replaces the style's form (options: enforced_style, pattern)",
+        options: &[
+            crate::norm::OptionSpec::style("enforced_style", "supported_styles", TEST_NAME_STYLES),
+            crate::norm::OptionSpec::string("pattern", LOWER_CAMEL_TEST_PATTERN),
+        ],
+    }
+    fn validate_options(&self, options: &Options) -> Result<(), String> {
+        let lower_camel = options.style("enforced_style", "supported_styles", TEST_NAME_STYLES) == "lower_camel";
+        let default = if lower_camel { LOWER_CAMEL_TEST_PATTERN } else { SEGMENTS_TEST_PATTERN };
+        regex(options.string("pattern", default))?;
+        Ok(())
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        let lower_camel =
-            options.style("enforced_style", "supported_styles", &["lower_camel", "segments"]) == "lower_camel";
-        let default = if lower_camel {
-            r"^[a-z][A-Za-z0-9]*$"
-        } else {
-            r"^[a-z][A-Za-z0-9]*_[A-Z][A-Za-z0-9]*_[A-Z][A-Za-z0-9]*$"
-        };
+        let lower_camel = options.style("enforced_style", "supported_styles", TEST_NAME_STYLES) == "lower_camel";
+        let default = if lower_camel { LOWER_CAMEL_TEST_PATTERN } else { SEGMENTS_TEST_PATTERN };
         let pattern = regex(options.string("pattern", default))?;
         for decl in &file.decls {
             if decl.kind != DeclKind::Func || !decl.has_attribute("@Test") {
@@ -992,7 +1001,11 @@ impl Norm for TestsNoRealIo {
         scan_needs: crate::module::ScanNeeds::TEST_REFERENCES,
         known_problems: TEST_SCOPE_PROBLEMS,
         group: Testing,
-        description: "Hand a test a stand-in instead of real time, files or processes: Swift Testing runs tests in parallel in one process, on arbitrary tasks, so a real sleep, file or process makes a test slow or flaky; a test is a `@Test` function, a `@Suite` type, a type holding `@Test` functions or an `XCTestCase` subclass (options: calls, members)"
+        description: "Hand a test a stand-in instead of real time, files or processes: Swift Testing runs tests in parallel in one process, on arbitrary tasks, so a real sleep, file or process makes a test slow or flaky; a test is a `@Test` function, a `@Suite` type, a type holding `@Test` functions or an `XCTestCase` subclass (options: calls, members)",
+        options: &[
+            crate::norm::OptionSpec::strings("calls", &["Task.sleep", "Process", "WKWebView"]),
+            crate::norm::OptionSpec::strings("members", &["FileManager.default"]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let scopes = file.tests.get(file);
@@ -1047,7 +1060,11 @@ impl Norm for TestsNoSharedState {
         scan_needs: crate::module::ScanNeeds::TEST_REFERENCES,
         known_problems: TEST_SCOPE_PROBLEMS,
         group: Testing,
-        description: "Reach no singleton (`Type.shared`), UserDefaults.standard or NotificationCenter.default from a test; inject a stand-in: Swift Testing runs tests in parallel in one process, so state shared across the process lets tests change each other's results; a test is a `@Test` function, a `@Suite` type, a type holding `@Test` functions or an `XCTestCase` subclass (options: members, paths)"
+        description: "Reach no singleton (`Type.shared`), UserDefaults.standard or NotificationCenter.default from a test; inject a stand-in: Swift Testing runs tests in parallel in one process, so state shared across the process lets tests change each other's results; a test is a `@Test` function, a `@Suite` type, a type holding `@Test` functions or an `XCTestCase` subclass (options: members, paths)",
+        options: &[
+            crate::norm::OptionSpec::strings("members", &["shared"]),
+            crate::norm::OptionSpec::strings("paths", &["UserDefaults.standard", "NotificationCenter.default"]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let scopes = file.tests.get(file);

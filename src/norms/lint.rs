@@ -414,6 +414,7 @@ impl Norm for AsyncWithoutAwait {
         group: Lint,
         description: "Drop `async` from a function that never awaits, one that implements a protocol requirement included since a synchronous function satisfies an `async` requirement, which may stay `async` and which the finding then says; an `override`, which cannot drop it, a member of an `open` class or of a class the run subclasses, which an override could not add it back to, a member of a class or actor that conforms to a protocol neither the run nor the SDK's Swift interfaces declare as a Swift protocol, which may be an Objective-C protocol whose selector the change would break, a member exposed to Objective-C (`@objc`, `@IBAction`, `dynamic`, or in an `@objcMembers` class), whose selector the change would break, and a `@concurrent` one stay; a `public` or `open` one, whose signature is API, stays while `avoid_breaking_exported_api` is true (option: avoid_breaking_exported_api)",
         source: Community,
+        options: &[crate::norm::OptionSpec::boolean("avoid_breaking_exported_api", true)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let keep_api = options.boolean("avoid_breaking_exported_api", true);
@@ -467,7 +468,7 @@ impl Norm for AsyncWithoutAwait {
                 "public func drop(_ count: Int) async throws {\n  skip(count)\n}",
                 "func title() async -> String {\n  \"\\(await fetch())\"\n}",
                 "func drain() async {\n  for await line in lines { use(line) }\n}",
-                "static func async(_ block: () -> Void) {\n  block()\n}",
+                "struct S {\n  static func async(_ block: () -> Void) {\n    block()\n  }\n}",
                 "class Base {\n  func update() async throws { fatalError(\"override\") }\n}\nclass Child: Base {\n  override func update() async throws { try await sync() }\n}",
                 "class Base {\n  func update() async {\n    log()\n  }\n}\nclass Child: Base {}\nfinal class Grandchild: Child {\n  override func update() async { await sync() }\n}",
                 "open class Base {\n  func update() async { log() }\n}",
@@ -518,6 +519,7 @@ impl Norm for UnneededThrows {
         group: Lint,
         description: "Drop `throws` from a function that cannot throw, an `override` and one that implements a protocol requirement included, since a non-throwing function overrides a throwing one and satisfies a throwing requirement, which may stay `throws` and which the finding then says; a member of an `open` class or of a class the run subclasses, which an override could not add it back to, and a member of a class or actor that conforms to a protocol neither the run nor the SDK's Swift interfaces declare as a Swift protocol, which may be an Objective-C protocol whose selector the change would break, and a member exposed to Objective-C (`@objc`, `@IBAction`, `dynamic`, or in an `@objcMembers` class), whose selector the change would break, stay; a `public` or `open` one, whose signature is API, stays while `avoid_breaking_exported_api` is true (option: avoid_breaking_exported_api)",
         source: Community,
+        options: &[crate::norm::OptionSpec::boolean("avoid_breaking_exported_api", true)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let keep_api = options.boolean("avoid_breaking_exported_api", true);

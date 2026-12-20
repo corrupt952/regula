@@ -1,7 +1,10 @@
 mod architecture;
+mod array_contains_in_loop;
+mod array_copy_in_loop;
 mod array_removal;
 pub(crate) mod bindings;
 mod bugs;
+mod calayer_shadow_path;
 mod comments;
 mod composition;
 mod concatenation;
@@ -11,20 +14,29 @@ mod declarations;
 mod declarations_unused;
 mod delegates;
 mod dictionary_default;
+mod dispatch_global_in_loop;
+mod ephemeral_url_session;
+mod fetch_in_loop;
 mod files;
+mod formatter_in_computed;
 mod idiom_norms;
 mod idioms;
 mod lint;
+mod log_only_catch;
 mod loops;
 mod metrics;
 mod naming;
+mod no_periodic_timer;
+mod no_silent_try;
 mod nodes;
 mod numbers;
 mod order;
 mod references;
+mod regex_in_loop;
 mod safety;
 mod string_count;
 mod style;
+mod substring_property;
 mod suppression;
 mod swift_testing;
 mod swiftui;
@@ -32,6 +44,9 @@ mod testing;
 mod types;
 mod unused;
 mod unwrap;
+mod user_defaults;
+mod uttype_info_plist;
+mod xcstrings_localization;
 
 pub(crate) use bugs::type_shape;
 pub(crate) use declarations_unused::{is_inert_attribute, keeps_member};
@@ -95,17 +110,22 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(concurrency::NoTaskDetached),
         Box::new(concurrency::TaskSleepNanoseconds),
         Box::new(concurrency::NoDispatchMainAsync),
+        Box::new(dispatch_global_in_loop::DispatchGlobalAsyncInLoop),
         Box::new(concurrency::NoSemaphoreAsyncBridge),
         Box::new(concurrency::NonisolatedExtension),
         Box::new(concurrency::NoDispatchSyncInAsync),
+        Box::new(concurrency::NoBlockingSleepInAsync),
         Box::new(safety::NoForceCast),
         Box::new(safety::NoForceTry),
+        Box::new(no_silent_try::NoSilentTry),
+        Box::new(no_periodic_timer::NoPeriodicTimer),
         Box::new(concatenation::ConcatenationReassignment),
         Box::new(safety::FatalErrorMessage),
         Box::new(safety::ClassDelegateProtocol),
         Box::new(safety::WeakDelegate),
         Box::new(safety::DuplicateImports),
         Box::new(string_count::StringCountInLoop),
+        Box::new(substring_property::StoredSubstringProperty),
         Box::new(safety::UnhandledThrowingTask),
         Box::new(safety::PrivateSwiftUiState),
         Box::new(safety::ObservedObjectInitialValue),
@@ -115,8 +135,17 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(safety::LockWithoutDeferUnlock),
         Box::new(safety::StringIndexOffsetInLoop),
         Box::new(safety::FormatterInLoop),
+        Box::new(formatter_in_computed::FormatterInComputedProperty),
+        Box::new(fetch_in_loop::FetchInLoop),
+        Box::new(regex_in_loop::RegexInLoop),
+        Box::new(ephemeral_url_session::EphemeralUrlSession),
+        Box::new(calayer_shadow_path::CalayerShadowWithoutPath),
+        Box::new(user_defaults::NoUserDefaultsSynchronize),
+        Box::new(uttype_info_plist::UttypeExportedDeclaration),
+        Box::new(xcstrings_localization::XcstringsLocalization),
         Box::new(safety::StateNonObservableClass),
         Box::new(swiftui::SwiftUiIdUuid),
+        Box::new(swiftui::UnstableIdentifiableId),
         Box::new(swiftui::EnvironmentObjectNeverProvided),
         Box::new(swiftui::AccessibilityImageLabel),
         Box::new(swiftui::DeprecatedSwiftUiApiNorm),
@@ -124,6 +153,9 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(swiftui::PreferObservableMacro),
         Box::new(swiftui::ForEachIdSelf),
         Box::new(swiftui::ForEachConstantViews),
+        Box::new(swiftui::ForEachComputedData),
+        Box::new(swiftui::SwiftUiConditionalModifierExtension),
+        Box::new(swiftui::SwiftUiStoredViewClosure),
         Box::new(swiftui::AccessibilityTapGesture),
         Box::new(swiftui::PreferPreviewMacro),
         Box::new(swiftui::ExpensiveInitInBody),
@@ -150,6 +182,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(lint::AsyncWithoutAwait),
         Box::new(lint::UnneededThrows),
         Box::new(array_removal::ArrayRemoveFirstInLoop),
+        Box::new(array_contains_in_loop::ArrayContainsInLoop),
+        Box::new(array_copy_in_loop::ArrayCopyInLoop),
         Box::new(dictionary_default::DictionaryDefaultSubscript),
         Box::new(lint::NotificationCenterDetachment),
         Box::new(lint::DiscardedNotificationObserver),
@@ -189,6 +223,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(bugs::RedundantNilCoalescing),
         Box::new(bugs::IdenticalBranches),
         Box::new(bugs::EmptyCatch),
+        Box::new(log_only_catch::LogOnlyCatch),
         Box::new(bugs::EmptyConditionalBody),
         Box::new(bugs::NeedlessBool),
         Box::new(bugs::UnusedOptionalBinding),
@@ -342,4 +377,35 @@ pub(crate) fn removal_of(file: &SourceFile, index: usize) -> Edit {
         return Edit { start: token.start(), end: token.end() + spaces, text: String::new() };
     }
     Edit { start: line_start + trimmed.len(), end: token.end(), text: String::new() }
+}
+
+#[cfg(test)]
+#[expect(non_snake_case, reason = "test names read subject_Condition_Outcome")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newlyAddedDefaultOnNorms_ArePending() {
+        let pending_ids = [
+            "unstable-identifiable-id",
+            "foreach-computed-data",
+            "swiftui-conditional-modifier-extension",
+            "no-userdefaults-synchronize",
+            "regex-in-loop",
+            "stored-substring-property",
+            "array-copy-in-loop",
+            "dispatch-global-async-in-loop",
+            "ephemeral-url-session",
+            "calayer-shadow-without-path",
+            "xcstrings-localization",
+            "uttype-exported-declaration",
+            "formatter-in-computed-property",
+        ];
+        let norms = all();
+        for id in pending_ids {
+            let norm = norms.iter().find(|n| n.id() == id).unwrap_or_else(|| panic!("missing norm {id}"));
+            assert!(norm.on_by_default(), "{id} should be on_by_default");
+            assert!(norm.pending(), "{id} should be pending");
+        }
+    }
 }

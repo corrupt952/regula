@@ -28,7 +28,7 @@ impl Norm for ArrayRemoveFirstInLoop {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
-        let diverging = Diverging::of(file);
+        let mut diverging: Option<Diverging<'_>> = None;
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let parts = syntax.children(call);
             let Some(callee) = parts.first() else { continue };
@@ -51,7 +51,8 @@ impl Norm for ArrayRemoveFirstInLoop {
             if bounded_window(file, call, receiver) {
                 continue;
             }
-            let exit = leaves_the_loop(file, &diverging, call);
+            let diverging = diverging.get_or_insert_with(|| Diverging::of(file));
+            let exit = leaves_the_loop(file, diverging, call, receiver);
             if matches!(exit, Exit::Leaves) {
                 continue;
             }
@@ -137,7 +138,7 @@ fn at_front(file: &SourceFile, call: usize, method: &str) -> bool {
         ("removeFirst", [argument]) => labeled(*argument).is_some_and(|(label, _)| label.is_empty()),
         ("remove", [argument]) => labeled(*argument).is_some_and(|(label, value)| label == "at" && zero(value)),
         ("insert", [element, position]) => {
-            labeled(*element).is_some_and(|(label, _)| label.is_empty())
+            labeled(*element).is_some_and(|(label, _)| label.is_empty() || label == "contentsOf")
                 && labeled(*position).is_some_and(|(label, value)| label == "at" && zero(value))
         }
         _ => false,
@@ -290,7 +291,7 @@ enum Exit {
     Unless(Query),
 }
 
-fn leaves_the_loop(file: &SourceFile, diverging: &Diverging, call: usize) -> Exit {
+fn leaves_the_loop(file: &SourceFile, diverging: &Diverging, call: usize, receiver: usize) -> Exit {
     let syntax = &file.syntax;
     let mut statement = call;
     while let Some(parent) = syntax.parent(statement) {
@@ -299,12 +300,92 @@ fn leaves_the_loop(file: &SourceFile, diverging: &Diverging, call: usize) -> Exi
         }
         if matches!(syntax.kind(parent), NodeKind::CodeBlock | NodeKind::SwitchCase | NodeKind::ClosureExpr) {
             let siblings = statements(file, parent);
-            let next = siblings.iter().position(|&sibling| sibling == statement).and_then(|at| siblings.get(at + 1));
-            return next.map_or(Exit::Stays, |&next| after(file, diverging, next));
+            let Some(at) = siblings.iter().position(|&sibling| sibling == statement) else {
+                return Exit::Stays;
+            };
+            let in_do = in_catching_do_within_loop(file, parent);
+            let receiver_tokens: Vec<&str> = node_code(file, receiver).iter().map(|&t| file.token_text(t)).collect();
+            let mut unless: Option<Query> = None;
+            for &next in &siblings[at + 1..] {
+                match after(file, diverging, next) {
+                    Exit::Leaves => return Exit::Leaves,
+                    Exit::Unless(query) => {
+                        unless = Some(match unless {
+                            Some(existing) => Query::Either(Box::new(existing), Box::new(query)),
+                            None => query,
+                        });
+                    }
+                    Exit::Stays => {}
+                }
+                if blocks_unconditional_exit(file, next, &receiver_tokens, in_do) {
+                    break;
+                }
+            }
+            return unless.map_or(Exit::Stays, Exit::Unless);
         }
         statement = parent;
     }
     Exit::Stays
+}
+
+fn in_catching_do_within_loop(file: &SourceFile, block: usize) -> bool {
+    let syntax = &file.syntax;
+    let mut below = block;
+    for ancestor in syntax.ancestors(block) {
+        match syntax.kind(ancestor) {
+            NodeKind::DoStmt if syntax.kind(below) == NodeKind::CodeBlock => {
+                if syntax.children(ancestor).into_iter().any(|c| syntax.kind(c) == NodeKind::CatchClause) {
+                    return true;
+                }
+            }
+            NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt | NodeKind::ClosureExpr => return false,
+            _ => {}
+        }
+        below = ancestor;
+    }
+    false
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a token ending in `=` is Swift's assignment operator, which the comparison operators are excluded from by name"
+)]
+fn blocks_unconditional_exit(file: &SourceFile, next: usize, receiver_tokens: &[&str], in_do: bool) -> bool {
+    let syntax = &file.syntax;
+    if matches!(
+        syntax.kind(next),
+        NodeKind::ContinueStmt
+            | NodeKind::BreakStmt
+            | NodeKind::WhileStmt
+            | NodeKind::RepeatStmt
+            | NodeKind::ForStmt
+            | NodeKind::LabeledStmt
+    ) {
+        return true;
+    }
+    if syntax.descendants(next).chain([next]).any(|node| {
+        matches!(
+            syntax.kind(node),
+            NodeKind::ContinueStmt | NodeKind::WhileStmt | NodeKind::RepeatStmt | NodeKind::ForStmt
+        ) || (in_do && matches!(syntax.kind(node), NodeKind::TryExpr | NodeKind::ThrowStmt))
+    }) {
+        return true;
+    }
+    if receiver_tokens.is_empty() {
+        return false;
+    }
+    let texts: Vec<&str> = node_code(file, next).iter().map(|&token| file.token_text(token)).collect();
+    (0..texts.len()).any(|at| {
+        if !texts[at..].starts_with(receiver_tokens) || (at > 0 && texts[at - 1] == ".") {
+            return false;
+        }
+        let borrowed = at > 0 && texts[at - 1] == "&";
+        let after = at + receiver_tokens.len();
+        let operator = texts.get(after).copied().unwrap_or_default();
+        let assigned = operator.ends_with('=') && !matches!(operator, "==" | "!=" | "<=" | ">=" | "===" | "!==");
+        let method_call = operator == "." && matches!(texts.get(after + 2), Some(&("(" | "{")));
+        borrowed || assigned || method_call
+    })
 }
 
 fn after(file: &SourceFile, diverging: &Diverging, next: usize) -> Exit {
@@ -630,7 +711,7 @@ mod tests {
         assert_eq!(count(in_closure_return_value), 1);
         let after_other =
             "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    use(q)\n    return\n  }\n}\n";
-        assert_eq!(count(after_other), 1);
+        assert_eq!(count(after_other), 0);
         let continued = "func f(_ q: inout [Int]) {\n  while ready {\n    q.removeFirst()\n    continue\n  }\n}\n";
         assert_eq!(count(continued), 1);
     }
@@ -862,10 +943,13 @@ mod tests {
             "q.removeFirst(2)",
             "q.remove(at: 0)",
             "q.insert(1, at: 0)",
+            "q.insert(contentsOf: other, at: 0)",
             "let n = try q.removeFirst()",
         ] {
             assert_eq!(count(&in_loop(body)), 1, "{body}");
         }
+        let contiguous = "func f(_ q: inout ContiguousArray<Int>, _ other: [Int]) {\n  while ready {\n    q.insert(contentsOf: other, at: 0)\n  }\n}\n";
+        assert_eq!(count(contiguous), 1);
     }
 
     #[test]
@@ -875,7 +959,7 @@ mod tests {
             "q.remove(at: 1)",
             "q.remove(at: other.count)",
             "q.insert(1, at: 1)",
-            "q.insert(contentsOf: other, at: 0)",
+            "q.insert(contentsOf: other, at: 1)",
             "q.removeFirst { $0 > 1 }",
             "q.dropFirst()",
         ] {
@@ -887,7 +971,26 @@ mod tests {
     fn arrayRemoveFirstInLoop_WithAnExitRightAfter_ReportsNothing() {
         assert_eq!(count(&in_loop("let n = q.removeFirst()\n    return")), 0);
         assert_eq!(count(&in_loop("q.removeFirst()\n    break")), 0);
-        assert_eq!(count(&in_loop("q.removeFirst()\n    use()\n    break")), 1);
+        assert_eq!(count(&in_loop("let x = q.removeFirst()\n    log(x)\n    break")), 0);
+        assert_eq!(count(&in_loop("q.removeFirst()\n    use()\n    break")), 0);
+        assert_eq!(count(&in_loop("let x = q.removeFirst()\n    log(x)\n    fatalError(\"done\")")), 0);
+    }
+
+    #[test]
+    fn arrayRemoveFirstInLoop_WithABranchOrAnotherArrayOpBeforeExit_StillReports() {
+        for body in [
+            "let x = q.removeFirst()\n    if x > 0 { continue }\n    break",
+            "let x = q.removeFirst()\n    guard x == 0 else { continue }\n    break",
+            "let x = q.removeFirst()\n    switch x {\n    case 1: continue\n    default: break\n    }\n    break",
+            "let x = q.removeFirst()\n    q.removeFirst()\n    break",
+            "let x = q.removeFirst()\n    mutate(&q)\n    break",
+            "do {\n      let x = q.removeFirst()\n      try work(x)\n      break\n    } catch {\n      log(error)\n    }",
+        ] {
+            assert_eq!(count(&in_loop(body)), 1, "{body}");
+        }
+        let cross_file = "func f(_ q: inout [Int]) {\n  while ready {\n    let x = q.removeFirst()\n    log(x)\n    fail()\n  }\n}\n";
+        let other = "func fail() -> Never { fatalError() }\n";
+        assert_eq!(crate::module::settled(ArrayRemoveFirstInLoop, &[cross_file, other])[0].len(), 0);
     }
 
     #[test]

@@ -220,3 +220,42 @@ fn check_WithTheBridgeInTestFiles_LeavesThemOutByDefault() {
 
     assert_eq!(blocking(&lines), [BRIDGE_JSON]);
 }
+
+#[test]
+fn check_WithReportMainSyncOutsideAsync_ReportsMainAsyncAndWaitToo() {
+    let project = Project::temporary("main-async-and-wait");
+    project.write(
+        "regula.toml",
+        "[norms.no-dispatch-sync-in-async]\nenabled = true\nreport_main_sync_outside_async = true\n",
+    );
+    project.write(
+        "Sources/App/Main.swift",
+        "func f() {\n  DispatchQueue.main.sync { a() }\n  DispatchQueue.main.asyncAndWait { b() }\n}\n",
+    );
+
+    let lines = json(&project, &["--only", SYNC]);
+
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("`DispatchQueue.main.sync` deadlocks"), "{}", lines[0]);
+    assert!(lines[1].contains("`DispatchQueue.main.asyncAndWait` deadlocks"), "{}", lines[1]);
+}
+
+#[test]
+fn check_WithNoBlockingSleepInAsyncEnabled_ReportsAsyncAndMainActorCallsAndChecksTests() {
+    let project = Project::temporary("blocking-sleep");
+    project.write("regula.toml", "[norms.no-blocking-sleep-in-async]\nenabled = true\n");
+    project.write(
+        "Sources/App/Sleeper.swift",
+        "func waitAsync() async {\n  usleep(500)\n}\n\n@MainActor\nfunc waitMain() {\n  Darwin.sleep(1)\n}\n",
+    );
+    project.write("Tests/AppTests/SleeperTests.swift", "func testWait() async {\n  sleep(1)\n}\n");
+
+    let lines = json(&project, &["--only", "no-blocking-sleep-in-async"]);
+
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains(r#""path":"Sources/App/Sleeper.swift""#), "{}", lines[0]);
+    assert!(lines[0].contains("Replace it with `try await Task.sleep(for: ...)`."), "{}", lines[0]);
+    assert!(lines[1].contains(r#""path":"Sources/App/Sleeper.swift""#), "{}", lines[1]);
+    assert!(lines[1].contains("blocks the main thread"), "{}", lines[1]);
+    assert!(lines[2].contains(r#""path":"Tests/AppTests/SleeperTests.swift""#), "{}", lines[2]);
+}

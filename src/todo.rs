@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::engine::{self, Configured};
+use crate::engine::Configured;
 use crate::norm::{Autocorrect, Measured};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -62,8 +62,8 @@ pub(crate) fn render(
             _ => {}
         }
         if let Some(configured) = norm {
-            let options: Vec<String> =
-                engine::options_read(configured.norm.as_ref()).into_iter().map(|(key, _)| key).collect();
+            let options: Vec<&str> =
+                crate::norm::option_entries(configured.norm.options()).into_iter().map(|entry| entry.name).collect();
             if !options.is_empty() {
                 let _ = writeln!(out, "# Configuration parameters: {}.", options.join(", "));
             }

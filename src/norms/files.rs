@@ -50,7 +50,8 @@ impl Norm for FileNameMatchesType {
         id: "file-name-matches-type",
         file_local: true,
         group: Files,
-        description: "Name a file after the non-private top-level type it holds; `main.swift`, the only file Swift runs top-level code in, keeps its name (option: exempt_files)"
+        description: "Name a file after the non-private top-level type it holds; `main.swift`, the only file Swift runs top-level code in, keeps its name (option: exempt_files)",
+        options: &[crate::norm::OptionSpec::strings("exempt_files", &["main", "LinuxMain"])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let exempt = options.strings("exempt_files", &["main", "LinuxMain"]);
@@ -92,6 +93,11 @@ impl Norm for OneTypePerFile {
         group: Files,
         description: "Keep one top-level type per file, counting private ones; `count_private = false` lets private helper types stay, and `skip_extension_files` skips a file whose top-level declarations are extensions and private types that serve them (options: count_private, exempt_files, skip_extension_files)",
         on_by_default: false,
+        options: &[
+            crate::norm::OptionSpec::boolean("count_private", true),
+            crate::norm::OptionSpec::strings("exempt_files", &[]),
+            crate::norm::OptionSpec::boolean("skip_extension_files", false),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let count_private = options.boolean("count_private", true);
@@ -245,7 +251,8 @@ impl Norm for TestableImportLast {
         id: "testable-import-last",
         file_local: true,
         group: Files,
-        description: "Put `@testable import` after the other imports, or before them with `enforced_style = \"first\"` (option: enforced_style)"
+        description: "Put `@testable import` after the other imports, or before them with `enforced_style = \"first\"` (option: enforced_style)",
+        options: &[crate::norm::OptionSpec::style("enforced_style", "supported_styles", &["last", "first"])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let first = options.style("enforced_style", "supported_styles", &["last", "first"]) == "first";

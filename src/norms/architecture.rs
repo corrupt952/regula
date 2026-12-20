@@ -1,6 +1,6 @@
 use super::{qualified_name, report_name, strings};
 use crate::module::Query;
-use crate::norm::{Examples, Norm, Options, Reporter, StyleExamples};
+use crate::norm::{Examples, Norm, OptionSpec, Options, Reporter, StyleExamples};
 use crate::syntax::{Context, DeclKind, SourceFile, TokenKind};
 
 pub(super) struct ObservableMainActor;
@@ -79,7 +79,8 @@ impl Norm for RestrictedImports {
         id: "restricted-imports",
         file_local: true,
         group: Architecture,
-        description: "Import none of the modules in `modules` (none by default), such as UI frameworks in a domain layer; choose the files with `include` or [[overrides]], one override per set of modules (option: modules)"
+        description: "Import none of the modules in `modules` (none by default), such as UI frameworks in a domain layer; choose the files with `include` or [[overrides]], one override per set of modules (option: modules)",
+        options: &[OptionSpec::strings("modules", &[])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let modules = options.strings("modules", &[]);
@@ -149,7 +150,11 @@ impl Norm for RestrictedTypes {
         id: "restricted-types",
         file_local: true,
         group: Architecture,
-        description: "Name none of the types in `types` (none by default), such as another layer's models, written alone or after the name of a module the file imports; a global actor among them, such as `MainActor`, counts in an attribute too; with `public_api_only = true` only the signatures of `public` and `open` declarations count, so that a module's API does not expose the types while its code may use them; choose the files with `include` or [[overrides]], one override per set of types (options: types, public_api_only)"
+        description: "Name none of the types in `types` (none by default), such as another layer's models, written alone or after the name of a module the file imports; a global actor among them, such as `MainActor`, counts in an attribute too; with `public_api_only = true` only the signatures of `public` and `open` declarations count, so that a module's API does not expose the types while its code may use them; choose the files with `include` or [[overrides]], one override per set of types (options: types, public_api_only)",
+        options: &[
+            OptionSpec::strings("types", &[]),
+            OptionSpec::boolean("public_api_only", false),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let types = options.strings("types", &[]);

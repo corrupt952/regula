@@ -510,6 +510,44 @@ const ESCAPING_CLOSURE: u64 = 2;
 const ASYNC_CLOSURE: u64 = 4;
 const SYNC_CLOSURE: u64 = 8;
 
+fn optional_generic_inner(file: &SourceFile, node: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let clause =
+        syntax.children(node).into_iter().find(|&part| syntax.kind(part) == NodeKind::GenericArgumentClause)?;
+    let clause_start = syntax.nodes[clause].start as usize;
+    let head: Vec<&str> = file
+        .code_of(node)
+        .iter()
+        .take_while(|&&token| file.code_token(token).start() < clause_start)
+        .map(|&token| file.code_text(token).trim_matches('`'))
+        .collect();
+    let is_optional = matches!(head.as_slice(), ["Optional"] | ["Swift", ".", "Optional"]);
+    if !is_optional {
+        return None;
+    }
+    let args = syntax.children(clause);
+    (args.len() == 1).then(|| args.first()).flatten()
+}
+
+fn typealias_rhs(file: &SourceFile, node: usize) -> Option<usize> {
+    let syntax = &file.syntax;
+    let name = file.code_of(node).first().map(|&token| file.code_text(token).trim_matches('`'))?;
+    let declared = file.bindings().declared_by(name, syntax.nodes[node].start as usize)?;
+    if file.decls[declared].kind != DeclKind::Typealias {
+        return None;
+    }
+    let start = file.decl_start(&file.decls[declared]);
+    let decl_node = syntax
+        .of_kind(NodeKind::Decl(PortKind::Typealias))
+        .find(|&candidate| syntax.nodes[candidate].start as usize == start)?;
+    syntax.children(decl_node).into_iter().find(|&part| {
+        !matches!(
+            syntax.kind(part),
+            NodeKind::Attribute | NodeKind::GenericParameterClause | NodeKind::GenericWhereClause
+        )
+    })
+}
+
 fn closure_effects(file: &SourceFile, parameter: usize) -> u64 {
     let syntax = &file.syntax;
     let written = syntax
@@ -518,24 +556,43 @@ fn closure_effects(file: &SourceFile, parameter: usize) -> u64 {
         .find(|&part| !matches!(syntax.kind(part), NodeKind::Attribute | NodeKind::InitializerClause));
     let Some(mut node) = written else { return 0 };
     let mut escaping = false;
+    let mut alias_depth = 8usize;
     loop {
         let parts = syntax.children(node);
         node = match syntax.kind(node) {
             NodeKind::AttributedType => {
                 escaping |= parts.iter().any(|part| {
                     syntax.kind(part) == NodeKind::Attribute
-                        && matches!(
-                            file.text[syntax.nodes[part].start as usize..syntax.nodes[part].end as usize].trim(),
-                            "@escaping" | "@Sendable"
-                        )
+                        && file.text[syntax.nodes[part].start as usize..syntax.nodes[part].end as usize].trim()
+                            == "@escaping"
                 });
                 let Some(inner) = parts.last() else { return 0 };
+                let inner_start = syntax.nodes[inner].start as usize;
+                escaping |= file
+                    .code_of(node)
+                    .iter()
+                    .take_while(|&&token| file.code_token(token).start() < inner_start)
+                    .any(|&token| file.code_text(token) == "inout");
                 inner
             }
             NodeKind::OptionalType | NodeKind::ImplicitlyUnwrappedOptionalType => {
                 escaping = true;
                 let Some(inner) = parts.first() else { return 0 };
                 inner
+            }
+            NodeKind::IdentifierType | NodeKind::MemberType => {
+                if let Some(inner) = optional_generic_inner(file, node) {
+                    escaping = true;
+                    inner
+                } else if syntax.kind(node) == NodeKind::IdentifierType
+                    && let Some(next_depth) = alias_depth.checked_sub(1)
+                    && let Some(rhs) = typealias_rhs(file, node)
+                {
+                    alias_depth = next_depth;
+                    rhs
+                } else {
+                    return 0;
+                }
             }
             NodeKind::TupleType if parts.len() == 1 => {
                 let Some(inner) = parts.first().and_then(|element| syntax.children(element).last()) else { return 0 };

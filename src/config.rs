@@ -215,6 +215,7 @@ pub struct Config {
     pub(crate) pending_norms: Option<bool>,
     pub(crate) lua: Vec<PathBuf>,
     pub(crate) lua_limits: LuaLimits,
+    resources: std::sync::OnceLock<std::sync::Arc<crate::resources::ResourceCache>>,
     pub(crate) norms: BTreeMap<String, NormSettings>,
     pub(crate) groups: Groups,
     pub(crate) overrides: Vec<Override>,
@@ -401,6 +402,7 @@ impl Config {
             pending_norms,
             lua,
             lua_limits,
+            resources: std::sync::OnceLock::new(),
             norms,
             groups,
             overrides,
@@ -413,6 +415,16 @@ impl Config {
             warnings: Vec::new(),
             origins: Origins::new(),
         })
+    }
+
+    pub(crate) fn resources(&self) -> std::sync::Arc<crate::resources::ResourceCache> {
+        std::sync::Arc::clone(
+            self.resources.get_or_init(|| std::sync::Arc::new(crate::resources::ResourceCache::new(self.root.clone()))),
+        )
+    }
+
+    pub(crate) fn lua_resources(&self) -> std::sync::Arc<crate::resources::ResourceCache> {
+        self.resources()
     }
 
     pub(crate) fn merges_default(&self, id: &str, key: &str) -> bool {

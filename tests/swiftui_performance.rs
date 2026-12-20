@@ -212,3 +212,186 @@ fn check_WithAnOnGeometryChangeDeclaredInAnotherFile_ReportsNoLayoutWrite() {
 
     assert!(!report.contains("[guarded-layout-write]"), "{report}");
 }
+
+#[test]
+fn check_WithRefinedSwiftUiNorms_ReportsEmptyViewMainActorAndUnrelatedComparisonGuards() {
+    let project = Project::temporary("swiftui-refined");
+    project.write("regula.toml", "pending_norms = \"enable\"\n");
+    project.write(
+        "Refined.swift",
+        "import SwiftUI
+
+struct Refined: View {
+  @State private var width: Float = 0
+  let isEnabled = true
+  let loadSendable = { try? Data(contentsOf: fileURL) }
+
+  var body: some View {
+    List {
+      ForEach(items) { item in
+        if item.visible { Text(item.name) } else { EmptyView() }
+      }
+    }
+    .onAppear {
+      Task.detached { @MainActor in _ = try? Data(contentsOf: fileURL) }
+      Task { @concurrent in _ = try? Data(contentsOf: fileURL) }
+    }
+    .onGeometryChange(for: Swift.Float.self, of: { Float($0.size.width) }) { newWidth in
+      if isEnabled == true { width = newWidth }
+    }
+    .onGeometryChange(for: CoreGraphics.CGFloat.self, of: { $0.size.width }) { newWidth in
+      if newWidth.isLess(than: 100) { width = Float(newWidth) }
+    }
+  }
+}
+",
+    );
+
+    let report = check(&project, &[]);
+
+    assert!(report.contains("Refined.swift:11:9: warning[foreach-constant-views]"), "{report}");
+    assert!(report.contains("Refined.swift:6:29: warning[sync-read-on-main]"), "{report}");
+    assert!(report.contains("Refined.swift:15:46: warning[sync-read-on-main]"), "{report}");
+    assert!(!report.contains("Refined.swift:16:"), "{report}");
+    assert!(report.contains("Refined.swift:19:30: warning[guarded-layout-write]"), "{report}");
+    assert!(!report.contains("Refined.swift:22:"), "{report}");
+}
+
+#[test]
+fn check_WithSwiftUiIdentityNorms_ReportsVolatileIdsAndRespectsCrossFileShadowing() {
+    let project = Project::temporary("swiftui-identity");
+    project.write("regula.toml", "pending_norms = \"enable\"\n");
+    project.write(
+        "Identity.swift",
+        "import SwiftUI
+
+struct VolatileView: View {
+  @State private var token = UUID()
+  var body: some View {
+    VStack {
+      Text(\"a\").id(UUID())
+      Text(\"b\").id(Date.now)
+      Text(\"c\").id(Int.random(in: 0..<10))
+      Text(\"d\").id(arc4random())
+      Text(\"e\").id(CFAbsoluteTimeGetCurrent())
+      Text(\"f\").id(CACurrentMediaTime())
+      Text(\"ok\").id(token)
+    }
+  }
+}
+
+struct UnstableItem: Identifiable {
+  var id: UUID { UUID() }
+}
+
+struct StableItem: Identifiable {
+  let id = UUID()
+  let name: String
+}
+
+struct ExtItem { let name: String }
+extension ExtItem: Identifiable {
+  var id: Date { Date.now }
+}
+",
+    );
+
+    let report = check(&project, &[]);
+
+    assert!(report.contains("Identity.swift:7:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:8:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:9:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:10:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:11:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(report.contains("Identity.swift:12:20: warning[swiftui-id-uuid]"), "{report}");
+    assert!(!report.contains("Identity.swift:13:"), "{report}");
+    assert!(report.contains("Identity.swift:19:18: warning[unstable-identifiable-id]"), "{report}");
+    assert!(!report.contains("Identity.swift:23:"), "{report}");
+    assert!(report.contains("Identity.swift:29:18: warning[unstable-identifiable-id]"), "{report}");
+
+    project.write("Shadow.swift", "struct Date {}\n");
+    let shadowed = check(&project, &[]);
+    assert!(shadowed.contains("Identity.swift:7:20: warning[swiftui-id-uuid]"), "{shadowed}");
+    assert!(!shadowed.contains("Identity.swift:8:20: warning[swiftui-id-uuid]"), "{shadowed}");
+    assert!(!shadowed.contains("Identity.swift:29:18: warning[unstable-identifiable-id]"), "{shadowed}");
+    assert!(shadowed.contains("Identity.swift:19:18: warning[unstable-identifiable-id]"), "{shadowed}");
+}
+
+#[test]
+fn check_WithNewSwiftUiPerfNorms_RespectsDefaultsAndCrossFileShadowing() {
+    let project = Project::temporary("swiftui-performance-norms");
+    project.write("regula.toml", "");
+    project.write(
+        "Perf.swift",
+        "import SwiftUI
+
+struct Rows: View {
+  let items: [Item]
+  var filteredItems: [Item] { items.filter { $0.isActive } }
+  var lightItems: [Item] { items }
+
+  var body: some View {
+    VStack {
+      ForEach(items.sorted { $0.name < $1.name }) { Text($0.name) }
+      ForEach(filteredItems) { Text($0.name) }
+      ForEach(lightItems) { Text($0.name) }
+    }
+  }
+}
+
+extension View {
+  @ViewBuilder
+  func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
+    if condition {
+      transform(self)
+    } else {
+      self
+    }
+  }
+
+  @ViewBuilder
+  func adapted() -> some View {
+    if #available(iOS 17, *) {
+      self.padding()
+    } else {
+      self
+    }
+  }
+}
+
+struct Card<Content: View>: View {
+  @ViewBuilder let content: () -> Content
+  let onTap: () -> Void
+  var body: some View { content() }
+}
+",
+    );
+
+    let undecided_report = check(&project, &[]);
+    assert!(!undecided_report.contains("[foreach-computed-data]"), "{undecided_report}");
+    assert!(!undecided_report.contains("[swiftui-conditional-modifier-extension]"), "{undecided_report}");
+    assert!(!undecided_report.contains("[swiftui-stored-view-closure]"), "{undecided_report}");
+
+    project.write("regula.toml", "pending_norms = \"enable\"\n");
+    let default_report = check(&project, &[]);
+    assert!(default_report.contains("Perf.swift:10:15: warning[foreach-computed-data]"), "{default_report}");
+    assert!(default_report.contains("Perf.swift:11:15: warning[foreach-computed-data]"), "{default_report}");
+    assert!(!default_report.contains("Perf.swift:12:"), "{default_report}");
+    assert!(
+        default_report.contains("Perf.swift:19:8: warning[swiftui-conditional-modifier-extension]"),
+        "{default_report}"
+    );
+    assert!(!default_report.contains("Perf.swift:28:"), "{default_report}");
+    assert!(!default_report.contains("[swiftui-stored-view-closure]"), "{default_report}");
+
+    project.write("regula.toml", "pending_norms = \"enable\"\n[norms.swiftui-stored-view-closure]\nenabled = true\n");
+    let enabled_report = check(&project, &[]);
+    assert!(enabled_report.contains("Perf.swift:38:20: warning[swiftui-stored-view-closure]"), "{enabled_report}");
+    assert!(!enabled_report.contains("Perf.swift:39:"), "{enabled_report}");
+
+    project.write("Shadow.swift", "struct ForEach<T> {}\nprotocol View {}\n");
+    let shadowed_report = check(&project, &[]);
+    assert!(!shadowed_report.contains("[foreach-computed-data]"), "{shadowed_report}");
+    assert!(!shadowed_report.contains("[swiftui-conditional-modifier-extension]"), "{shadowed_report}");
+    assert!(!shadowed_report.contains("[swiftui-stored-view-closure]"), "{shadowed_report}");
+}

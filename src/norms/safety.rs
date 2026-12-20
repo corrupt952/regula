@@ -32,6 +32,7 @@ impl Norm for NoForceCast {
         group: Safety,
         description: "Cast with `as?` and handle the miss instead of `as!` (option: enforced_style)",
         source: Community,
+        options: &[crate::norm::OptionSpec::style("enforced_style", "supported_styles", FORCE_STYLES)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let style = options.style("enforced_style", "supported_styles", FORCE_STYLES);
@@ -79,6 +80,7 @@ impl Norm for NoForceTry {
         group: Safety,
         description: "Handle the error (`do`/`catch`, `try?`, or throw) instead of `try!` (option: enforced_style)",
         source: Community,
+        options: &[crate::norm::OptionSpec::style("enforced_style", "supported_styles", FORCE_STYLES)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let style = options.style("enforced_style", "supported_styles", FORCE_STYLES);
@@ -122,6 +124,7 @@ impl Norm for FatalErrorMessage {
         group: Safety,
         description: "Give `fatalError` a message that says what broke; `calls` also names `preconditionFailure` or `assertionFailure` (option: calls)",
         source: Community,
+        options: &[crate::norm::OptionSpec::strings("calls", &["fatalError"])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let calls = options.strings("calls", &["fatalError"]);
@@ -172,7 +175,7 @@ impl Norm for FatalErrorMessage {
                 "func fatalError() {}",
                 "reporter.fatalError()",
             ]),
-            invalid: strings(&["fatalError()", "default:\n  fatalError()", "fatalError(\"\")"]),
+            invalid: strings(&["fatalError()", "switch x {\ndefault:\n  fatalError()\n}", "fatalError(\"\")"]),
             ..Examples::default()
         }
     }
@@ -191,7 +194,11 @@ impl Norm for FatalErrorMessage {
                     "func preconditionFailure() {}",
                     "reporter.assertionFailure()",
                 ]),
-                invalid: strings(&["fatalError()", "preconditionFailure()", "default:\n  assertionFailure()"]),
+                invalid: strings(&[
+                    "fatalError()",
+                    "preconditionFailure()",
+                    "switch x {\ndefault:\n  assertionFailure()\n}",
+                ]),
                 ..Examples::default()
             },
         )]

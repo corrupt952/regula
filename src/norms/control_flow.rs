@@ -1,7 +1,7 @@
 use super::nodes::{bare, code_slice, node_text};
 use super::{removal_of, strings};
 use crate::module::Query;
-use crate::norm::{Edit, Examples, Norm, Options, Reporter, StyleExamples, style_examples};
+use crate::norm::{Edit, Examples, Norm, OptionSpec, Options, Reporter, StyleExamples, style_examples};
 use crate::swiftparse::parser::DeclKind as PortKind;
 use crate::syntax::{DeclKind, NodeKind, SourceFile};
 
@@ -223,6 +223,8 @@ fn forbids_trailing_closure(file: &SourceFile, call: usize) -> bool {
     false
 }
 
+const TRAILING_CLOSURE_STYLES: &[&str] = &["unlabeled", "single_closure"];
+
 pub(super) struct TrailingClosure;
 
 impl Norm for TrailingClosure {
@@ -235,9 +237,10 @@ impl Norm for TrailingClosure {
         ],
         source: Community,
         autocorrect: Unsafe,
+        options: &[OptionSpec::style("enforced_style", "supported_styles", TRAILING_CLOSURE_STYLES)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        let style = options.style("enforced_style", "supported_styles", &["unlabeled", "single_closure"]);
+        let style = options.style("enforced_style", "supported_styles", TRAILING_CLOSURE_STYLES);
         let syntax = &file.syntax;
         for call in syntax.of_kind(NodeKind::FunctionCallExpr) {
             let parts = syntax.children(call);
@@ -494,6 +497,8 @@ fn is_plain_expression(file: &SourceFile, diverging: &Diverging, item: usize) ->
     !statement && !assigns && !diverging.ends(item)
 }
 
+const OMIT_RETURN_STYLES: &[&str] = &["omit", "explicit"];
+
 pub(super) struct OmitExplicitReturn;
 
 impl Norm for OmitExplicitReturn {
@@ -504,9 +509,10 @@ impl Norm for OmitExplicitReturn {
         source: Community,
         on_by_default: false,
         autocorrect: Safe,
+        options: &[OptionSpec::style("enforced_style", "supported_styles", OMIT_RETURN_STYLES)],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
-        let style = options.style("enforced_style", "supported_styles", &["omit", "explicit"]);
+        let style = options.style("enforced_style", "supported_styles", OMIT_RETURN_STYLES);
         let syntax = &file.syntax;
         if style == "omit" {
             for statement in syntax.of_kind(NodeKind::ReturnStmt) {
@@ -575,7 +581,7 @@ impl Norm for OmitExplicitReturn {
                 "let g = { $0 + 1 }",
                 "func f() -> Int {\n  let x = 1\n  return x\n}",
                 "func f() {\n  guard a else { return }\n  g()\n}",
-                "init?() { return nil }",
+                "struct S {\n  init?() { return nil }\n}",
             ]),
             invalid: strings(&[
                 "func f() -> Int { return 1 }",

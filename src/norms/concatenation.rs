@@ -1,8 +1,7 @@
 use super::control_flow::has_comment_between;
 use super::nodes::{node_code, node_range, node_text};
 use super::references::{
-    Lookup, Resolved, declaration, declared_elsewhere, declared_elsewhere_any, plain_storage, plus_overloaded_here,
-    resolve,
+    Lookup, PlusOverloads, Resolved, declaration, declared_elsewhere, declared_elsewhere_any, plain_storage, resolve,
 };
 use super::strings;
 use crate::module::Query;
@@ -29,6 +28,7 @@ impl Norm for ConcatenationReassignment {
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
+        let plus = PlusOverloads::of(file);
         for assignment in syntax.of_kind(NodeKind::AssignmentExpr) {
             let Some(sequence) =
                 syntax.parent(assignment).filter(|&parent| syntax.kind(parent) == NodeKind::SequenceExpr)
@@ -62,7 +62,7 @@ impl Norm for ConcatenationReassignment {
                 }
                 _ => continue,
             };
-            if plus_overloaded_here(file, nominal) || !appends_in_place(file, target) {
+            if plus.overloaded(nominal) || !appends_in_place(file, target) {
                 continue;
             }
             let (start, target_end) = node_range(file, target);
@@ -743,5 +743,50 @@ mod tests {
         let (count, edits) = findings(source);
         assert_eq!(count, 1);
         assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn concatenationReassignment_WithNamedDidSetParameter_ReportsNothing() {
+        for source in [
+            "final class Feed {\n  var items: [Int] = [] {\n    didSet(prev) {\n      print(prev.count)\n    }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+            "final class Feed {\n  var items: [Int] = [] {\n    didSet(prev) {\n      print(\"changed\")\n    }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+            "final class Feed {\n  var items: [Int] = [] {\n    didSet(oldValue) {\n      print(\"changed\")\n    }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+            "final class Feed {\n  var items: [Int] = [] {\n    willSet(next) {\n      print(\"will\")\n    }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+        ] {
+            assert_eq!(findings(source).0, 0, "{source}");
+        }
+
+        let user = "extension Feed {\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}\n";
+        for declaration in [
+            "final class Feed {\n  var items: [Int] = [] {\n    didSet(prev) { print(prev.count) }\n  }\n}\n",
+            "final class Feed {\n  var items: [Int] = [] {\n    didSet(prev) { print(\"changed\") }\n  }\n}\n",
+        ] {
+            let found = crate::module::settled(ConcatenationReassignment, &[user, declaration]);
+            assert_eq!(found[0].len(), 0, "{declaration}");
+        }
+
+        for source in [
+            "final class Feed {\n  static let oldValue = 1\n  var items: [Int] = [] {\n    didSet { print(Self.oldValue) }\n  }\n  func add(_ more: [Int]) {\n    items = items + more\n  }\n}",
+            "let oldValue = \"\"\nfinal class Feed {\n  var text: String = oldValue {\n    didSet { print(text) }\n  }\n  func add(_ line: String) {\n    text = text + line\n  }\n}",
+        ] {
+            assert_eq!(findings(source).0, 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn concatenationReassignment_WithManyDeclsAndAssignments_StaysFast() {
+        use std::fmt::Write;
+        let mut source = String::new();
+        for i in 0..800 {
+            let _ = writeln!(source, "struct S{i} {{ var x = {i} }}");
+        }
+        source.push_str("func f(_ x: String) {\n  var s = \"\"\n");
+        for _ in 0..800 {
+            source.push_str("  s = s + x\n");
+        }
+        source.push_str("}\n");
+        let started = std::time::Instant::now();
+        assert_eq!(findings(&source).0, 800);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
     }
 }

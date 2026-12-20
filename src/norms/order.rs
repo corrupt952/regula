@@ -1,6 +1,6 @@
 use super::strings;
 use crate::module::Query;
-use crate::norm::{Edit, Examples, Norm, Options, Reporter, StyleExamples, style_examples};
+use crate::norm::{Edit, Examples, Norm, OptionSpec, Options, Reporter, StyleExamples, style_examples};
 use crate::syntax::TokenKind;
 use crate::syntax::{Decl, DeclKind, SourceFile};
 use std::collections::BTreeMap;
@@ -128,8 +128,14 @@ type CachedPlan = (BTreeMap<String, toml::Value>, Arc<Plan>);
 
 static PLAN: RwLock<Option<CachedPlan>> = RwLock::new(None);
 
+const STYLES: &[&str] = &["kinds", "sections", "visibility"];
+const KIND_TYPES: &[&str] = &["class", "struct", "enum", "actor", "extension", "protocol"];
+
 fn plan(options: &Options) -> Result<Arc<Plan>, String> {
-    let cacheable = options.read.is_none() && options.errors.is_none();
+    #[cfg(test)]
+    let cacheable = options.read.is_none();
+    #[cfg(not(test))]
+    let cacheable = true;
     if cacheable
         && let Ok(cached) = PLAN.read()
         && let Some((values, plan)) = cached.as_ref()
@@ -146,7 +152,7 @@ fn plan(options: &Options) -> Result<Arc<Plan>, String> {
 
 fn read_plan(options: &Options) -> Result<Plan, String> {
     let owned = |names: Vec<&str>| names.into_iter().map(str::to_string).collect::<Vec<String>>();
-    let style = options.style("enforced_style", "supported_styles", &["kinds", "sections", "visibility"]);
+    let style = options.style("enforced_style", "supported_styles", STYLES);
     if style == "kinds" {
         let order = options.strings("order", KIND_ORDER);
         let groups: Vec<Vec<String>> = order
@@ -159,7 +165,7 @@ fn read_plan(options: &Options) -> Result<Plan, String> {
             }
         }
         let sections = groups.iter().map(|group| group.first().map_or("Members", |name| kind_names(name).2)).collect();
-        let types = options.strings("types", &["class", "struct", "enum", "actor", "extension", "protocol"]);
+        let types = options.strings("types", KIND_TYPES);
         return Ok(Plan { layout: Layout::Kinds { groups, sections }, types: owned(types) });
     }
     let by_visibility = style == "visibility";
@@ -256,6 +262,14 @@ impl Norm for MemberOrder {
         on_by_default: false,
         description: "Order a type's members by kind (case, type alias, subtype, type property, instance property, IBInspectable, IBOutlet, initializer, type method, view lifecycle method, IBAction, other method, subscript, deinitializer); `enforced_style = \"sections\"` orders by named sections instead (cases, type aliases, nested types, static properties, properties, initialization, body, subviews, tests, public methods, private methods), and `\"visibility\"` by access level first (cases, lifecycle, open, public, package, internal, fileprivate, private) and by those sections within each (options: enforced_style, order, types)",
         autocorrect: Unsafe,
+        options: &[
+            OptionSpec::style("enforced_style", "supported_styles", STYLES),
+            OptionSpec::strings("order", KIND_ORDER),
+            OptionSpec::strings("types", KIND_TYPES),
+        ],
+    }
+    fn validate_options(&self, options: &Options) -> Result<(), String> {
+        read_plan(options).map(|_| ())
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let plan = plan(options)?;
@@ -357,7 +371,7 @@ impl Norm for MemberOrder {
             invalid: strings(&[
                 "struct S {\n  func run() {}\n  static func make() -> S { S() }\n}",
                 "struct S {\n  func run() {}\n  let a = 1\n}",
-                "extension S {\n  deinit {}\n  subscript(i: Int) -> Int { i }\n}",
+                "class S {\n  deinit {}\n  subscript(i: Int) -> Int { i }\n}",
             ]),
             fixed: vec![
                 (

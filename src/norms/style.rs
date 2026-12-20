@@ -2,7 +2,7 @@ use super::control_flow::has_comment_between;
 use super::nodes::{report_use, uses_of};
 use super::{report_name, strings};
 use crate::module::Query;
-use crate::norm::{Edit, Examples, Norm, Options, Reporter, StyleExamples, style_examples};
+use crate::norm::{Edit, Examples, Norm, OptionSpec, Options, Reporter, StyleExamples, style_examples};
 use crate::syntax::{Context, Decl, DeclKind, SourceFile};
 
 pub(super) struct FinalClass;
@@ -14,6 +14,10 @@ impl Norm for FinalClass {
         on_by_default: false,
         description: "Mark a class `final`; compose instead of inheriting; `final_or_open` (default) also takes an `open` class, `final` takes only `final` (options: allowed, enforced_style)",
         source: Community,
+        options: &[
+            OptionSpec::strings("allowed", &[]),
+            OptionSpec::style("enforced_style", "supported_styles", &["final_or_open", "final"]),
+        ],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let allowed = options.strings("allowed", &[]);
@@ -50,7 +54,7 @@ impl Norm for FinalClass {
                 "open class Base {}",
                 "@MainActor\nfinal class SettingsViewModel {}",
                 "actor Cache {}",
-                "struct S {\n  class func make() -> S { S() }\n}",
+                "extension S {\n  class func make() -> S { S() }\n}",
                 "class Base {}\nfinal class Child: Base {}",
                 "class Base<T> {}\nfinal class Child: Base<Int>, Sendable {}",
                 "enum Storage {\n  class Object {}\n}\nfinal class Child: Storage.Object {}",
@@ -83,6 +87,7 @@ impl Norm for RedundantTypeAnnotation {
         group: Style,
         description: "Remove a redundant type: by default (`infer_locals_only`) a local drops the annotation the value already gives (`let name: String = \"x\"`, `let grid: Grid = Grid()`) and a property keeps it and writes `let grid: Grid = .init()`; `inferred` drops it everywhere, `explicit` keeps it everywhere (option: enforced_style)",
         autocorrect: Safe,
+        options: &[OptionSpec::style("enforced_style", "supported_styles", &["infer_locals_only", "inferred", "explicit"])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let style = options.style("enforced_style", "supported_styles", &["infer_locals_only", "inferred", "explicit"]);
@@ -303,6 +308,7 @@ impl Norm for NoPrint {
         group: Lint,
         description: "Log through the app's logger instead of `print`, `debugPrint`, `dump` or `_printChanges`; a command-line program whose output is its job turns the norm off for those files (option: calls)",
         source: Community,
+        options: &[OptionSpec::strings("calls", &["print", "debugPrint", "dump", "_printChanges"])],
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let calls = options.strings("calls", &["print", "debugPrint", "dump", "_printChanges"]);
