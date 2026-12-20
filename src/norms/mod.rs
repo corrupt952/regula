@@ -26,6 +26,8 @@ mod log_only_catch;
 mod loops;
 mod metrics;
 mod naming;
+mod no_periodic_timer;
+mod no_silent_try;
 mod nodes;
 mod numbers;
 mod order;
@@ -115,6 +117,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(concurrency::NoBlockingSleepInAsync),
         Box::new(safety::NoForceCast),
         Box::new(safety::NoForceTry),
+        Box::new(no_silent_try::NoSilentTry),
+        Box::new(no_periodic_timer::NoPeriodicTimer),
         Box::new(concatenation::ConcatenationReassignment),
         Box::new(safety::FatalErrorMessage),
         Box::new(safety::ClassDelegateProtocol),
