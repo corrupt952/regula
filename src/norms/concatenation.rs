@@ -23,9 +23,6 @@ impl Norm for ConcatenationReassignment {
         autocorrect: Safe,
         scan_needs: crate::module::ScanNeeds::NOMINALS.with(crate::module::ScanNeeds::PLUS_OPERANDS),
     }
-    fn pending(&self) -> bool {
-        true
-    }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
         let plus = PlusOverloads::of(file);

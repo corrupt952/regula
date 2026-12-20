@@ -1754,8 +1754,36 @@ fn check_WithUndecidedPendingNorms_NamesThemOnStandardError() {
 
     let notice = stderr(&output);
     assert!(notice.contains("regula: pending norms are off until regula.toml decides on them"), "{notice}");
-    for id in ["foreach-constant-views", "sync-read-on-main", "guarded-layout-write"] {
+    for id in [
+        "no-blocking-sleep-in-async",
+        "dispatch-global-async-in-loop",
+        "no-userdefaults-synchronize",
+        "array-copy-in-loop",
+        "stored-substring-property",
+        "xcstrings-localization",
+        "calayer-shadow-without-path",
+        "regex-in-loop",
+        "formatter-in-computed-property",
+        "ephemeral-url-session",
+        "unstable-identifiable-id",
+        "foreach-computed-data",
+        "swiftui-conditional-modifier-extension",
+        "uttype-exported-declaration",
+    ] {
         assert!(notice.contains(id), "{id}: {notice}");
+    }
+    for id in [
+        "no-semaphore-async-bridge",
+        "no-dispatch-sync-in-async",
+        "foreach-constant-views",
+        "sync-read-on-main",
+        "guarded-layout-write",
+        "concatenation-reassignment",
+        "string-count-in-loop",
+        "array-remove-first-in-loop",
+        "dictionary-default-subscript",
+    ] {
+        assert!(!notice.contains(id), "{id} should no longer be pending: {notice}");
     }
 }
 

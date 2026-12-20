@@ -231,9 +231,6 @@ impl Norm for NoSemaphoreAsyncBridge {
         references: &["https://developer.apple.com/videos/play/wwdc2021/10254/"],
         source: Community,
     }
-    fn pending(&self) -> bool {
-        true
-    }
     fn default_exclude(&self) -> Vec<String> {
         strings(&["**/*Tests.swift", "**/Tests/**", "**/*Tests/**"])
     }
@@ -566,9 +563,6 @@ impl Norm for NoDispatchSyncInAsync {
         references: &["https://developer.apple.com/videos/play/wwdc2021/10254/"],
         source: Community,
         options: &[crate::norm::OptionSpec::boolean("report_main_sync_outside_async", false)],
-    }
-    fn pending(&self) -> bool {
-        true
     }
     fn check(&self, file: &SourceFile, options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
@@ -3260,10 +3254,12 @@ mod tests {
     }
 
     #[test]
-    fn noDispatchSyncInAsync_IsPendingAndChecksEveryPathByDefault() {
-        assert!(NoDispatchSyncInAsync.pending());
+    fn noDispatchSyncInAsync_IsEnabledByDefaultAndChecksEveryPath() {
+        assert!(!NoDispatchSyncInAsync.pending());
+        assert!(NoDispatchSyncInAsync.on_by_default());
         assert!(NoDispatchSyncInAsync.default_exclude().is_empty());
-        assert!(NoSemaphoreAsyncBridge.pending());
+        assert!(!NoSemaphoreAsyncBridge.pending());
+        assert!(NoSemaphoreAsyncBridge.on_by_default());
     }
 
     #[test]

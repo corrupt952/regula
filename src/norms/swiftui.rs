@@ -646,9 +646,6 @@ impl Norm for ForEachConstantViews {
         ],
         source: Community,
     }
-    fn pending(&self) -> bool {
-        true
-    }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
         if !file.text.contains("ForEach") {
@@ -2467,9 +2464,6 @@ impl Norm for SyncReadOnMain {
         ],
         source: Community,
     }
-    fn pending(&self) -> bool {
-        true
-    }
     fn default_exclude(&self) -> Vec<String> {
         strings(&["**/*Tests.swift", "**/Tests/**", "**/*Tests/**"])
     }
@@ -3146,9 +3140,6 @@ impl Norm for GuardedLayoutWrite {
             "https://developer.apple.com/documentation/swiftui/view/ongeometrychange(for:of:action:)",
         ],
         source: Community,
-    }
-    fn pending(&self) -> bool {
-        true
     }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         #[expect(clippy::disallowed_methods, reason = "a quick rejection; the tree decides")]
@@ -7090,10 +7081,13 @@ extension Row {
     }
 
     #[test]
-    fn foreachConstantViews_IsPending() {
-        assert!(ForEachConstantViews.pending());
-        assert!(SyncReadOnMain.pending());
-        assert!(GuardedLayoutWrite.pending());
+    fn foreachConstantViews_AndSiblingSwiftUiNorms_HaveExpectedPendingState() {
+        assert!(!ForEachConstantViews.pending());
+        assert!(ForEachConstantViews.on_by_default());
+        assert!(!SyncReadOnMain.pending());
+        assert!(SyncReadOnMain.on_by_default());
+        assert!(!GuardedLayoutWrite.pending());
+        assert!(GuardedLayoutWrite.on_by_default());
         assert!(UnstableIdentifiableId.pending());
         assert!(ForEachComputedData.pending());
         assert!(SwiftUiConditionalModifierExtension.pending());
@@ -8351,7 +8345,8 @@ extension Row {
     fn syncReadOnMain_LeavesTestFilesOutByDefault() {
         let excluded = SyncReadOnMain.default_exclude();
         assert_eq!(excluded, ["**/*Tests.swift", "**/Tests/**", "**/*Tests/**"]);
-        assert!(!SyncReadOnMain.on_by_default() || SyncReadOnMain.pending());
+        assert!(SyncReadOnMain.on_by_default());
+        assert!(!SyncReadOnMain.pending());
     }
 
     fn panel(properties: &str, modifier: &str) -> String {

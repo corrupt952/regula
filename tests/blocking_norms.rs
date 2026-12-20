@@ -70,22 +70,22 @@ fn unfiltered_stderr(project: &Project, arguments: &[&str]) -> String {
 }
 
 #[test]
-fn check_WithoutADecision_LeavesBothNormsOffAndNamesThemOnStandardError() {
-    let project = project("undecided", "");
+fn check_ByDefault_ReportsBothNormsWithoutNamingThemAsPending() {
+    let project = project("default", "");
 
     let lines = json(&project, &[]);
     let notice = unfiltered_stderr(&project, &["check"]);
 
-    assert_eq!(blocking(&lines), Vec::<String>::new());
-    assert_eq!(blocking_notice(&notice), format!("{NOTICE}{BRIDGE}, {SYNC}\n"));
+    assert_eq!(blocking(&lines), [BRIDGE_JSON, SYNC_JSON]);
+    assert_eq!(blocking_notice(&notice), format!("{NOTICE}\n"));
 }
 
 #[test]
-fn check_WithEnablePending_ReportsBothNormsAtTheirExactRanges() {
+fn check_ByDefaultAndWithEnablePending_ReportsBothNormsAtTheirExactRanges() {
     let project = project("enable-flag", "");
 
-    let lines = json(&project, &["--enable-pending"]);
-    let text = stdout(&project.run(&["check", "--enable-pending"]));
+    let lines = json(&project, &[]);
+    let text = stdout(&project.run(&["check"]));
 
     let text_lines: Vec<&str> = text
         .lines()
@@ -106,37 +106,29 @@ fn check_WithPendingNormsEnabledInTheConfiguration_ReportsBothNorms() {
 }
 
 #[test]
-fn check_WithPendingNormsDisabled_ReportsNeitherAndPrintsNoNotice() {
+fn check_WithPendingNormsDisabled_StillReportsBothPromotedNormsWithoutNotice() {
     let configured = project("disable-config", "pending_norms = \"disable\"\n");
     let flagged = project("disable-flag", "");
 
-    assert_eq!(blocking(&json(&configured, &[])), Vec::<String>::new());
+    assert_eq!(blocking(&json(&configured, &[])), [BRIDGE_JSON, SYNC_JSON]);
     assert_eq!(unfiltered_stderr(&configured, &["check"]), "");
-    assert_eq!(blocking(&json(&flagged, &["--disable-pending"])), Vec::<String>::new());
+    assert_eq!(blocking(&json(&flagged, &["--disable-pending"])), [BRIDGE_JSON, SYNC_JSON]);
     assert_eq!(unfiltered_stderr(&flagged, &["check", "--disable-pending"]), "");
 }
 
 #[test]
-fn check_WithOneNormEnabledInItsTable_ReportsOnlyThatNormAndNamesTheOther() {
-    let bridge = project("table-bridge", "[norms.no-semaphore-async-bridge]\nenabled = true\n");
-    let sync = project("table-sync", "[norms.no-dispatch-sync-in-async]\nenabled = true\n");
+fn check_WithOneNormDisabledInItsTable_ReportsOnlyTheOtherWithoutNotice() {
+    let bridge_off = project("table-bridge-off", "[norms.no-semaphore-async-bridge]\nenabled = false\n");
+    let sync_off = project("table-sync-off", "[norms.no-dispatch-sync-in-async]\nenabled = false\n");
 
-    assert_eq!(blocking(&json(&bridge, &[])), [BRIDGE_JSON]);
-    assert_eq!(blocking_notice(&unfiltered_stderr(&bridge, &["check"])), format!("{NOTICE}{SYNC}\n"));
-    assert_eq!(blocking(&json(&sync, &[])), [SYNC_JSON]);
-    assert_eq!(blocking_notice(&unfiltered_stderr(&sync, &["check"])), format!("{NOTICE}{BRIDGE}\n"));
+    assert_eq!(blocking(&json(&bridge_off, &[])), [SYNC_JSON]);
+    assert_eq!(blocking_notice(&unfiltered_stderr(&bridge_off, &["check"])), format!("{NOTICE}\n"));
+    assert_eq!(blocking(&json(&sync_off, &[])), [BRIDGE_JSON]);
+    assert_eq!(blocking_notice(&unfiltered_stderr(&sync_off, &["check"])), format!("{NOTICE}\n"));
 }
 
 #[test]
-fn check_WithATableThatTurnsANormOff_LeavesItOffWithoutTheNotice() {
-    let project = project("table-off", "[norms.no-semaphore-async-bridge]\nenabled = false\n");
-
-    assert_eq!(blocking(&json(&project, &[])), Vec::<String>::new());
-    assert_eq!(blocking_notice(&unfiltered_stderr(&project, &["check"])), format!("{NOTICE}{SYNC}\n"));
-}
-
-#[test]
-fn check_WithOnly_RunsThePendingNormItNames() {
+fn check_WithOnly_RunsTheNormItNames() {
     let project = project("only", "");
 
     let bridge = json(&project, &["--only", BRIDGE]);
@@ -152,28 +144,35 @@ fn check_WithOnly_RunsThePendingNormItNames() {
 }
 
 #[test]
-fn check_WithExcept_LeavesTheNamedPendingNormOff() {
-    let flagged = project("except-flag", "");
-    let configured = project("except-config", "pending_norms = \"enable\"\n");
+fn check_WithExcept_LeavesTheNamedNormOff() {
+    let project = project("except-flag", "");
 
-    assert_eq!(blocking(&json(&flagged, &["--enable-pending", "--except", SYNC])), [BRIDGE_JSON]);
-    assert_eq!(blocking(&json(&flagged, &["--enable-pending", "--except", BRIDGE])), [SYNC_JSON]);
-    assert_eq!(blocking(&json(&configured, &["--except", &format!("{BRIDGE},{SYNC}")])), Vec::<String>::new());
+    assert_eq!(blocking(&json(&project, &["--except", SYNC])), [BRIDGE_JSON]);
+    assert_eq!(blocking(&json(&project, &["--except", BRIDGE])), [SYNC_JSON]);
+    assert_eq!(blocking(&json(&project, &["--except", &format!("{BRIDGE},{SYNC}")])), Vec::<String>::new());
 }
 
 #[test]
 fn check_WithBothNormsOn_LeavesTheOtherNormsOutputUnchanged() {
     let project = project("others", "");
 
-    let off = json(&project, &[]);
-    let on = json(&project, &["--enable-pending"]);
-    let text_off = stdout(&project.run(&["check"]));
-    let text_on_without_them =
-        stdout(&project.run(&["check", "--enable-pending", "--except", &format!("{BRIDGE},{SYNC}")]));
+    let off = json(&project, &["--except", &format!("{BRIDGE},{SYNC}")]);
+    let on = json(&project, &[]);
+    let text_off = stdout(&project.run(&["check", "--except", &format!("{BRIDGE},{SYNC}")]));
+    let text_on = stdout(&project.run(&["check"]));
+    let diagnostics = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.contains("warning[") || line.contains("error["))
+            .filter(|line| [BRIDGE, SYNC].iter().all(|norm| !line.contains(&format!("warning[{norm}]"))))
+            .map(str::to_string)
+            .collect()
+    };
 
     assert!(!others(&off).is_empty());
     assert_eq!(others(&on), off);
-    assert_eq!(text_on_without_them, text_off);
+    assert_eq!(diagnostics(&text_on), diagnostics(&text_off));
+    assert!(text_off.ends_with("4 warnings, 0 fixable\n"), "{text_off}");
+    assert!(text_on.ends_with("6 warnings, 0 fixable\n"), "{text_on}");
 }
 
 #[test]
@@ -184,10 +183,10 @@ fn check_WithOneJobOrEight_PrintsTheSameOutput() {
         project.write(&format!("Sources/App/Other{number}.swift"), OTHER);
     }
 
-    let serial = json(&project, &["--enable-pending", "--jobs", "1"]);
-    let parallel = json(&project, &["--enable-pending", "--jobs", "8"]);
-    let serial_text = stdout(&project.run(&["check", "--enable-pending", "--jobs", "1"]));
-    let parallel_text = stdout(&project.run(&["check", "--enable-pending", "--jobs", "8"]));
+    let serial = json(&project, &["--jobs", "1"]);
+    let parallel = json(&project, &["--jobs", "8"]);
+    let serial_text = stdout(&project.run(&["check", "--jobs", "1"]));
+    let parallel_text = stdout(&project.run(&["check", "--jobs", "8"]));
 
     assert_eq!(blocking(&serial).len(), 50);
     assert_eq!(serial, parallel);
@@ -198,15 +197,15 @@ fn check_WithOneJobOrEight_PrintsTheSameOutput() {
 fn fix_WithBothNormsOn_ChangesNoFile() {
     let project = project("fix", "");
 
-    let safe = project.run(&["fix", "--enable-pending", "--only", &format!("{BRIDGE},{SYNC}")]);
-    let unsafe_fix = project.run(&["fix", "--unsafe", "--enable-pending", "--only", &format!("{BRIDGE},{SYNC}")]);
-    let diff = project.run(&["fix", "--diff", "--enable-pending", "--only", &format!("{BRIDGE},{SYNC}")]);
+    let safe = project.run(&["fix", "--only", &format!("{BRIDGE},{SYNC}")]);
+    let unsafe_fix = project.run(&["fix", "--unsafe", "--only", &format!("{BRIDGE},{SYNC}")]);
+    let diff = project.run(&["fix", "--diff", "--only", &format!("{BRIDGE},{SYNC}")]);
 
     assert_eq!(safe.status.code(), Some(0), "{}", support::stderr(&safe));
     assert_eq!(unsafe_fix.status.code(), Some(0), "{}", support::stderr(&unsafe_fix));
     assert_eq!(stdout(&diff), "");
     assert_eq!(project.read("Sources/App/Loader.swift"), LOADER);
-    assert_eq!(blocking(&json(&project, &["--enable-pending"])), [BRIDGE_JSON, SYNC_JSON]);
+    assert_eq!(blocking(&json(&project, &[])), [BRIDGE_JSON, SYNC_JSON]);
 }
 
 #[test]

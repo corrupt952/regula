@@ -59,9 +59,6 @@ impl Norm for DictionaryDefaultSubscript {
             "https://stackoverflow.com/questions/52637092",
         ],
     }
-    fn pending(&self) -> bool {
-        true
-    }
     fn check(&self, file: &SourceFile, _options: &Options, reporter: &mut Reporter) -> Result<(), String> {
         let syntax = &file.syntax;
         let plus = PlusOverloads::of(file);
