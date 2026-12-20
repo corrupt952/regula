@@ -915,6 +915,7 @@ impl SourceFile {
     pub(crate) fn release_tree(&mut self) {
         self.tokens = Vec::new();
         self.code = Vec::new();
+        self.places = Vec::new();
         self.closing = Vec::new();
         self.decls = Vec::new();
         self.bound = Vec::new();
@@ -2205,5 +2206,18 @@ enum Mode: Int {
         );
         let names: Vec<_> = ext.decls.iter().filter_map(|d| d.name.as_deref()).collect();
         assert_eq!(names, ["MyModule::Foo", "MyModule::Bar"]);
+    }
+
+    #[test]
+    fn releaseTree_ClearsPlacesAlongsideOtherTreeBuffers() {
+        let mut file = SourceFile::parse("A.swift", "struct S { func f() -> Int { 1 } }\n".to_string());
+        assert!(!file.places.is_empty());
+
+        file.release_tree();
+
+        assert!(file.places.is_empty());
+        assert_eq!(file.places.capacity(), 0);
+        assert!(file.tokens.is_empty());
+        assert!(file.syntax.nodes.is_empty());
     }
 }

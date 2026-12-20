@@ -31,7 +31,9 @@ struct Name {
 
 #[derive(Debug)]
 struct Directive {
-    token: usize,
+    start: usize,
+    end: usize,
+    removal: Edit,
     kind: Kind,
     line: usize,
     word: String,
@@ -190,8 +192,12 @@ impl Suppressions {
         self.covering(norm, line).is_some()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.directives.is_empty()
+    pub(crate) fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.directives.iter().flat_map(|directive| {
+            [directive.start, directive.end, directive.removal.start, directive.removal.end]
+                .into_iter()
+                .chain(directive.names.iter().flat_map(|name| [name.start, name.end]))
+        })
     }
 
     pub(crate) fn reason_covering(&self, norm: &str, line: usize) -> Option<Option<String>> {
@@ -272,7 +278,7 @@ impl Suppressions {
             }
         }
         for (at, names) in redundant.iter().enumerate() {
-            self.report(file, at, names, false, REDUNDANT, &mut emit);
+            self.report(at, names, false, REDUNDANT, &mut emit);
         }
 
         let mut idle: Vec<Vec<usize>> = vec![Vec::new(); self.directives.len()];
@@ -282,7 +288,7 @@ impl Suppressions {
             }
         }
         for (at, names) in idle.iter().enumerate() {
-            self.report(file, at, names, true, REDUNDANT_ENABLE, &mut emit);
+            self.report(at, names, true, REDUNDANT_ENABLE, &mut emit);
         }
 
         for (index, cover) in self.covers.iter().enumerate() {
@@ -292,7 +298,7 @@ impl Suppressions {
             }
             let directive = &self.directives[cover.directive];
             let name = &directive.names[cover.name];
-            let (start, end) = span(file, directive, name);
+            let (start, end) = span(directive, name);
             emit(
                 MISSING_ENABLE,
                 start,
@@ -324,7 +330,6 @@ impl Suppressions {
 
     fn report(
         &self,
-        file: &SourceFile,
         at: usize,
         names: &[usize],
         enabling: bool,
@@ -335,7 +340,6 @@ impl Suppressions {
             return;
         }
         let directive = &self.directives[at];
-        let token = &file.tokens[directive.token];
         let word = &directive.word;
         if names.len() == directive.names.len() {
             let listed: Vec<String> = directive.names.iter().map(|name| format!("`{}`", name.text)).collect();
@@ -348,7 +352,7 @@ impl Suppressions {
             } else {
                 format!("Remove this `regula:{word}` comment; it suppresses no finding of {listed}.")
             };
-            emit(norm, token.start(), token.end(), message, vec![crate::norms::removal_of(file, directive.token)]);
+            emit(norm, directive.start, directive.end, message, vec![directive.removal.clone()]);
             return;
         }
         let Some(first_kept) = (0..directive.names.len()).find(|index| !names.contains(index)) else { return };
@@ -370,13 +374,8 @@ impl Suppressions {
     }
 }
 
-fn span(file: &SourceFile, directive: &Directive, name: &Name) -> (usize, usize) {
-    if name.start == name.end {
-        let token = &file.tokens[directive.token];
-        (token.start(), token.end())
-    } else {
-        (name.start, name.end)
-    }
+fn span(directive: &Directive, name: &Name) -> (usize, usize) {
+    if name.start == name.end { (directive.start, directive.end) } else { (name.start, name.end) }
 }
 
 fn parse(file: &SourceFile, index: usize) -> Option<Directive> {
@@ -421,7 +420,17 @@ fn parse(file: &SourceFile, index: usize) -> Option<Directive> {
     if names.is_empty() {
         names.push(Name { text: "all".to_string(), start: token.end(), end: token.end() });
     }
-    Some(Directive { token: index, kind, line: file.line_of(token.start()), word: word.to_string(), names, reason })
+    let removal = crate::norms::removal_of(file, index);
+    Some(Directive {
+        start: token.start(),
+        end: token.end(),
+        removal,
+        kind,
+        line: file.line_of(token.start()),
+        word: word.to_string(),
+        names,
+        reason,
+    })
 }
 
 pub(crate) fn renamed_warnings(file: &SourceFile) -> Vec<String> {
@@ -528,7 +537,7 @@ mod tests {
         let suppressions = Suppressions::read(&file);
         for (redundant, kept) in [([1, 2], "a"), ([0, 2], "b"), ([0, 1], "c")] {
             let mut edits = Vec::new();
-            suppressions.report(&file, 0, &redundant, false, REDUNDANT, &mut |_, _, _, _, fix| edits.extend(fix));
+            suppressions.report(0, &redundant, false, REDUNDANT, &mut |_, _, _, _, fix| edits.extend(fix));
             assert_eq!(edits.len(), redundant.len());
             assert_eq!(
                 crate::engine::apply(source, &edits.iter().collect::<Vec<_>>()),

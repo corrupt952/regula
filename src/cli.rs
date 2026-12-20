@@ -1717,9 +1717,18 @@ struct Checked {
     unjudged: Vec<String>,
 }
 
+#[expect(clippy::disallowed_methods, reason = "quick rejection for regula suppression prefix before reparsing")]
 fn unjudged(norms: &[Configured], file: &SourceFile) -> Vec<String> {
     if !norms.iter().any(|configured| configured.left_out) {
         return Vec::new();
+    }
+    if file.tokens.is_empty() && file.text.contains("// regula:") {
+        let reread = SourceFile::parse_in(&file.path, file.text.clone(), file.read_in());
+        return crate::suppression::Suppressions::read(&reread)
+            .unjudged(&reread, norms)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
     }
     crate::suppression::Suppressions::read(file).unjudged(file, norms).into_iter().map(str::to_string).collect()
 }
@@ -1896,6 +1905,7 @@ fn check_source(
             return Ok(Checked { failed: Some(format!("regula: {relative}: {error}")), ..Checked::default() });
         }
     };
+    let file_unjudged = placed.as_ref().map(|placed| placed.raw.unjudged(file, norms));
     type Listed = (crate::norm::Finding, Option<Option<String>>);
     let found = if shown.suppressed {
         engine::check_file_keeping_suppressed(norms, file, placed).map(|(kept, suppressed)| {
@@ -1973,7 +1983,7 @@ fn check_source(
     if file.has_errors() {
         mark_unreadable(&mut checked, file, format);
     }
-    checked.unjudged = unjudged(norms, file);
+    checked.unjudged = file_unjudged.unwrap_or_else(|| unjudged(norms, file));
     let renamed: Vec<String> = renamed.into_iter().map(|warning| format!("regula: {warning}")).collect();
     if !renamed.is_empty() {
         let notes = checked.note.take().into_iter().chain(renamed).collect::<Vec<_>>();
