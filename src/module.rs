@@ -3326,8 +3326,10 @@ impl Index {
         let mut pending = Vec::new();
         for root in roots {
             match mode {
-                Witness::Conformance | Witness::OutsideConformance => {
-                    pending.extend(self.conformances_of(root, target))
+                Witness::Conformance => pending.extend(self.conformances_of(root, target)),
+                Witness::OutsideConformance => {
+                    pending.extend(self.conformances_of(root, target));
+                    pending.extend_from_slice(graph.superclasses.at(root.0 as usize));
                 }
                 _ => pending.push(Parent::Local(root)),
             }
@@ -3337,22 +3339,24 @@ impl Index {
         let wanted = name_key(member);
         while let Some(parent) = pending.pop() {
             match parent {
-                Parent::Local(node) if visited.insert(node) && mode != Witness::OutsideConformance => {
-                    let symbol = self.symbols.get(graph.node(node).symbol);
-                    if symbol.kind == TypeKind::Protocol {
-                        let declared = if mode == Witness::Known {
-                            // The effect norms use the written protocol's simple name for this message variant.
-                            symbol.path == symbol.name
-                                && self.symbol_has_member(graph.node(node).symbol, member_key(symbol.path, member))
-                        } else {
-                            self.node_has_member(node, member, target)
-                        };
-                        if declared {
-                            return true;
+                Parent::Local(node) if visited.insert(node) => {
+                    if mode != Witness::OutsideConformance {
+                        let symbol = self.symbols.get(graph.node(node).symbol);
+                        if symbol.kind == TypeKind::Protocol {
+                            let declared = if mode == Witness::Known {
+                                // The effect norms use the written protocol's simple name for this message variant.
+                                symbol.path == symbol.name
+                                    && self.symbol_has_member(graph.node(node).symbol, member_key(symbol.path, member))
+                            } else {
+                                self.node_has_member(node, member, target)
+                            };
+                            if declared {
+                                return true;
+                            }
                         }
                     }
                     pending.extend(self.conformances_of(node, target));
-                    if matches!(mode, Witness::Any | Witness::Known) {
+                    if matches!(mode, Witness::Any | Witness::Known | Witness::OutsideConformance) {
                         pending.extend_from_slice(graph.superclasses.at(node.0 as usize));
                     }
                 }
@@ -4385,17 +4389,24 @@ impl Index {
     fn conformed_member(&self, name: &str, member: &str, module: usize) -> bool {
         let target = u32::try_from(module).unwrap_or(u32::MAX);
         let graph = self.inheritance();
-        let mut pending: Vec<_> =
-            self.roots(TypeRef::written(name), target).flat_map(|root| self.conformances_of(root, target)).collect();
+        let mut pending: Vec<_> = self
+            .roots(TypeRef::written(name), target)
+            .flat_map(|root| {
+                self.conformances_of(root, target).chain(graph.superclasses.at(root.0 as usize).iter().copied())
+            })
+            .collect();
         let mut seen = KeySet::default();
         while let Some(parent) = pending.pop() {
-            if let Parent::Local(protocol) = parent
-                && seen.insert(protocol)
+            if let Parent::Local(node) = parent
+                && seen.insert(node)
             {
-                if self.node_has_member(protocol, member, target) {
+                if self.symbols.get(graph.node(node).symbol).kind == TypeKind::Protocol
+                    && self.node_has_member(node, member, target)
+                {
                     return true;
                 }
-                pending.extend_from_slice(graph.adopted.at(protocol.0 as usize));
+                pending.extend(self.conformances_of(node, target));
+                pending.extend_from_slice(graph.superclasses.at(node.0 as usize));
             }
         }
         false
@@ -5515,7 +5526,17 @@ pub(crate) fn settled_with_sdk(
     sources: &[&str],
     facts: crate::sdk::Facts,
 ) -> Vec<Vec<crate::norm::Finding>> {
-    settle_findings(norm, sources, Vec::new(), &crate::norm::Options::default(), Some(facts))
+    settled_with_options_and_sdk(norm, sources, &crate::norm::Options::default(), facts)
+}
+
+#[cfg(test)]
+pub(crate) fn settled_with_options_and_sdk(
+    norm: impl crate::norm::Norm,
+    sources: &[&str],
+    options: &crate::norm::Options,
+    facts: crate::sdk::Facts,
+) -> Vec<Vec<crate::norm::Finding>> {
+    settle_findings(norm, sources, Vec::new(), options, Some(facts))
 }
 
 #[cfg(test)]
@@ -5551,7 +5572,7 @@ fn settle_findings(
                 shape.norm = norm.id();
             }
             for pending in reporter.pending.iter().filter(|pending| index.keeps(&pending.check, slot)) {
-                let found = pending.finding(&reporter.shapes, &reporter.names, &crate::norm::Options::default());
+                let found = pending.finding(&reporter.shapes, &reporter.names, options);
                 reporter.findings.push(found);
             }
             reporter.findings

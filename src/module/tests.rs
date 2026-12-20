@@ -1423,3 +1423,24 @@ fn closureEffects_WithSendableEscapingOptionalAndAliases_MatchesSwiftSemantics()
     assert!(!effect("aliasOptional", ClosureEffect::Inline));
     assert!(effect("aliasAsync", ClosureEffect::Async));
 }
+
+#[test]
+fn requiredOutsideTheRun_FollowsClassFirstParentLocalSubProtocolsAndSuperclassesWithoutRecordingGaps() {
+    let objc = "@protocol NSObject\n@end\n@protocol DragInfo <NSObject>\n@property BOOL animatesToDestination;\n@end\n";
+    let mut index = index(&["final class DirectClass: DragInfo {}\n\
+         protocol LocalDrag: DragInfo {}\n\
+         struct ViaLocalProto: LocalDrag {}\n\
+         class DragBase: NSObject, DragInfo {}\n\
+         final class DragSub: DragBase {}\n\
+         struct UnknownOnly: UnfetchedProto {}\n"]);
+    index.read_sdk(Some(std::sync::Arc::new(crate::sdk::Facts::known(&[]).with_objc(objc))));
+    let required = |owner: &str, member: &str| {
+        index.answers(&Query::RequiredOutsideTheRun(owner.to_string(), member.to_string()), 0)
+    };
+
+    assert!(required("DirectClass", "animatesToDestination"));
+    assert!(!required("DirectClass", "customFlag"));
+    assert!(required("ViaLocalProto", "animatesToDestination"));
+    assert!(required("DragSub", "animatesToDestination"));
+    assert!(!required("UnknownOnly", "animatesToDestination"));
+}
