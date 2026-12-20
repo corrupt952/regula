@@ -16,7 +16,9 @@ mod delegates;
 mod dictionary_default;
 mod dispatch_global_in_loop;
 mod ephemeral_url_session;
+mod fetch_in_loop;
 mod files;
+mod formatter_in_computed;
 mod idiom_norms;
 mod idioms;
 mod lint;
@@ -129,6 +131,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(safety::LockWithoutDeferUnlock),
         Box::new(safety::StringIndexOffsetInLoop),
         Box::new(safety::FormatterInLoop),
+        Box::new(formatter_in_computed::FormatterInComputedProperty),
+        Box::new(fetch_in_loop::FetchInLoop),
         Box::new(regex_in_loop::RegexInLoop),
         Box::new(ephemeral_url_session::EphemeralUrlSession),
         Box::new(calayer_shadow_path::CalayerShadowWithoutPath),
