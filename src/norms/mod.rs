@@ -4,6 +4,7 @@ mod array_copy_in_loop;
 mod array_removal;
 pub(crate) mod bindings;
 mod bugs;
+mod calayer_shadow_path;
 mod comments;
 mod composition;
 mod concatenation;
@@ -13,10 +14,13 @@ mod declarations;
 mod declarations_unused;
 mod delegates;
 mod dictionary_default;
+mod dispatch_global_in_loop;
+mod ephemeral_url_session;
 mod files;
 mod idiom_norms;
 mod idioms;
 mod lint;
+mod log_only_catch;
 mod loops;
 mod metrics;
 mod naming;
@@ -100,6 +104,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(concurrency::NoTaskDetached),
         Box::new(concurrency::TaskSleepNanoseconds),
         Box::new(concurrency::NoDispatchMainAsync),
+        Box::new(dispatch_global_in_loop::DispatchGlobalAsyncInLoop),
         Box::new(concurrency::NoSemaphoreAsyncBridge),
         Box::new(concurrency::NonisolatedExtension),
         Box::new(concurrency::NoDispatchSyncInAsync),
@@ -123,6 +128,8 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(safety::StringIndexOffsetInLoop),
         Box::new(safety::FormatterInLoop),
         Box::new(regex_in_loop::RegexInLoop),
+        Box::new(ephemeral_url_session::EphemeralUrlSession),
+        Box::new(calayer_shadow_path::CalayerShadowWithoutPath),
         Box::new(user_defaults::NoUserDefaultsSynchronize),
         Box::new(safety::StateNonObservableClass),
         Box::new(swiftui::SwiftUiIdUuid),
@@ -204,6 +211,7 @@ pub(crate) fn all() -> Vec<Box<dyn Norm>> {
         Box::new(bugs::RedundantNilCoalescing),
         Box::new(bugs::IdenticalBranches),
         Box::new(bugs::EmptyCatch),
+        Box::new(log_only_catch::LogOnlyCatch),
         Box::new(bugs::EmptyConditionalBody),
         Box::new(bugs::NeedlessBool),
         Box::new(bugs::UnusedOptionalBinding),
