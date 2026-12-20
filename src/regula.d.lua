@@ -284,7 +284,7 @@ function File:exprs(kind) end
 ---@field group regula.Group? the group whose [groups.NAME] settings apply to this norm; none by default
 ---@field include string[]? glob patterns the norm applies to by default
 ---@field options (string[]|table<string, regula.OptionType>)? the option names the norm accepts, as { "word" } for untyped names or { word = "string" } to check the value in regula.toml; both forms can be mixed
----@field setup (fun(options: table<string, any>): any)? called once per run, thread and settings of the norm (a path override that changes the options has its own), with the norm's options, before the first file; what it returns is passed to check as the third argument, so a norm builds from its options there instead of in every check. Build only from the options: nothing here may depend on a file
+---@field setup (fun(options: table<string, any>): any)? called once per run, thread and settings of the norm (a path override that changes the options has its own), with the norm's options, before the first file; what it returns is passed to check as the third argument, so a norm builds from its options and project resources (`regula.read_json`, `regula.read_plist`) there instead of in every check. Nothing here may depend on a Swift file
 ---@field check fun(file: regula.File, options: table<string, any>, state: any)
 ---@field examples regula.Examples?
 
@@ -303,3 +303,24 @@ function regula.match(pattern, text) end
 ---@param text string
 ---@return table<integer, string>? captures, with the whole match at index 0
 function regula.find(pattern, text) end
+
+---Reads and parses a JSON file (such as `Localizable.xcstrings`) relative to the project root (`root` in `regula.toml`).
+---Callable from both `setup` and `check`. The parsed file is cached once per run across threads, `setup` and `check`,
+---and each call returns an independent Lua value so mutating a returned table never affects other calls.
+---JSON objects map to Lua tables, arrays to 1-based tables, numbers to integers or floats, booleans to booleans, strings to strings, and `null` to `nil`.
+---Returns `nil` when the file does not exist.
+---Raises an error for empty, absolute, `..`, or symlink-escaping paths, directories, files exceeding 16 MiB, or invalid UTF-8 / JSON.
+---@param path string path relative to the project root
+---@return any?
+function regula.read_json(path) end
+
+---Reads and parses an Apple Property List file (XML 1.0 or OpenStep ASCII, such as `Info.plist`) relative to the project root (`root` in `regula.toml`).
+---Callable from both `setup` and `check`. The parsed file is cached once per run across threads, `setup` and `check`,
+---and each call returns an independent Lua value so mutating a returned table never affects other calls.
+---`<dict>` maps to a Lua table, `<array>` to a 1-based table, `<string>` to a string, `<integer>` to an integer, `<real>` to a float,
+---`<true/>`/`<false/>` to a boolean, `<date>` to an ISO 8601 string, and `<data>` to a raw byte string.
+---Returns `nil` when the file does not exist.
+---Raises an error for empty, absolute, `..`, or symlink-escaping paths, directories, files exceeding 16 MiB, binary plists (`bplist`), or malformed plists.
+---@param path string path relative to the project root
+---@return any?
+function regula.read_plist(path) end

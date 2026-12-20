@@ -170,7 +170,12 @@ impl WorkerNorms {
         // validated settings while giving each worker its own norm handles and Lua runtime.
         let mut all = crate::norms::all();
         if let Some(compiled) = &self.compiled_lua {
-            for norm in crate::lua::LuaRuntime::load_worker(compiled, &config.lua_limits, &self.lua_meta)? {
+            for norm in crate::lua::LuaRuntime::load_worker_in(
+                compiled,
+                &config.lua_limits,
+                &self.lua_meta,
+                config.lua_resources(),
+            )? {
                 if all.iter().any(|known| known.id() == norm.id()) {
                     continue;
                 }
@@ -195,7 +200,7 @@ impl WorkerNorms {
 
 fn append_lua(all: &mut Vec<Box<dyn Norm>>, config: &mut Config) -> Result<(), String> {
     if !config.lua.is_empty() {
-        for norm in crate::lua::LuaRuntime::load(&config.lua, &config.lua_limits)? {
+        for norm in crate::lua::LuaRuntime::load_in(&config.lua, &config.lua_limits, config.lua_resources())? {
             if let Some(built_in) = all.iter().find(|known| known.id() == norm.id()) {
                 warn_shadowed(norm.file(), norm.id());
                 leave_out_options(built_in.as_ref(), &norm, config);

@@ -10,7 +10,295 @@ use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value};
 use regex::Regex;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub(crate) const MAX_RESOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RESOURCE_CACHE_ENTRIES: usize = 1024;
+const MAX_SYMLINK_HOPS: usize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ResourceKind {
+    Json,
+    Plist,
+}
+
+enum CachedResource {
+    Missing,
+    Json(Arc<serde_json::Value>),
+    Plist(Arc<crate::plist::Value>),
+    Error(String),
+}
+
+type ResourceKey = (ResourceKind, PathBuf);
+type ResourceSlot = Arc<OnceLock<CachedResource>>;
+
+pub(crate) struct ResourceCache {
+    root: PathBuf,
+    canonical_root: OnceLock<Result<PathBuf, String>>,
+    entries: Mutex<HashMap<ResourceKey, ResourceSlot>>,
+    disk_reads: AtomicUsize,
+}
+
+impl std::fmt::Debug for ResourceCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceCache").field("root", &self.root).finish_non_exhaustive()
+    }
+}
+
+impl ResourceCache {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            canonical_root: OnceLock::new(),
+            entries: Mutex::new(HashMap::new()),
+            disk_reads: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_reads(&self) -> usize {
+        self.disk_reads.load(Ordering::Relaxed)
+    }
+
+    fn canonical_root(&self) -> Result<&Path, String> {
+        let resolved = self.canonical_root.get_or_init(|| {
+            std::fs::canonicalize(&self.root).map_err(|error| format!("project root {}: {error}", self.root.display()))
+        });
+        match resolved {
+            Ok(path) => Ok(path.as_path()),
+            Err(message) => Err(message.clone()),
+        }
+    }
+
+    fn load_cached(&self, kind: ResourceKind, raw: &str) -> Result<Option<ResourceSlot>, String> {
+        let normalized = normalize_resource_path(raw)?;
+        let slot = {
+            let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (kind, normalized.clone());
+            if let Some(existing) = entries.get(&key) {
+                Some(Arc::clone(existing))
+            } else if entries.len() < MAX_RESOURCE_CACHE_ENTRIES {
+                let created = Arc::new(OnceLock::new());
+                entries.insert(key, Arc::clone(&created));
+                Some(created)
+            } else {
+                None
+            }
+        };
+        if let Some(slot) = slot {
+            slot.get_or_init(|| self.load_uncached(kind, raw, &normalized));
+            Ok(Some(slot))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn load_uncached(&self, kind: ResourceKind, raw: &str, normalized: &Path) -> CachedResource {
+        let canonical_root = match self.canonical_root() {
+            Ok(root) => root,
+            Err(error) => return CachedResource::Error(error),
+        };
+        let resolved = match resolve_confined_path(canonical_root, normalized, raw) {
+            Ok(Some(path)) => path,
+            Ok(None) => return CachedResource::Missing,
+            Err(error) => return CachedResource::Error(error),
+        };
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+        let bytes = match read_bounded(&resolved, raw) {
+            Ok(bytes) => bytes,
+            Err(error) => return CachedResource::Error(error),
+        };
+        match kind {
+            ResourceKind::Json => {
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(text),
+                    Err(error) => return CachedResource::Error(format!("{raw}: invalid UTF-8: {error}")),
+                };
+                match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(value) => CachedResource::Json(Arc::new(value)),
+                    Err(error) => CachedResource::Error(format!("{raw}: invalid JSON: {error}")),
+                }
+            }
+            ResourceKind::Plist => match crate::plist::parse_bytes(&bytes) {
+                Ok(value) => CachedResource::Plist(Arc::new(value)),
+                Err(error) => CachedResource::Error(format!("{raw}: {error}")),
+            },
+        }
+    }
+
+    pub(crate) fn read_json(&self, raw: &str) -> Result<Option<Arc<serde_json::Value>>, String> {
+        let cached = self.load_cached(ResourceKind::Json, raw)?;
+        let uncached;
+        let entry = match &cached {
+            Some(slot) => slot.get().ok_or_else(|| "resource cache entry uninitialized".to_string())?,
+            None => {
+                let normalized = normalize_resource_path(raw)?;
+                uncached = self.load_uncached(ResourceKind::Json, raw, &normalized);
+                &uncached
+            }
+        };
+        match entry {
+            CachedResource::Missing => Ok(None),
+            CachedResource::Json(value) => Ok(Some(Arc::clone(value))),
+            CachedResource::Error(message) => Err(message.clone()),
+            CachedResource::Plist(_) => Err("resource cache kind mismatch".to_string()),
+        }
+    }
+
+    pub(crate) fn read_plist(&self, raw: &str) -> Result<Option<Arc<crate::plist::Value>>, String> {
+        let cached = self.load_cached(ResourceKind::Plist, raw)?;
+        let uncached;
+        let entry = match &cached {
+            Some(slot) => slot.get().ok_or_else(|| "resource cache entry uninitialized".to_string())?,
+            None => {
+                let normalized = normalize_resource_path(raw)?;
+                uncached = self.load_uncached(ResourceKind::Plist, raw, &normalized);
+                &uncached
+            }
+        };
+        match entry {
+            CachedResource::Missing => Ok(None),
+            CachedResource::Plist(value) => Ok(Some(Arc::clone(value))),
+            CachedResource::Error(message) => Err(message.clone()),
+            CachedResource::Json(_) => Err("resource cache kind mismatch".to_string()),
+        }
+    }
+}
+
+fn normalize_resource_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("resource path must not be empty".to_string());
+    }
+    if raw.as_bytes().contains(&0) {
+        return Err("resource path must not contain a NUL byte".to_string());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!("resource path {raw:?} must be relative to the project root"));
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!("resource path {raw:?} must not escape the project root with `..`"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("resource path {raw:?} must be relative to the project root"));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(format!("resource path {raw:?} must name a file inside the project root"));
+    }
+    Ok(normalized)
+}
+
+fn verify_broken_symlink_stays_inside(link_path: &Path, canonical_root: &Path, raw: &str) -> Result<(), String> {
+    let mut current = link_path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let target = std::fs::read_link(&current).map_err(|error| format!("{raw}: {error}"))?;
+        let mut next = if target.is_absolute() {
+            PathBuf::new()
+        } else {
+            let parent = current.parent().unwrap_or(canonical_root);
+            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+        };
+        for component in target.components() {
+            match component {
+                Component::RootDir => next.push(Component::RootDir.as_os_str()),
+                Component::Prefix(prefix) => next.push(prefix.as_os_str()),
+                Component::CurDir => {}
+                Component::Normal(part) => next.push(part),
+                Component::ParentDir => {
+                    if !target.is_absolute() && next == canonical_root {
+                        return Err(format!("resource path {raw:?} escapes the project root through a symbolic link"));
+                    }
+                    if !next.pop() {
+                        return Err(format!("resource path {raw:?} escapes the project root through a symbolic link"));
+                    }
+                }
+            }
+        }
+        if !next.starts_with(canonical_root) {
+            return Err(format!("resource path {raw:?} escapes the project root through a symbolic link"));
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                current = next;
+            }
+            Ok(_) => {
+                if let Ok(resolved) = std::fs::canonicalize(&next)
+                    && !resolved.starts_with(canonical_root)
+                {
+                    return Err(format!("resource path {raw:?} escapes the project root through a symbolic link"));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("{raw}: {error}")),
+        }
+    }
+    Err(format!("resource path {raw:?}: too many levels of symbolic links"))
+}
+
+fn resolve_confined_path(canonical_root: &Path, normalized: &Path, raw: &str) -> Result<Option<PathBuf>, String> {
+    let mut current = canonical_root.to_path_buf();
+    for component in normalized.components() {
+        let Component::Normal(part) = component else { continue };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(&current) {
+                Ok(resolved) => {
+                    if !resolved.starts_with(canonical_root) {
+                        return Err(format!("resource path {raw:?} escapes the project root through a symbolic link"));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    verify_broken_symlink_stays_inside(&current, canonical_root, raw)?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(format!("{raw}: {error}")),
+            },
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{raw}: {error}")),
+        }
+    }
+    match std::fs::canonicalize(&current) {
+        Ok(resolved) => {
+            if !resolved.starts_with(canonical_root) || resolved == canonical_root {
+                return Err(format!("resource path {raw:?} escapes the project root"));
+            }
+            Ok(Some(resolved))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{raw}: {error}")),
+    }
+}
+
+fn read_bounded(path: &Path, raw: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|error| format!("{raw}: {error}"))?;
+    let meta = file.metadata().map_err(|error| format!("{raw}: {error}"))?;
+    if !meta.is_file() {
+        return Err(format!("{raw}: not a regular file"));
+    }
+    if meta.len() > MAX_RESOURCE_BYTES {
+        return Err(format!("{raw}: file size ({} bytes) exceeds the {MAX_RESOURCE_BYTES} byte limit", meta.len()));
+    }
+    let capacity = usize::try_from(meta.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_RESOURCE_BYTES + 1).read_to_end(&mut bytes).map_err(|error| format!("{raw}: {error}"))?;
+    if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+        return Err(format!("{raw}: file size exceeds the {MAX_RESOURCE_BYTES} byte limit"));
+    }
+    Ok(bytes)
+}
 
 pub(crate) struct LuaRuntime {
     lua: Lua,
@@ -318,11 +606,21 @@ impl LuaRuntime {
         Ok(CompiledLua { prelude, chunks })
     }
 
+    #[cfg(test)]
     pub(crate) fn load(files: &[std::path::PathBuf], limits: &LuaLimits) -> Result<Vec<LuaNorm>, String> {
+        let root = files.first().and_then(|path| path.parent()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        Self::load_in(files, limits, Arc::new(ResourceCache::new(root)))
+    }
+
+    pub(crate) fn load_in(
+        files: &[std::path::PathBuf],
+        limits: &LuaLimits,
+        resources: Arc<ResourceCache>,
+    ) -> Result<Vec<LuaNorm>, String> {
         let lua = Self::sandbox().map_err(|error| format!("regula Lua sandbox: {error}"))?;
         let meter = Meter::install(&lua, limits).map_err(|error| format!("regula Lua limits: {error}"))?;
         let specs: Rc<RefCell<Vec<Spec>>> = Rc::new(RefCell::new(Vec::new()));
-        install(&lua, &specs, None).map_err(|error| format!("regula Lua API: {error}"))?;
+        install(&lua, &specs, None, Some(resources)).map_err(|error| format!("regula Lua API: {error}"))?;
         lua.load(PRELUDE).set_name("=regula prelude").exec().map_err(|error| format!("regula Lua prelude: {error}"))?;
         Self::seal(&lua).map_err(|error| format!("regula Lua sandbox: {error}"))?;
         let mut owners: Vec<String> = Vec::new();
@@ -353,16 +651,26 @@ impl LuaRuntime {
             .collect())
     }
 
+    #[cfg(test)]
     pub(crate) fn load_worker(
         compiled: &CompiledLua,
         limits: &LuaLimits,
         known: &[WorkerLuaMeta],
     ) -> Result<Vec<LuaNorm>, String> {
+        Self::load_worker_in(compiled, limits, known, Arc::new(ResourceCache::new(PathBuf::from("."))))
+    }
+
+    pub(crate) fn load_worker_in(
+        compiled: &CompiledLua,
+        limits: &LuaLimits,
+        known: &[WorkerLuaMeta],
+        resources: Arc<ResourceCache>,
+    ) -> Result<Vec<LuaNorm>, String> {
         let lua = Self::sandbox().map_err(|error| format!("regula Lua sandbox: {error}"))?;
         let meter = Meter::install(&lua, limits).map_err(|error| format!("regula Lua limits: {error}"))?;
         let specs: Rc<RefCell<Vec<Spec>>> = Rc::new(RefCell::new(Vec::new()));
         let meta: HashMap<&'static str, WorkerLuaMeta> = known.iter().map(|&item| (item.id, item)).collect();
-        install(&lua, &specs, Some(meta)).map_err(|error| format!("regula Lua API: {error}"))?;
+        install(&lua, &specs, Some(meta), Some(resources)).map_err(|error| format!("regula Lua API: {error}"))?;
         lua.load(&compiled.prelude)
             .set_name("=regula prelude")
             .exec()
@@ -511,7 +819,7 @@ return table.concat(out, "\n") .. "\n"
 pub(crate) fn dump(file: &SourceFile) -> Result<String, String> {
     let run = || -> mlua::Result<String> {
         let lua = Lua::new();
-        install(&lua, &Rc::new(RefCell::new(Vec::new())), None)?;
+        install(&lua, &Rc::new(RefCell::new(Vec::new())), None, None)?;
         lua.load(PRELUDE).set_name("=regula prelude").exec()?;
         register_file_class(&lua)?;
         let table = file_to_lua(&lua, file)?;
@@ -534,6 +842,7 @@ fn install(
     lua: &Lua,
     specs: &Rc<RefCell<Vec<Spec>>>,
     worker_meta: Option<HashMap<&'static str, WorkerLuaMeta>>,
+    resources: Option<Arc<ResourceCache>>,
 ) -> mlua::Result<()> {
     let regula = lua.create_table()?;
     let registry = Rc::clone(specs);
@@ -574,8 +883,95 @@ fn install(
             Ok(Value::Table(groups))
         })?,
     )?;
+    if let Some(resources) = resources {
+        let json_cache = Arc::clone(&resources);
+        regula.set(
+            "read_json",
+            lua.create_function(move |lua, path: Value| {
+                let Value::String(path) = path else {
+                    return Err(mlua::Error::runtime("read_json takes a path string"));
+                };
+                let path = path.to_str()?;
+                match json_cache.read_json(&path).map_err(mlua::Error::runtime)? {
+                    Some(value) => json_to_lua(lua, &value),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        let plist_cache = resources;
+        regula.set(
+            "read_plist",
+            lua.create_function(move |lua, path: Value| {
+                let Value::String(path) = path else {
+                    return Err(mlua::Error::runtime("read_plist takes a path string"));
+                };
+                let path = path.to_str()?;
+                match plist_cache.read_plist(&path).map_err(mlua::Error::runtime)? {
+                    Some(value) => plist_to_lua(lua, &value),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+    }
     lua.globals().set("regula", regula)?;
     Ok(())
+}
+
+fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
+    match value {
+        serde_json::Value::Null => Ok(Value::Nil),
+        serde_json::Value::Bool(flag) => Ok(Value::Boolean(*flag)),
+        serde_json::Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Ok(Value::Integer(integer))
+            } else if let Some(float) = number.as_f64() {
+                Ok(Value::Number(float))
+            } else {
+                Err(mlua::Error::runtime("JSON number out of range"))
+            }
+        }
+        serde_json::Value::String(text) => Ok(Value::String(lua.create_string(text)?)),
+        serde_json::Value::Array(items) => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for (index, item) in items.iter().enumerate() {
+                table.raw_seti(index + 1, json_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(table))
+        }
+        serde_json::Value::Object(map) => {
+            let table = lua.create_table_with_capacity(0, map.len())?;
+            for (key, item) in map {
+                table.raw_set(key.as_str(), json_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(table))
+        }
+    }
+}
+
+fn plist_to_lua(lua: &Lua, value: &crate::plist::Value) -> mlua::Result<Value> {
+    match value {
+        crate::plist::Value::Dict(map) => {
+            let table = lua.create_table_with_capacity(0, map.len())?;
+            for (key, item) in map {
+                table.raw_set(key.as_str(), plist_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(table))
+        }
+        crate::plist::Value::Array(items) => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for (index, item) in items.iter().enumerate() {
+                table.raw_seti(index + 1, plist_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(table))
+        }
+        crate::plist::Value::String(text) | crate::plist::Value::Date(text) => {
+            Ok(Value::String(lua.create_string(text)?))
+        }
+        crate::plist::Value::Integer(number) => Ok(Value::Integer(*number)),
+        crate::plist::Value::Real(number) => Ok(Value::Number(*number)),
+        crate::plist::Value::Boolean(flag) => Ok(Value::Boolean(*flag)),
+        crate::plist::Value::Data(bytes) => Ok(Value::String(lua.create_string(bytes)?)),
+    }
 }
 
 const PATTERN_CACHE_LIMIT: usize = 256;
@@ -4784,5 +5180,87 @@ let v = base()
             let found = run_norm(&format!("expr-bad-{name}"), &norm_with("bad-syntax", body), source);
             assert!(found.is_ok(), "{name}: {found:?}");
         }
+    }
+
+    #[test]
+    fn resourceCache_AcrossThreadsSetupAndCheck_ReadsDiskOnceAndIsolatesLuaTables() {
+        let root = std::env::temp_dir().join(format!("regula-lua-res-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Resources")).unwrap();
+        std::fs::write(root.join("Resources/data.json"), r#"{"name":"alpha","items":[1,2]}"#).unwrap();
+        std::fs::write(
+            root.join("Resources/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Flag</key><true/></dict></plist>",
+        )
+        .unwrap();
+        let norm_path = root.join("norm.lua");
+        std::fs::write(
+            &norm_path,
+            r#"
+regula.norm {
+  id = "cache-probe",
+  setup = function()
+    local j = regula.read_json("Resources/data.json")
+    local p = regula.read_plist("./Resources/Info.plist")
+    j.name = "mutated-in-setup"
+    p.Flag = false
+    return { ok = true }
+  end,
+  check = function(file)
+    local j = regula.read_json("./Resources/data.json")
+    local p = regula.read_plist("Resources/Info.plist")
+    assert(j.name == "alpha" and #j.items == 2, "json cache polluted")
+    assert(p.Flag == true, "plist cache polluted")
+    j.name = "mutated-in-check"
+    j.items[1] = 999
+    p.Flag = false
+    file:report { start = 0, finish = 0, message = j.name .. ":" .. tostring(p.Flag) }
+  end,
+}
+"#,
+        )
+        .unwrap();
+
+        let resources = Arc::new(ResourceCache::new(root.clone()));
+        let limits = LuaLimits::default().unwatched();
+        let main_norms =
+            LuaRuntime::load_in(std::slice::from_ref(&norm_path), &limits, Arc::clone(&resources)).unwrap();
+        let compiled = LuaRuntime::compile(std::slice::from_ref(&norm_path)).unwrap();
+        let meta = [WorkerLuaMeta {
+            id: main_norms[0].id(),
+            description: main_norms[0].description(),
+            severity: main_norms[0].default_severity(),
+            autocorrect: main_norms[0].autocorrect(),
+            url: main_norms[0].url(),
+            group: main_norms[0].group(),
+        }];
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for worker_id in 0..4 {
+                let compiled = &compiled;
+                let limits = &limits;
+                let meta = &meta;
+                let resources = Arc::clone(&resources);
+                handles.push(scope.spawn(move || {
+                    let norms = LuaRuntime::load_worker_in(compiled, limits, meta, resources).unwrap();
+                    let prepared = crate::norm::Prepared::default();
+                    for file_id in 0..3 {
+                        let file = SourceFile::parse(&format!("F{worker_id}_{file_id}.swift"), "let x = 1\n".into());
+                        let mut reporter = Reporter::new(norms[0].id(), Severity::Warning);
+                        reporter.prepared = Some(&prepared);
+                        norms[0].check(&file, &Options::default(), &mut reporter).unwrap();
+                        assert_eq!(reporter.findings.len(), 1);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        // One JSON disk read + one Plist disk read across all 4 threads, setup, and 12 check calls!
+        assert_eq!(resources.disk_reads(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

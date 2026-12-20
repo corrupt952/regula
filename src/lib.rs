@@ -56,6 +56,8 @@ pub(crate) mod norms;
 pub(crate) mod objc;
 pub(crate) mod obsolete;
 pub(crate) mod panic_probe;
+#[expect(clippy::disallowed_methods, reason = "parses Apple XML and OpenStep property list syntax as Apple defines it")]
+pub(crate) mod plist;
 pub(crate) mod preprocess;
 #[expect(
     clippy::disallowed_methods,

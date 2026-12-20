@@ -92,9 +92,9 @@ regula.norm {
 }
 ```
 
-List the file under `lua` in `regula.toml`. `regula types > .luals/regula.d.lua` prints the API for a Lua language server (including `file.tokens`, `file.decls`, and `file:exprs()` for parsed Swift expression trees), and `regula dump FILE` shows what a norm receives. [examples/](examples/) holds more norms.
+List the file under `lua` in `regula.toml`. `regula types > .luals/regula.d.lua` prints the API for a Lua language server (including `file.tokens`, `file.decls`, `file:exprs()` for parsed Swift expression trees, and `regula.read_json(path)` / `regula.read_plist(path)` for project resources such as `Localizable.xcstrings` and `Info.plist`), and `regula dump FILE` shows what a norm receives. [examples/](examples/) holds more norms.
 
-A norm gets no `io`, no `require`, no `debug` and of `os` only `os.clock`, so a norm from a project you do not trust cannot read or write files or start programs; `lua_timeout` and `lua_max_memory` stop one that runs too long or takes too much memory. Every Lua norm that checks a Swift file is handed the same `file` table, so a norm must not write to it.
+A norm gets no `io`, no `require`, no `debug` and of `os` only `os.clock`, so a norm from a project you do not trust cannot write files, read outside the project root, or start programs; `regula.read_json` and `regula.read_plist` only read regular files strictly inside the project root (up to 16 MiB, rejecting absolute paths, `..`, and escaping symlinks), cache each parsed file once per run across `setup`, `check`, and worker threads, and return `nil` when a file does not exist. `lua_timeout` and `lua_max_memory` stop a norm that runs too long or takes too much memory. Every Lua norm that checks a Swift file is handed the same `file` table, so a norm must not write to it.
 
 ## Editors
 
