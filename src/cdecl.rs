@@ -28,10 +28,20 @@ struct StmtDecl {
 #[derive(Clone, Debug)]
 struct Statement {
     raw: Box<str>,
-    obj_words: Box<[(u32, u32)]>,
-    fn_words: Box<[(u32, u32)]>,
-    decl: Option<StmtDecl>,
+    words: Box<[(u32, u32)]>,
+    fn_count: u32,
+    decl: Option<Box<StmtDecl>>,
     ambiguous: bool,
+}
+
+impl Statement {
+    fn fn_words(&self) -> &[(u32, u32)] {
+        &self.words[..self.fn_count as usize]
+    }
+
+    fn obj_words(&self) -> &[(u32, u32)] {
+        &self.words[self.fn_count as usize..]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -59,34 +69,55 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
-fn tokens(text: &[u8]) -> Vec<&str> {
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        let byte = text[at];
-        let start = at;
-        if byte.is_ascii_whitespace() || !byte.is_ascii() {
-            at += 1;
-            continue;
-        }
-        if is_word_byte(byte) {
-            while at < text.len() && (is_word_byte(text[at]) || (byte.is_ascii_digit() && text[at] == b'.')) {
-                at += 1;
-            }
-        } else if byte == b'"' || byte == b'\'' {
-            at += 1;
-            while at < text.len() && text[at] != byte && text[at] != b'\n' {
-                at += if text[at] == b'\\' { 2 } else { 1 };
-            }
-            at = (at + 1).min(text.len());
-        } else {
-            at += 1;
-        }
-        if let Ok(token) = std::str::from_utf8(&text[start..at]) {
-            found.push(token);
-        }
+#[derive(Clone)]
+struct TokenIter<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl<'a> TokenIter<'a> {
+    fn new(text: &'a [u8]) -> Self {
+        Self { text, at: 0 }
     }
-    found
+}
+
+impl<'a> Iterator for TokenIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let text = self.text;
+        while self.at < text.len() {
+            let byte = text[self.at];
+            let start = self.at;
+            if byte.is_ascii_whitespace() || !byte.is_ascii() {
+                self.at += 1;
+                continue;
+            }
+            if is_word_byte(byte) {
+                while self.at < text.len()
+                    && (is_word_byte(text[self.at]) || (byte.is_ascii_digit() && text[self.at] == b'.'))
+                {
+                    self.at += 1;
+                }
+            } else if byte == b'"' || byte == b'\'' {
+                self.at += 1;
+                while self.at < text.len() && text[self.at] != byte && text[self.at] != b'\n' {
+                    self.at += if text[self.at] == b'\\' { 2 } else { 1 };
+                }
+                self.at = (self.at + 1).min(text.len());
+            } else {
+                self.at += 1;
+            }
+            if let Ok(token) = std::str::from_utf8(&text[start..self.at]) {
+                return Some(token);
+            }
+        }
+        None
+    }
+}
+
+fn tokens(text: &[u8]) -> Vec<&str> {
+    TokenIter::new(text).collect()
 }
 
 fn without_comments(text: &[u8]) -> Vec<u8> {
@@ -160,8 +191,14 @@ impl File {
         } else {
             &rest[end..]
         };
-        let cleaned = without_comments(after);
-        let body = tokens(&cleaned);
+        let cleaned;
+        let source = if after.contains(&b'/') || after.contains(&b'\\') {
+            cleaned = without_comments(after);
+            cleaned.as_slice()
+        } else {
+            after
+        };
+        let body = tokens(source);
         let kept = if function {
             body.first() == Some(&"__attribute__")
                 || (body.len() == 4 && is_word(body[0]) && body[1] == "(" && body[3] == ")")
@@ -198,29 +235,27 @@ fn matching(tokens: &[&str], open: usize) -> usize {
     tokens.len()
 }
 
-fn skip_to_end(tokens: &[&str], from: usize) -> usize {
-    let mut at = from;
-    while at + 1 < tokens.len() {
-        if tokens[at] == "@" && tokens[at + 1] == "end" {
-            return at + 2;
-        }
-        at += 1;
-    }
-    tokens.len()
-}
-
 pub(crate) fn scan(text: &[u8], file: &mut File) {
-    let tokens = tokens(text);
+    let mut iter = TokenIter::new(text);
     let mut statement: Vec<&str> = Vec::new();
-    let mut at = 0;
-    while at < tokens.len() {
-        let token = tokens[at];
+    while let Some(token) = iter.next() {
         match token {
             "@" => {
-                let word = tokens.get(at + 1).copied().unwrap_or("");
-                let forward = matches!(tokens.get(at + 3).copied(), Some(";" | ","));
+                let mut ahead = iter.clone();
+                let word = ahead.next().unwrap_or("");
+                let forward = {
+                    let _ = ahead.next();
+                    matches!(ahead.next(), Some(";" | ","))
+                };
                 if matches!(word, "interface" | "implementation") || (word == "protocol" && !forward) {
-                    at = skip_to_end(&tokens, at + 2);
+                    let _ = iter.next();
+                    let mut saw_at = false;
+                    for tok in iter.by_ref() {
+                        if saw_at && tok == "end" {
+                            break;
+                        }
+                        saw_at = tok == "@";
+                    }
                     statement.clear();
                     continue;
                 }
@@ -233,21 +268,28 @@ pub(crate) fn scan(text: &[u8], file: &mut File) {
                     && statement[length - 1].as_bytes().first() == Some(&b'"')
                 {
                     statement.clear();
-                    at += 1;
                     continue;
                 }
-                let close = matching(&tokens, at);
+                let mut depth = 1usize;
+                for tok in iter.by_ref() {
+                    if tok == "{" {
+                        depth += 1;
+                    } else if tok == "}" {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
                 let declares =
                     statement.iter().any(|&word| matches!(word, "struct" | "union" | "enum" | "typedef" | "="));
                 let function = !declares && statement.contains(&"(");
                 let foreign = statement.iter().any(|&word| matches!(word, "namespace" | "template" | "operator"));
-                at = close + 1;
                 if function || foreign {
                     statement.clear();
                 } else {
                     statement.push("{}");
                 }
-                continue;
             }
             "}" => statement.clear(),
             ";" => {
@@ -260,7 +302,6 @@ pub(crate) fn scan(text: &[u8], file: &mut File) {
             }
             _ => statement.push(token),
         }
-        at += 1;
     }
 }
 
@@ -309,9 +350,35 @@ enum Call {
     Attribute,
 }
 
+enum Bodies<'a> {
+    One(&'a str),
+    Many(Vec<&'a str>),
+}
+
+impl<'a> Bodies<'a> {
+    fn push(&mut self, body: &'a str) {
+        match self {
+            Self::One(first) if *first == body => {}
+            Self::One(first) => *self = Self::Many(vec![*first, body]),
+            Self::Many(list) => {
+                if !list.contains(&body) {
+                    list.push(body);
+                }
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[&'a str] {
+        match self {
+            Self::One(first) => std::slice::from_ref(first),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+}
+
 struct Macros<'a> {
-    objects: HashMap<&'a str, Vec<&'a str>>,
-    functions: HashMap<&'a str, Vec<&'a str>>,
+    objects: HashMap<&'a str, Bodies<'a>>,
+    functions: HashMap<&'a str, Bodies<'a>>,
     meanings: std::cell::RefCell<HashMap<&'a str, Meaning>>,
     calls: std::cell::RefCell<HashMap<&'a str, Call>>,
 }
@@ -332,14 +399,18 @@ impl<'a> Macros<'a> {
     }
 
     fn of(files: &[&'a File]) -> Self {
-        let mut objects: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut functions: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut objects: HashMap<&str, Bodies<'a>> = HashMap::new();
+        let mut functions: HashMap<&str, Bodies<'a>> = HashMap::new();
         for file in files {
             for define in &file.defines {
                 let into = if define.function { &mut functions } else { &mut objects };
-                let bodies = into.entry(&define.name).or_default();
-                if !bodies.contains(&&*define.body) {
-                    bodies.push(&define.body);
+                match into.entry(&define.name) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(Bodies::One(&define.body));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        slot.get_mut().push(&define.body);
+                    }
                 }
             }
         }
@@ -357,7 +428,7 @@ impl<'a> Macros<'a> {
         let mut attribute: Option<bool> = None;
         let mut found: Vec<Vec<String>> = Vec::new();
         let mut ambiguous = false;
-        for body in bodies {
+        for body in bodies.as_slice() {
             let words: Vec<&str> = body.split(' ').filter(|word| !word.is_empty()).collect();
             let meaning = match words.as_slice() {
                 [] => Meaning::Attribute(false),
@@ -393,7 +464,7 @@ impl<'a> Macros<'a> {
         }
         let (&name, bodies) = self.functions.get_key_value(name)?;
         let mut call = Call::Attribute;
-        for body in bodies {
+        for body in bodies.as_slice() {
             let words: Vec<&str> = body.split(' ').collect();
             let one = if words.first() == Some(&"__attribute__") {
                 if words.contains(&"swift_name") {
@@ -597,8 +668,8 @@ impl Statement {
         if overflow {
             return Self {
                 raw: words.join(" ").into_boxed_str(),
-                obj_words: Box::new([]),
-                fn_words: Box::new([]),
+                words: Box::new([]),
+                fn_count: 0,
                 decl: None,
                 ambiguous: true,
             };
@@ -646,16 +717,12 @@ impl Statement {
             } else {
                 let mut declared = Declared::default();
                 interpret(&expanded, &read, &mut declared);
-                StmtDecl::from_declared(declared)
+                StmtDecl::from_declared(declared).map(Box::new)
             }
         };
-        Self {
-            raw: raw.into_boxed_str(),
-            obj_words: obj_words.into_boxed_slice(),
-            fn_words: fn_words.into_boxed_slice(),
-            decl,
-            ambiguous,
-        }
+        let fn_count = u32::try_from(fn_words.len()).unwrap_or(u32::MAX);
+        fn_words.extend(obj_words);
+        Self { raw: raw.into_boxed_str(), words: fn_words.into_boxed_slice(), fn_count, decl, ambiguous }
     }
 }
 
@@ -768,11 +835,11 @@ fn names_of(files: &[&File], notes: &[Note]) -> Vec<u64> {
         for statement in &file.statements {
             let needs_macro = statement.ambiguous
                 || statement
-                    .fn_words
+                    .fn_words()
                     .iter()
                     .any(|&(s, e)| macros.functions.contains_key(&statement.raw[s as usize..e as usize]))
                 || statement
-                    .obj_words
+                    .obj_words()
                     .iter()
                     .any(|&(s, e)| macros.objects.contains_key(&statement.raw[s as usize..e as usize]));
             if !needs_macro {
@@ -1091,18 +1158,22 @@ enum EntryKind {
 struct DirEntries {
     exact: HashMap<std::ffi::OsString, EntryKind>,
     #[cfg(target_os = "macos")]
-    lower: HashMap<String, EntryKind>,
+    lower: Option<HashMap<String, EntryKind>>,
 }
+
+type ResolvedInclude = Option<(PathBuf, bool)>;
+type QuotedInclude = (PathBuf, Box<str>);
 
 #[derive(Default)]
 struct Maps {
-    frameworks: HashMap<String, Option<(PathBuf, Vec<Module>)>>,
+    frameworks: HashMap<String, Vec<PathBuf>>,
     owners: Owners,
-    include: Option<(Vec<Module>, HashMap<String, PathBuf>)>,
-    usr_modules: HashMap<String, Module>,
+    include_externs: Option<HashMap<String, PathBuf>>,
+    usr_modules: HashMap<String, Vec<PathBuf>>,
     directories: HashSet<PathBuf>,
     framework_dirs: HashMap<String, Option<PathBuf>>,
-    resolved: HashMap<IncludeKey, Option<(PathBuf, bool)>>,
+    resolved_system: HashMap<Box<str>, ResolvedInclude>,
+    resolved_quoted: HashMap<QuotedInclude, ResolvedInclude>,
     dir_entries: HashMap<PathBuf, DirEntries>,
 }
 
@@ -1127,27 +1198,29 @@ impl Maps {
                             None
                         };
                         if let Some(mapped) = mapped {
-                            let file_name = entry.file_name();
-                            #[cfg(target_os = "macos")]
-                            if let Some(text) = file_name.to_str() {
-                                entries.lower.insert(text.to_ascii_lowercase(), mapped);
-                            }
-                            entries.exact.insert(file_name, mapped);
+                            entries.exact.insert(entry.file_name(), mapped);
                         }
                     }
                 }
             }
             self.dir_entries.insert(parent.to_path_buf(), entries);
         }
-        let Some(entries) = self.dir_entries.get(parent) else { return false };
+        let Some(entries) = self.dir_entries.get_mut(parent) else { return false };
         let found = entries.exact.get(name).copied();
         #[cfg(target_os = "macos")]
         let found = found.or_else(|| {
             let needle = name.to_str()?;
+            let lower = entries.lower.get_or_insert_with(|| {
+                entries
+                    .exact
+                    .iter()
+                    .filter_map(|(file_name, &kind)| Some((file_name.to_str()?.to_ascii_lowercase(), kind)))
+                    .collect()
+            });
             if needle.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                entries.lower.get(&needle.to_ascii_lowercase()).copied()
+                lower.get(&needle.to_ascii_lowercase()).copied()
             } else {
-                entries.lower.get(needle).copied()
+                lower.get(needle).copied()
             }
         });
         match found {
@@ -1157,8 +1230,6 @@ impl Maps {
         }
     }
 }
-
-type IncludeKey = (Option<PathBuf>, Box<str>);
 
 impl Sdk<'_> {
     fn framework_dirs(&self, name: &str) -> Vec<PathBuf> {
@@ -1187,14 +1258,25 @@ impl Sdk<'_> {
     }
 
     fn resolve(&self, maps: &mut Maps, include: &Include, from: &Path) -> Option<PathBuf> {
-        let parent = if include.quoted && !include.next { Some(from.parent()?.to_path_buf()) } else { None };
-        let key = (parent, include.spelling.clone());
-        let found = match maps.resolved.get(&key) {
-            Some(found) => found.clone(),
-            None => {
-                let found = self.resolve_uncached(maps, key.0.as_deref(), &include.spelling);
-                maps.resolved.insert(key, found.clone());
-                found
+        let found = if include.quoted && !include.next {
+            let parent = from.parent()?;
+            let key = (parent.to_path_buf(), include.spelling.clone());
+            match maps.resolved_quoted.get(&key) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = self.resolve_uncached(maps, Some(parent), &include.spelling);
+                    maps.resolved_quoted.insert(key, found.clone());
+                    found
+                }
+            }
+        } else {
+            match maps.resolved_system.get(include.spelling.as_ref()) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = self.resolve_uncached(maps, None, &include.spelling);
+                    maps.resolved_system.insert(include.spelling.clone(), found.clone());
+                    found
+                }
             }
         };
         let (path, usr) = found?;
@@ -1220,12 +1302,12 @@ impl Sdk<'_> {
         maps.has_file(&path).then_some((path, true))
     }
 
-    fn framework_of(path: &Path) -> Option<(String, PathBuf)> {
+    fn framework_of(path: &Path) -> Option<(&str, &Path)> {
         let mut current = path.parent()?;
         loop {
             if current.extension().is_some_and(|extension| extension == "framework") {
-                let name = current.file_stem()?.to_str()?.to_string();
-                return Some((name, current.to_path_buf()));
+                let name = current.file_stem()?.to_str()?;
+                return Some((name, current));
             }
             current = current.parent()?;
         }
@@ -1236,33 +1318,36 @@ impl Sdk<'_> {
             return;
         }
         let headers = directory.join("Headers");
-        let loaded = std::fs::read(directory.join("Modules/module.modulemap")).ok().map(|text| {
+        let mut roots = Vec::new();
+        if let Ok(text) = std::fs::read(directory.join("Modules/module.modulemap")) {
             let (modules, _) = parse_map(&text, &headers);
             for module in &modules {
                 maps.owners.add(module, Some(&headers));
+                if module.name == name {
+                    root_headers(module, &mut roots);
+                }
             }
-            (headers.clone(), modules)
-        });
-        maps.frameworks.insert(name.to_string(), loaded);
+        }
+        maps.frameworks.insert(name.to_string(), roots);
     }
 
     fn load_include(&self, maps: &mut Maps) {
-        if maps.include.is_some() {
+        if maps.include_externs.is_some() {
             return;
         }
         let directory = self.usr_include();
         let mut externs = HashMap::new();
         let mut pending = vec![directory.join("module.modulemap")];
-        let mut modules = Vec::new();
         while let Some(path) = pending.pop() {
             let Ok(text) = std::fs::read(&path) else { continue };
             let base = path.parent().map_or_else(|| directory.clone(), Path::to_path_buf);
             let (found, more) = parse_map(&text, &base);
             for module in &found {
                 maps.owners.add(module, None);
-                maps.usr_modules.insert(module.name.clone(), module.clone());
+                let mut roots = Vec::new();
+                root_headers(module, &mut roots);
+                maps.usr_modules.insert(module.name.clone(), roots);
             }
-            modules.extend(found);
             for (name, file) in more {
                 if !externs.contains_key(&name) && !externs.values().any(|known| *known == file) {
                     pending.push(file.clone());
@@ -1271,7 +1356,7 @@ impl Sdk<'_> {
             }
         }
         maps.directories.insert(directory);
-        maps.include = Some((modules, externs));
+        maps.include_externs = Some(externs);
     }
 
     fn load_directory(&self, maps: &mut Maps, path: &Path) {
@@ -1288,7 +1373,9 @@ impl Sdk<'_> {
                 let (found, _) = parse_map(&text, directory);
                 for module in &found {
                     maps.owners.add(module, None);
-                    maps.usr_modules.insert(module.name.clone(), module.clone());
+                    let mut roots = Vec::new();
+                    root_headers(module, &mut roots);
+                    maps.usr_modules.insert(module.name.clone(), roots);
                 }
             }
             current = directory.parent();
@@ -1297,7 +1384,7 @@ impl Sdk<'_> {
 
     fn follows(&self, maps: &mut Maps, path: &Path) -> bool {
         match Self::framework_of(path) {
-            Some((name, directory)) => self.load_framework(maps, &name, &directory),
+            Some((name, directory)) => self.load_framework(maps, name, directory),
             None => {
                 self.load_include(maps);
                 self.load_directory(maps, path);
@@ -1310,7 +1397,7 @@ impl Sdk<'_> {
         self.load_include(maps);
         let mut found = Vec::new();
         let mut wanted: Vec<String> = names.to_vec();
-        if let Some((_, externs)) = &maps.include {
+        if let Some(externs) = &maps.include_externs {
             wanted.extend(
                 externs
                     .keys()
@@ -1323,64 +1410,62 @@ impl Sdk<'_> {
         for name in &wanted {
             if let Some(directory) = self.framework(maps, name) {
                 self.load_framework(maps, name, &directory);
-                if let Some(Some((_, modules))) = maps.frameworks.get(name) {
-                    for module in modules.iter().filter(|module| module.name == *name) {
-                        root_headers(module, &mut found);
-                    }
+                if let Some(roots) = maps.frameworks.get(name) {
+                    found.extend(roots.iter().cloned());
                 }
-            } else if let Some(module) = maps.usr_modules.get(name) {
-                root_headers(module, &mut found);
+            } else if let Some(roots) = maps.usr_modules.get(name) {
+                found.extend(roots.iter().cloned());
             }
         }
         found
     }
 }
 
+const KEPT: usize = 1 << 16;
+
+fn read_whole(path: &Path, buffer: &mut Vec<u8>) -> Option<usize> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut filled = 0;
+    loop {
+        if filled == buffer.len() {
+            let grown = if buffer.len() < KEPT {
+                KEPT
+            } else {
+                file.metadata()
+                    .ok()
+                    .and_then(|metadata| usize::try_from(metadata.len()).ok())
+                    .map_or(buffer.len() * 2, |length| length + 1)
+                    .max(buffer.len() * 2)
+            };
+            buffer.resize(grown, 0);
+        }
+        match std::io::Read::read(&mut file, &mut buffer[filled..]) {
+            Ok(0) => return Some(filled),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 fn read_one(path: &Path, context: &Context<'_>, buffer: &mut Vec<u8>, cleaned: &mut Vec<u8>) -> File {
     let mut file = File::default();
-    buffer.clear();
-    let Ok(mut opened) = std::fs::File::open(path) else { return file };
-    if std::io::Read::read_to_end(&mut opened, buffer).is_err() {
-        return file;
+    if buffer.len() > KEPT {
+        *buffer = Vec::new();
     }
-    crate::headers::clean_into(buffer, cleaned, context, &mut file);
+    if cleaned.capacity() > KEPT {
+        *cleaned = Vec::new();
+    }
+    let Some(length) = read_whole(path, buffer) else { return file };
+    crate::headers::clean_into(&buffer[..length], cleaned, context, &mut file);
     scan(cleaned, &mut file);
     file
 }
 
-fn read_many(paths: &[PathBuf], context: &Context<'_>, jobs: usize) -> Vec<File> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let run = || {
-        crate::panic_probe::at("sdk-c", "");
-        let began = crate::stages::begin();
-        let mut buffer = Vec::new();
-        let mut cleaned = Vec::new();
-        let mut found = Vec::new();
-        loop {
-            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(path) = paths.get(at) else { break };
-            found.push((at, read_one(path, context, &mut buffer, &mut cleaned)));
-        }
-        crate::stages::work(crate::stages::Stage::SdkC, began);
-        found
-    };
-    let threads = jobs.clamp(1, paths.len().max(1));
-    let mut parts: Vec<(usize, File)> = if threads < 2 {
-        run()
-    } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads).map(|_| scope.spawn(run)).collect();
-            handles.into_iter().flat_map(crate::threads::joined).collect()
-        })
-    };
-    parts.sort_unstable_by_key(|(at, _)| *at);
-    parts.into_iter().map(|(_, file)| file).collect()
-}
-
 struct CachedFile {
     file: std::sync::Arc<File>,
-    edges: Vec<usize>,
-    framework_note: Option<(String, PathBuf)>,
+    edges: Box<[usize]>,
+    framework_note: Option<(Box<str>, PathBuf)>,
 }
 
 #[derive(Default)]
@@ -1390,6 +1475,7 @@ pub(crate) struct Cache {
     paths: Vec<PathBuf>,
     entries: Vec<Option<CachedFile>>,
     notes: HashMap<PathBuf, Vec<Note>>,
+    framework_notes: HashMap<PathBuf, Option<(Box<str>, PathBuf)>>,
     notes_seeded: bool,
     usr_notes_checked: HashSet<String>,
     usr_notes: Vec<(String, Vec<Note>)>,
@@ -1417,6 +1503,18 @@ impl Cache {
         id
     }
 
+    fn framework_note_for(&mut self, path: &Path) -> Option<(Box<str>, PathBuf)> {
+        let (name, directory) = Sdk::framework_of(path)?;
+        if let Some(found) = self.framework_notes.get(directory) {
+            return found.clone();
+        }
+        let note_path = directory.join("Headers").join(format!("{name}.apinotes"));
+        let found =
+            (!cached_notes(&mut self.notes, &mut self.maps, &note_path).is_empty()).then(|| (name.into(), note_path));
+        self.framework_notes.insert(directory.to_path_buf(), found.clone());
+        found
+    }
+
     fn sync_usr_notes(&mut self, sdk: &Sdk<'_>) {
         if self.maps.usr_modules.len() == self.usr_notes_checked.len() {
             return;
@@ -1438,7 +1536,7 @@ impl Cache {
 
 pub(crate) fn externs_cached(sdk: &Sdk<'_>, cache: &mut Cache) -> Vec<String> {
     sdk.load_include(&mut cache.maps);
-    cache.maps.include.as_ref().map(|(_, externs)| externs.keys().cloned().collect()).unwrap_or_default()
+    cache.maps.include_externs.as_ref().map(|externs| externs.keys().cloned().collect()).unwrap_or_default()
 }
 
 fn cached_notes<'a>(cache: &'a mut HashMap<PathBuf, Vec<Note>>, maps: &mut Maps, path: &Path) -> &'a [Note] {
@@ -1454,6 +1552,39 @@ fn cached_notes<'a>(cache: &'a mut HashMap<PathBuf, Vec<Note>>, maps: &mut Maps,
     cache.get(path).map_or(&[], Vec::as_slice)
 }
 
+fn store_loaded(sdk: &Sdk<'_>, cache: &mut Cache, id: usize, mut file: File) -> Box<[usize]> {
+    let path = cache.paths[id].clone();
+    let edge_paths: Vec<PathBuf> = if sdk.follows(&mut cache.maps, &path) {
+        file.includes.iter().filter_map(|include| sdk.resolve(&mut cache.maps, include, &path)).collect()
+    } else {
+        Vec::new()
+    };
+    file.includes = Vec::new();
+    file.statements.shrink_to_fit();
+    file.defines.shrink_to_fit();
+    let edges: Box<[usize]> = edge_paths.into_iter().map(|edge| cache.intern(edge)).collect();
+    let framework_note = cache.framework_note_for(&path);
+    cache.entries[id] = Some(CachedFile { file: std::sync::Arc::new(file), edges: edges.clone(), framework_note });
+    edges
+}
+
+fn collect_missing(cache: &Cache, starts: &[usize], visited: &mut Vec<bool>, missing: &mut Vec<(usize, PathBuf)>) {
+    let mut stack = starts.to_vec();
+    while let Some(id) = stack.pop() {
+        if visited.len() <= id {
+            visited.resize(cache.paths.len().max(id + 1), false);
+        }
+        if visited[id] {
+            continue;
+        }
+        visited[id] = true;
+        match &cache.entries[id] {
+            Some(entry) => stack.extend_from_slice(&entry.edges),
+            None => missing.push((id, cache.paths[id].clone())),
+        }
+    }
+}
+
 pub(crate) fn collect_cached(
     sdk: &Sdk<'_>,
     cache: &mut Cache,
@@ -1462,18 +1593,170 @@ pub(crate) fn collect_cached(
     jobs: usize,
 ) -> (Vec<std::sync::Arc<File>>, Vec<Note>) {
     let context = Context { macros: sdk.macros, target: None };
+    let roots = sdk.roots(&mut cache.maps, names, imports);
+    let root_ids: Vec<usize> = roots.into_iter().map(|path| cache.intern(path)).collect();
+    let mut visited: Vec<bool> = vec![false; cache.paths.len()];
+    let mut to_load: Vec<(usize, PathBuf)> = Vec::new();
+    collect_missing(cache, &root_ids, &mut visited, &mut to_load);
+    if !to_load.is_empty() {
+        if jobs < 2 {
+            let mut buffer = Vec::new();
+            let mut cleaned = Vec::new();
+            let mut queue = std::collections::VecDeque::from(to_load);
+            let mut more = Vec::new();
+            while let Some((id, path)) = queue.pop_front() {
+                crate::panic_probe::at("sdk-c", "");
+                let began = crate::stages::begin();
+                let file = read_one(&path, &context, &mut buffer, &mut cleaned);
+                crate::stages::work(crate::stages::Stage::SdkC, began);
+                let edges = store_loaded(sdk, cache, id, file);
+                collect_missing(cache, &edges, &mut visited, &mut more);
+                queue.extend(more.drain(..));
+            }
+        } else {
+            struct Alarm<'a>(&'a std::sync::mpsc::Sender<Option<(usize, File)>>);
+            impl Drop for Alarm<'_> {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        let _ = self.0.send(None);
+                    }
+                }
+            }
+            struct CloseQueue<'a>(
+                &'a std::sync::Mutex<(std::collections::VecDeque<(usize, PathBuf)>, bool)>,
+                &'a std::sync::Condvar,
+            );
+            impl Drop for CloseQueue<'_> {
+                fn drop(&mut self) {
+                    {
+                        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.1 = true;
+                        guard.0.clear();
+                    }
+                    self.1.notify_all();
+                }
+            }
+            let max_workers = jobs.min(8);
+            let mut in_flight = to_load.len();
+            let queue = std::sync::Mutex::new((std::collections::VecDeque::from(to_load), false));
+            let notify = std::sync::Condvar::new();
+            let (tx, rx) = std::sync::mpsc::channel::<Option<(usize, File)>>();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let rx = rx;
+                let close_queue = CloseQueue(&queue, &notify);
+                let queue_ref = &queue;
+                let notify_ref = &notify;
+                let context_ref = &context;
+                let mut spawn_workers = |wanted: usize| {
+                    let target = wanted.min(max_workers);
+                    while handles.len() < target {
+                        let tx = tx.clone();
+                        handles.push(scope.spawn(move || {
+                            let _alarm = Alarm(&tx);
+                            crate::panic_probe::at("sdk-c", "");
+                            let began = crate::stages::begin();
+                            let mut buffer = Vec::new();
+                            let mut cleaned = Vec::new();
+                            let mut local = Vec::with_capacity(4);
+                            loop {
+                                local.clear();
+                                {
+                                    let mut guard = queue_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    loop {
+                                        if guard.1 {
+                                            break;
+                                        }
+                                        if !guard.0.is_empty() {
+                                            let take = (guard.0.len() / max_workers).clamp(1, 4);
+                                            for _ in 0..take {
+                                                if let Some(item) = guard.0.pop_front() {
+                                                    local.push(item);
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        guard =
+                                            notify_ref.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    }
+                                }
+                                if local.is_empty() {
+                                    break;
+                                }
+                                for (id, path) in local.drain(..) {
+                                    let file = read_one(&path, context_ref, &mut buffer, &mut cleaned);
+                                    if tx.send(Some((id, file))).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            crate::stages::work(crate::stages::Stage::SdkC, began);
+                        }));
+                    }
+                };
+                spawn_workers(in_flight);
+                let mut batch = Vec::new();
+                let mut next_load = Vec::new();
+                let mut aborted = false;
+                while in_flight > 0 {
+                    match rx.recv() {
+                        Ok(Some(first)) => batch.push(first),
+                        Ok(None) | Err(_) => {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    let mut panicked = false;
+                    while let Ok(item) = rx.try_recv() {
+                        match item {
+                            Some(more) => batch.push(more),
+                            None => {
+                                panicked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if panicked {
+                        aborted = true;
+                        break;
+                    }
+                    for (id, file) in batch.drain(..) {
+                        in_flight -= 1;
+                        let edges = store_loaded(sdk, cache, id, file);
+                        collect_missing(cache, &edges, &mut visited, &mut next_load);
+                    }
+                    let pushed = next_load.len();
+                    if pushed > 0 {
+                        in_flight += pushed;
+                        {
+                            let mut guard = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.0.extend(next_load.drain(..));
+                        }
+                        spawn_workers(in_flight);
+                        if pushed == 1 {
+                            notify.notify_one();
+                        } else {
+                            notify.notify_all();
+                        }
+                    }
+                }
+                drop(close_queue);
+                if aborted {
+                    drop(rx);
+                }
+                drop(tx);
+                for handle in handles {
+                    crate::threads::joined(handle);
+                }
+            });
+        }
+    }
     let mut notes: Vec<Note> = Vec::new();
     let mut noted: HashSet<String> = HashSet::new();
-    let roots = sdk.roots(&mut cache.maps, names, imports);
-    let mut frontier: Vec<usize> = roots.into_iter().map(|path| cache.intern(path)).collect();
+    let mut frontier: Vec<usize> = root_ids;
     let mut seen: Vec<bool> = vec![false; cache.paths.len()];
     let mut files: Vec<std::sync::Arc<File>> = Vec::new();
-    let mut missing_ids: Vec<usize> = Vec::new();
-    let mut missing_paths: Vec<PathBuf> = Vec::new();
     while !frontier.is_empty() {
-        if seen.len() < cache.paths.len() {
-            seen.resize(cache.paths.len(), false);
-        }
         frontier.retain(|&id| {
             let fresh = !seen[id];
             seen[id] = true;
@@ -1482,40 +1765,16 @@ pub(crate) fn collect_cached(
         if frontier.is_empty() {
             break;
         }
-        missing_ids.clear();
-        missing_paths.clear();
-        for &id in &frontier {
-            if cache.entries[id].is_none() {
-                missing_ids.push(id);
-                missing_paths.push(cache.paths[id].clone());
-            }
-        }
-        if !missing_paths.is_empty() {
-            let loaded = read_many(&missing_paths, &context, jobs);
-            for (&id, file) in missing_ids.iter().zip(loaded) {
-                let path = cache.paths[id].clone();
-                let edge_paths: Vec<PathBuf> = if sdk.follows(&mut cache.maps, &path) {
-                    file.includes.iter().filter_map(|include| sdk.resolve(&mut cache.maps, include, &path)).collect()
-                } else {
-                    Vec::new()
-                };
-                let edges: Vec<usize> = edge_paths.into_iter().map(|edge| cache.intern(edge)).collect();
-                let framework_note = Sdk::framework_of(&path).and_then(|(name, directory)| {
-                    let note_path = directory.join("Headers").join(format!("{name}.apinotes"));
-                    (!cached_notes(&mut cache.notes, &mut cache.maps, &note_path).is_empty())
-                        .then_some((name, note_path))
-                });
-                cache.entries[id] = Some(CachedFile { file: std::sync::Arc::new(file), edges, framework_note });
-            }
-        }
         let mut next = Vec::new();
         for id in std::mem::take(&mut frontier) {
             if let Some(entry) = &cache.entries[id] {
                 if let Some((name, note_path)) = &entry.framework_note
-                    && noted.insert(name.clone())
-                    && let Some(parsed) = cache.notes.get(note_path)
+                    && !noted.contains(name.as_ref())
                 {
-                    notes.extend_from_slice(parsed);
+                    noted.insert(name.to_string());
+                    if let Some(parsed) = cache.notes.get(note_path) {
+                        notes.extend_from_slice(parsed);
+                    }
                 }
                 files.push(std::sync::Arc::clone(&entry.file));
                 next.extend_from_slice(&entry.edges);
