@@ -351,7 +351,12 @@ impl Norm for MemberOrder {
                 };
                 reporter.report_with_fix(keyword.start(), keyword.end(), message, fix);
                 if reads_view {
-                    let conforms = Query::Conforms(super::qualified_name(file, owner), "View".to_string());
+                    let owner_name = super::qualified_name(file, owner);
+                    let conforms = BODY_PROTOCOLS
+                        .iter()
+                        .map(|protocol| Query::Conforms(owner_name.clone(), (*protocol).to_string()))
+                        .reduce(|first, second| Query::Either(Box::new(first), Box::new(second)))
+                        .expect("BODY_PROTOCOLS is non-empty");
                     reporter.unless(if view { Query::Not(Box::new(conforms)) } else { conforms });
                 }
                 if reads_builder {
@@ -453,6 +458,8 @@ impl Norm for MemberOrder {
         ]
     }
 }
+
+const BODY_PROTOCOLS: &[&str] = &["View", "App", "Scene", "Commands", "Widget", "WidgetBundle"];
 
 fn label_of(name: &str) -> &'static str {
     ORDER.iter().find(|(known, _)| *known == name).map_or("other", |(_, label)| label)
@@ -806,5 +813,55 @@ mod tests {
                 "}\n"
             )
         );
+    }
+
+    #[test]
+    fn memberOrder_TreatsBodyAsBodySectionForSwiftUiAppAndSceneTypes() {
+        let mut options = Options::default();
+        options.values.insert("enforced_style".to_string(), toml::Value::String("sections".to_string()));
+        for protocol in ["View", "App", "Scene", "Commands", "Widget", "WidgetBundle"] {
+            let valid = format!(
+                "struct MyType: {protocol} {{\n  init() {{}}\n  var body: some {protocol} {{ fatalError() }}\n}}\n"
+            );
+            let settled = crate::module::settled_with(MemberOrder, &[&valid], Vec::new(), &options);
+            assert!(settled[0].is_empty(), "{protocol}: {:?}", settled[0]);
+
+            let invalid = format!(
+                "struct MyType: {protocol} {{\n  var body: some {protocol} {{ fatalError() }}\n  init() {{}}\n}}\n"
+            );
+            let settled = crate::module::settled_with(MemberOrder, &[&invalid], Vec::new(), &options);
+            assert_eq!(settled[0].len(), 1, "{protocol}");
+            assert_eq!(settled[0][0].message, "Move `init` (initialization) above the body section.");
+        }
+
+        let plain = "struct Plain {\n  init() {}\n  var body: String { \"\" }\n}\n";
+        let settled = crate::module::settled_with(MemberOrder, &[plain], Vec::new(), &options);
+        assert_eq!(settled[0].len(), 1);
+        assert_eq!(settled[0][0].message, "Move `body` (properties) above the initialization section.");
+    }
+
+    #[test]
+    fn memberOrder_WithNestedAppOrSceneAndCrossFileExtension_TreatsBodyAsBodySection() {
+        let mut options = Options::default();
+        options.values.insert("enforced_style".to_string(), toml::Value::String("sections".to_string()));
+
+        let nested_valid =
+            "struct Outer {\n  struct Inner: App {\n    init() {}\n    var body: some Scene { fatalError() }\n  }\n}\n";
+        assert!(crate::module::settled_with(MemberOrder, &[nested_valid], Vec::new(), &options)[0].is_empty());
+
+        let nested_invalid =
+            "struct Outer {\n  struct Inner: App {\n    var body: some Scene { fatalError() }\n    init() {}\n  }\n}\n";
+        let nested_findings = crate::module::settled_with(MemberOrder, &[nested_invalid], Vec::new(), &options);
+        assert_eq!(nested_findings[0].len(), 1);
+        assert_eq!(nested_findings[0][0].message, "Move `init` (initialization) above the body section.");
+
+        let ext = "extension MyApp: App {}\n";
+        let valid_app = "struct MyApp {\n  init() {}\n  var body: some Scene { fatalError() }\n}\n";
+        assert!(crate::module::settled_with(MemberOrder, &[valid_app, ext], Vec::new(), &options)[0].is_empty());
+
+        let invalid_app = "struct MyApp {\n  var body: some Scene { fatalError() }\n  init() {}\n}\n";
+        let ext_findings = crate::module::settled_with(MemberOrder, &[invalid_app, ext], Vec::new(), &options);
+        assert_eq!(ext_findings[0].len(), 1);
+        assert_eq!(ext_findings[0][0].message, "Move `init` (initialization) above the body section.");
     }
 }
