@@ -728,3 +728,62 @@ fn lsp_binary_exits_one_when_exit_arrives_without_shutdown() {
     client.send(&json!({"jsonrpc": "2.0", "method": "exit"}));
     assert_eq!(client.wait(), 1);
 }
+
+#[test]
+fn lsp_binary_reloads_dependency_scan_needs_when_config_enables_norm() {
+    let dir = temp_dir("reload-scan-needs");
+    let dep = dir.join("DepPkg");
+    let app = dir.join("App");
+    std::fs::create_dir_all(dep.join("Sources/DepPkg")).expect("mkdir dep");
+    std::fs::create_dir_all(app.join("Sources/App")).expect("mkdir app");
+    std::fs::write(
+        dep.join("Package.swift"),
+        "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"DepPkg\", products: [.library(name: \"DepPkg\", targets: [\"DepPkg\"])], targets: [.target(name: \"DepPkg\")])\n",
+    )
+    .expect("write dep manifest");
+    std::fs::write(
+        dep.join("Sources/DepPkg/Dep.swift"),
+        "public struct RemoteStore {\n    public let items: [Int]\n}\n",
+    )
+    .expect("write dep swift");
+    std::fs::write(
+        app.join("Package.swift"),
+        "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"App\", dependencies: [.package(path: \"../DepPkg\")], targets: [.target(name: \"App\", dependencies: [\"DepPkg\"])])\n",
+    )
+    .expect("write app manifest");
+    std::fs::write(app.join("regula.toml"), "builtins = false\n").expect("write initial regula.toml");
+    let source_path = app.join("Sources/App/Holder.swift");
+    let text = "import DepPkg\nfunc scan(_ store: RemoteStore, _ values: [Int]) -> Int {\n    var hits = 0\n    for v in values {\n        if store.items.contains(v) { hits += 1 }\n    }\n    return hits\n}\n";
+    std::fs::write(&source_path, text).expect("write app swift");
+    let uri = format!("file://{}", source_path.display());
+
+    let mut client = LspClient::spawn();
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"rootUri": format!("file://{}", app.display())}
+    }));
+    client.recv();
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri, "languageId": "swift", "version": 1, "text": text}}
+    }));
+    let initial = client.recv();
+    assert_eq!(initial["params"]["diagnostics"], json!([]), "{initial}");
+
+    std::fs::write(app.join("regula.toml"), "builtins = false\n[norms.array-contains-in-loop]\nenabled = true\n")
+        .expect("write updated regula.toml");
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "workspace/didChangeWatchedFiles",
+        "params": {"changes": []}
+    }));
+    let reloaded = client.recv();
+    let diagnostics = reloaded["params"]["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "array-contains-in-loop"),
+        "expected array-contains-in-loop after config reload with ScanNeeds::NOMINALS, got {reloaded}"
+    );
+}

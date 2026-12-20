@@ -1164,10 +1164,7 @@ where
         keep
     };
     let seeded_package = config.seed.has_package && !staged;
-    let needs = norms
-        .iter()
-        .filter(|configured| configured.enabled || configured.overridden_on)
-        .fold(crate::module::ScanNeeds::NONE, |acc, configured| acc.with(configured.norm.scan_needs()));
+    let needs = workspace::scan_needs(norms);
     let load = |path: &PathBuf, relative: &str, mode: LanguageMode, handed: engine::Handed| -> Load<T> {
         crate::panic_probe::at("load", relative);
         if seeded_package
@@ -1232,7 +1229,7 @@ where
                     IndexProjects { seed: &config.seed, seeded_package, projects: manifests, jobs },
                     declared,
                     sdk,
-                    |roots| dependency_sources(config, reads_index, roots),
+                    |roots| dependency_sources(config, reads_index, needs, roots),
                     |index| {
                         readied.iter().any(|(readied, _)| {
                             matches!(readied, Ready::File(_, prepared) | Ready::Context(prepared) if ask_for_modules(index, prepared.as_ref()))
@@ -1274,7 +1271,7 @@ where
     let queued = std::sync::Mutex::new(queued);
     let work_queue = WorkQueue { ready: OnceLock::new(), next: AtomicUsize::new(0) };
     let (sender, receiver) = std::sync::mpsc::channel::<Arrival<T, P>>();
-    let reader = crate::dependencies::Reader::new(config);
+    let reader = crate::dependencies::Reader::new(config, needs);
     let worker_norms = engine::WorkerNorms::new(norms, config)?;
     std::thread::scope(|scope| {
         let _close_work = CloseWork(&work_queue);

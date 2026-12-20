@@ -247,6 +247,13 @@ pub(crate) struct LspWorkspace {
     pub(crate) variants: engine::Variants,
 }
 
+pub(super) fn scan_needs(norms: &[Configured]) -> crate::module::ScanNeeds {
+    norms
+        .iter()
+        .filter(|configured| configured.enabled || (configured.overridden_on && configured.forced != Some(false)))
+        .fold(crate::module::ScanNeeds::NONE, |acc, configured| acc.with(configured.norm.scan_needs()))
+}
+
 pub(crate) fn build_lsp_workspace(
     root: &Path,
     config_path: Option<&Path>,
@@ -262,7 +269,7 @@ pub(crate) fn build_lsp_workspace(
         files.push((path, relative, mode, handed));
     })?;
     let seeded_package = config.seed.has_package;
-    let needs = crate::module::ScanNeeds::ALL;
+    let needs = scan_needs(&norms);
     let mut entries: Vec<(String, Declared)> = Vec::with_capacity(files.len());
     let mut slots = HashMap::with_capacity(files.len());
     let mut modes = HashMap::with_capacity(files.len());
@@ -288,7 +295,7 @@ pub(crate) fn build_lsp_workspace(
         setup,
         borrowed,
         Some(Arc::clone(&sdk)),
-        |roots| dependency_sources(&config, true, roots),
+        |roots| dependency_sources(&config, true, needs, roots),
         |_| true,
     );
     Ok(LspWorkspace { config, norms, index, sdk: Some(sdk), slots, modes, variants: engine::Variants::default() })
@@ -296,6 +303,11 @@ pub(crate) fn build_lsp_workspace(
 
 pub(super) type Dependencies = Vec<Dependency>;
 
-pub(super) fn dependency_sources(config: &Config, wanted: bool, roots: &crate::dependencies::Roots) -> Dependencies {
-    if wanted { crate::dependencies::read(config, roots) } else { Vec::new() }
+pub(super) fn dependency_sources(
+    config: &Config,
+    wanted: bool,
+    needs: crate::module::ScanNeeds,
+    roots: &crate::dependencies::Roots,
+) -> Dependencies {
+    if wanted { crate::dependencies::read(config, needs, roots) } else { Vec::new() }
 }

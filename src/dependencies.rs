@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::module::Declared;
+use crate::module::{Declared, ScanNeeds};
 use crate::project::{Layout, Package};
 use crate::syntax::{LanguageMode, SourceFile};
 use std::collections::hash_map::Entry;
@@ -173,12 +173,12 @@ fn library_roots(package: &Path, read: Option<&Package>) -> Vec<PathBuf> {
     chosen
 }
 
-fn read_one(path: &Path, mode: LanguageMode) -> Option<Declared> {
+fn read_one(path: &Path, mode: LanguageMode, needs: ScanNeeds) -> Option<Declared> {
     crate::panic_probe::at("deps", "");
     let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
     let name = path.to_string_lossy();
     let file = SourceFile::declarations_from(path, &name, text, mode);
-    Some(Declared::scan(&file, false).without_imports())
+    Some(Declared::scan_with(&file, false, needs).without_imports())
 }
 
 struct Modes {
@@ -225,15 +225,17 @@ struct Done {
 
 pub(crate) struct Reader<'a> {
     config: &'a Config,
+    needs: ScanNeeds,
     state: Mutex<State>,
     wake: Condvar,
     failure: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(config: &'a Config) -> Self {
+    pub(crate) fn new(config: &'a Config, needs: ScanNeeds) -> Self {
         Self {
             config,
+            needs,
             state: Mutex::new(State { items: Vec::new(), busy: 0, closed: false }),
             wake: Condvar::new(),
             failure: Mutex::new(None),
@@ -312,7 +314,7 @@ impl<'a> Reader<'a> {
                     }
                 }
                 Item::File(path, slot, modes) => {
-                    if let Some(declared) = read_one(&path, modes.mode_of(&path)) {
+                    if let Some(declared) = read_one(&path, modes.mode_of(&path), self.needs) {
                         done.files.push((slot, path.to_string_lossy().to_string(), declared));
                     }
                 }
@@ -522,8 +524,8 @@ impl Drop for Reading<'_, '_> {
     }
 }
 
-pub(crate) fn read(config: &Config, roots: &Roots) -> Vec<Dependency> {
-    let reader = Reader::new(config);
+pub(crate) fn read(config: &Config, needs: ScanNeeds, roots: &Roots) -> Vec<Dependency> {
+    let reader = Reader::new(config, needs);
     let mut reading = Reading::new(&reader, 1);
     reading.enable();
     reading.finish(roots)
@@ -537,7 +539,7 @@ mod tests {
     fn read_with(jobs: usize, root: &Path) -> Vec<(Vec<String>, Vec<String>)> {
         let config = Config::load(None, root).unwrap();
         let roots = Roots { packages: vec![(String::new(), Vec::new())], xcode: Vec::new() };
-        let reader = Reader::new(&config);
+        let reader = Reader::new(&config, ScanNeeds::ALL);
         let mut reading = Reading::new(&reader, jobs);
         reading.enable();
         reading
