@@ -29,7 +29,8 @@ fn examples_ForEveryLuaExample_Hold() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let directory = std::env::temp_dir().join(format!("regula-lua-examples-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(manifest.join("examples"))
+    let examples_dir = manifest.join("examples");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&examples_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "lua"))
@@ -37,7 +38,11 @@ fn examples_ForEveryLuaExample_Hold() {
     files.sort();
     let listed: Vec<String> = files.iter().map(|path| format!("{:?}", path.display().to_string())).collect();
     let toml = directory.join("regula.toml");
-    std::fs::write(&toml, format!("builtins = false\nlua = [{}]\n", listed.join(", "))).unwrap();
+    std::fs::write(
+        &toml,
+        format!("root = {:?}\nbuiltins = false\nlua = [{}]\n", examples_dir.display().to_string(), listed.join(", ")),
+    )
+    .unwrap();
     let mut config = Config::load(Some(&toml), &directory).expect("the configuration loads");
     let norms = engine::norms(&mut config).expect("the norms load");
     std::fs::remove_dir_all(&directory).unwrap();
