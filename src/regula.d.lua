@@ -214,6 +214,53 @@ function File:if_clauses() end
 ---@return regula.Interpolation[] every string interpolation the parser read, nested ones included, in source order, built on first call
 function File:interpolations() end
 
+---@class regula.Arg
+---@field label string? the argument label as written, "_" included; nil when unlabeled
+---@field label_start integer? byte offset of the label
+---@field label_finish integer? byte offset after the label
+---@field expr regula.Expr? the argument expression; nil only on malformed syntax or pattern arguments
+---@field trailing boolean true for a trailing closure (unlabeled or labeled), false inside parentheses or brackets
+---@field start integer byte offset of the argument, at the label when present
+---@field finish integer byte offset after the argument
+
+---@class regula.DictEntry
+---@field key regula.Expr
+---@field value regula.Expr
+---@field start integer
+---@field finish integer
+
+---@class regula.Expr
+---@field index integer 1-based position in `file:exprs()`
+---@field parent integer? 1-based index into `file:exprs()` of the enclosing expression; nil for a top-level expression of a statement, declaration or closure body
+---@field kind string "call", "member", "try", "binary", "ternary", "cast", "arrow", "sequence", "operator", "ref", "paren", "tuple", "closure", "subscript", "await", "unsafe", "consume", "copy", "borrow", "each", "repeat", "inout", "prefix", "postfix", "optional_chain", "force_unwrap", "generic", "array", "dictionary", "literal", "super", "discard", "keypath", "macro", "selector", "type", "if", "switch" or "postfix_if_config"
+---@field start integer byte offset of the first byte, from 0
+---@field finish integer byte offset after the last byte
+---@field callee regula.Expr? the called expression of "call"
+---@field args regula.Arg[]? the arguments of "call", "subscript" or "macro", including trailing closures in source order
+---@field base regula.Expr? the receiver of "member" (nil for an implicit member such as `.foo`) or "subscript"
+---@field member string? the member name of "member", as written
+---@field member_start integer? byte offset of the member name of "member"
+---@field member_finish integer? byte offset after the member name of "member"
+---@field modifier string? for "try": "try", "try?" or "try!"
+---@field expr regula.Expr? the inner expression of "try", "await", "unsafe", "consume", "copy", "borrow", "each", "repeat", "inout", "prefix", "postfix", "optional_chain", "force_unwrap", "generic", "paren", "cast" or "postfix_if_config"
+---@field operator string? the operator text of "binary", "cast" ("as", "as?", "as!" or "is"), "arrow", "prefix", "postfix" or "operator"
+---@field operator_start integer? byte offset of the operator
+---@field operator_finish integer? byte offset after the operator
+---@field left regula.Expr? the left operand of "binary" or "arrow"
+---@field right regula.Expr? the right operand of "binary" or "arrow"
+---@field condition regula.Expr? the condition of "ternary"
+---@field then_expr regula.Expr? the true branch of "ternary"
+---@field else_expr regula.Expr? the false branch of "ternary"
+---@field type_annotation string? the written type of "cast" or "type"
+---@field name string? the identifier of "ref" or macro name of "macro"
+---@field literal_kind string? for "literal": "integer", "float", "string", "regex", "nil", "boolean", "magic" or "object"
+---@field elements (regula.Expr|regula.Arg)[]? the elements of "array" or "sequence" (`regula.Expr[]`), or of "tuple" (`regula.Arg[]`)
+---@field entries regula.DictEntry[]? the key-value entries of "dictionary"
+
+---@param kind string? filter to expressions of this kind (such as "call", "member", "try" or "binary"); nil returns every expression
+---@return regula.Expr[] expressions in source pre-order, built lazily on first call. Sequence expressions with Swift's standard operators are folded according to Swift's precedence and associativity (with leading `try`, `await` and `unsafe` extended across the sequence, and across the right-hand side of assignments and the false branch of ternaries); a single custom operator folds to "binary", while mixed custom/unknown operators or non-associative conflicts stay as "sequence"
+function File:exprs(kind) end
+
 ---@class regula.Examples
 ---@field valid string[]? sources that report nothing
 ---@field invalid string[]? sources that report, optionally with `^^^ message` lines under the code

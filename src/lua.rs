@@ -236,6 +236,35 @@ function File:interpolations()
   return self._interpolations
 end
 
+function File:exprs(kind)
+  if kind ~= nil and type(kind) ~= "string" then
+    error("exprs takes an optional expression kind string", 2)
+  end
+  local all = rawget(self, "_exprs")
+  if all == nil then
+    local load = rawget(self, "_load")
+    if not load then return {} end
+    if kind ~= nil and not load("has_expr", kind) then return {} end
+    all = load("exprs")
+    rawset(self, "_exprs", all)
+  end
+  if kind == nil then return all end
+  local by_kind = rawget(self, "_exprs_by_kind")
+  if by_kind == nil then
+    by_kind = {}
+    rawset(self, "_exprs_by_kind", by_kind)
+  end
+  local found = by_kind[kind]
+  if found == nil then
+    found = {}
+    for _, expr in ipairs(all) do
+      if expr.kind == kind then found[#found + 1] = expr end
+    end
+    by_kind[kind] = found
+  end
+  return found
+end
+
 function File:type_kind(name)
   local load = rawget(self, "_load")
   if not load then return nil end
@@ -740,6 +769,13 @@ fn load(lua: &Lua, file: &SourceFile, (key, first, second): (String, Value, Valu
         "roots" => one(Value::Table(lua.create_sequence_from(file.roots.iter().map(|root| root + 1))?)),
         "if_clauses" => one(Value::Table(if_clauses_to_lua(lua, file)?)),
         "interpolations" => one(Value::Table(interpolations_to_lua(lua, file)?)),
+        "has_expr" => {
+            let Value::String(kind) = first else {
+                return Err(mlua::Error::runtime("exprs takes an optional expression kind string"));
+            };
+            one(Value::Boolean(has_expr_kind(file, &kind.to_str()?)))
+        }
+        "exprs" => one(Value::Table(exprs_to_lua(lua, file)?)),
         "range" => {
             let number = |value: &Value| match value {
                 Value::Integer(number) => Ok(*number as f64),
@@ -880,6 +916,1649 @@ fn if_clauses_to_lua(lua: &Lua, file: &SourceFile) -> mlua::Result<Table> {
         found.raw_seti(position + 1, table)?;
     }
     Ok(found)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Assoc {
+    Left,
+    Right,
+    None,
+}
+
+/// Swift 6.4 standard library operator precedence groups (verified against `Swift.swiftinterface` and `swiftc`).
+///
+/// Partial order:
+/// `Assignment < FunctionArrow < Ternary < { Default, LogicalDisjunction < LogicalConjunction < Comparison < NilCoalescing < Casting < RangeFormation < Addition < Multiplication < BitwiseShift }`
+/// where `Default` (`~>`) is higher than `Ternary` and unordered with `LogicalDisjunction..=BitwiseShift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrecGroup {
+    Assignment,
+    FunctionArrow,
+    Ternary,
+    Default,
+    LogicalDisjunction,
+    LogicalConjunction,
+    Comparison,
+    NilCoalescing,
+    Casting,
+    RangeFormation,
+    Addition,
+    Multiplication,
+    BitwiseShift,
+}
+
+impl PrecGroup {
+    fn assoc(self) -> Assoc {
+        match self {
+            Self::LogicalDisjunction | Self::LogicalConjunction | Self::Addition | Self::Multiplication => Assoc::Left,
+            Self::Assignment | Self::FunctionArrow | Self::Ternary | Self::NilCoalescing => Assoc::Right,
+            Self::Default | Self::Comparison | Self::Casting | Self::RangeFormation | Self::BitwiseShift => Assoc::None,
+        }
+    }
+
+    fn linear_rank(self) -> Option<u8> {
+        Some(match self {
+            Self::Assignment => 1,
+            Self::FunctionArrow => 2,
+            Self::Ternary => 3,
+            Self::Default => return None,
+            Self::LogicalDisjunction => 4,
+            Self::LogicalConjunction => 5,
+            Self::Comparison => 6,
+            Self::NilCoalescing => 7,
+            Self::Casting => 8,
+            Self::RangeFormation => 9,
+            Self::Addition => 10,
+            Self::Multiplication => 11,
+            Self::BitwiseShift => 12,
+        })
+    }
+
+    fn compare(self, other: Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        if self == other {
+            return Some(Ordering::Equal);
+        }
+        match (self, other) {
+            (Self::Default, Self::Assignment | Self::FunctionArrow | Self::Ternary) => Some(Ordering::Greater),
+            (Self::Assignment | Self::FunctionArrow | Self::Ternary, Self::Default) => Some(Ordering::Less),
+            (Self::Default, _) | (_, Self::Default) => None,
+            _ => Some(self.linear_rank()?.cmp(&other.linear_rank()?)),
+        }
+    }
+
+    fn for_binary_operator(op: &str) -> Option<Self> {
+        Some(match op {
+            "<<" | "&<<" | ">>" | "&>>" => Self::BitwiseShift,
+            "*" | "&*" | "/" | "%" | "&" => Self::Multiplication,
+            "+" | "&+" | "-" | "&-" | "|" | "^" => Self::Addition,
+            "..." | "..<" => Self::RangeFormation,
+            "??" => Self::NilCoalescing,
+            "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" | "~=" => Self::Comparison,
+            "&&" => Self::LogicalConjunction,
+            "||" => Self::LogicalDisjunction,
+            "~>" => Self::Default,
+            "*=" | "&*=" | "/=" | "%=" | "+=" | "&+=" | "-=" | "&-=" | "<<=" | "&<<=" | ">>=" | "&>>=" | "&="
+            | "^=" | "|=" => Self::Assignment,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrecRel {
+    ReducePrev,
+    ShiftNext,
+    Conflict,
+}
+
+fn relate_prec(prev: PrecGroup, next: PrecGroup) -> PrecRel {
+    if prev == next {
+        return match prev.assoc() {
+            Assoc::Left => PrecRel::ReducePrev,
+            Assoc::Right => PrecRel::ShiftNext,
+            Assoc::None => PrecRel::Conflict,
+        };
+    }
+    match prev.compare(next) {
+        Some(std::cmp::Ordering::Greater) => PrecRel::ReducePrev,
+        Some(std::cmp::Ordering::Less) => PrecRel::ShiftNext,
+        Some(std::cmp::Ordering::Equal) | None => PrecRel::Conflict,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprKindTag {
+    Call,
+    Member,
+    Try,
+    Binary,
+    Ternary,
+    Cast,
+    Arrow,
+    Sequence,
+    Operator,
+    Ref,
+    Paren,
+    Tuple,
+    Closure,
+    Subscript,
+    Await,
+    Unsafe,
+    Consume,
+    Copy,
+    Borrow,
+    Each,
+    Repeat,
+    InOut,
+    Prefix,
+    Postfix,
+    OptionalChain,
+    ForceUnwrap,
+    Generic,
+    Array,
+    Dictionary,
+    Literal,
+    Super,
+    Discard,
+    KeyPath,
+    Macro,
+    Selector,
+    Type,
+    If,
+    Switch,
+    PostfixIfConfig,
+}
+
+impl ExprKindTag {
+    const ALL: [Self; 39] = [
+        Self::Call,
+        Self::Member,
+        Self::Try,
+        Self::Binary,
+        Self::Ternary,
+        Self::Cast,
+        Self::Arrow,
+        Self::Sequence,
+        Self::Operator,
+        Self::Ref,
+        Self::Paren,
+        Self::Tuple,
+        Self::Closure,
+        Self::Subscript,
+        Self::Await,
+        Self::Unsafe,
+        Self::Consume,
+        Self::Copy,
+        Self::Borrow,
+        Self::Each,
+        Self::Repeat,
+        Self::InOut,
+        Self::Prefix,
+        Self::Postfix,
+        Self::OptionalChain,
+        Self::ForceUnwrap,
+        Self::Generic,
+        Self::Array,
+        Self::Dictionary,
+        Self::Literal,
+        Self::Super,
+        Self::Discard,
+        Self::KeyPath,
+        Self::Macro,
+        Self::Selector,
+        Self::Type,
+        Self::If,
+        Self::Switch,
+        Self::PostfixIfConfig,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Member => "member",
+            Self::Try => "try",
+            Self::Binary => "binary",
+            Self::Ternary => "ternary",
+            Self::Cast => "cast",
+            Self::Arrow => "arrow",
+            Self::Sequence => "sequence",
+            Self::Operator => "operator",
+            Self::Ref => "ref",
+            Self::Paren => "paren",
+            Self::Tuple => "tuple",
+            Self::Closure => "closure",
+            Self::Subscript => "subscript",
+            Self::Await => "await",
+            Self::Unsafe => "unsafe",
+            Self::Consume => "consume",
+            Self::Copy => "copy",
+            Self::Borrow => "borrow",
+            Self::Each => "each",
+            Self::Repeat => "repeat",
+            Self::InOut => "inout",
+            Self::Prefix => "prefix",
+            Self::Postfix => "postfix",
+            Self::OptionalChain => "optional_chain",
+            Self::ForceUnwrap => "force_unwrap",
+            Self::Generic => "generic",
+            Self::Array => "array",
+            Self::Dictionary => "dictionary",
+            Self::Literal => "literal",
+            Self::Super => "super",
+            Self::Discard => "discard",
+            Self::KeyPath => "keypath",
+            Self::Macro => "macro",
+            Self::Selector => "selector",
+            Self::Type => "type",
+            Self::If => "if",
+            Self::Switch => "switch",
+            Self::PostfixIfConfig => "postfix_if_config",
+        }
+    }
+
+    fn slot(self) -> usize {
+        self as usize
+    }
+}
+
+fn has_expr_kind(file: &SourceFile, kind: &str) -> bool {
+    let has = |node: NodeKind| file.syntax.of_kind(node).next().is_some();
+    match kind {
+        "call" => has(NodeKind::FunctionCallExpr),
+        "member" => has(NodeKind::MemberAccessExpr),
+        "try" => has(NodeKind::TryExpr),
+        "binary" | "sequence" => has(NodeKind::SequenceExpr),
+        "ternary" => has(NodeKind::TernaryExpr),
+        "cast" => has(NodeKind::IsExpr) || has(NodeKind::AsExpr),
+        "arrow" => has(NodeKind::ArrowExpr),
+        "operator" => has(NodeKind::SequenceExpr) || has(NodeKind::LabeledExpr),
+        "ref" => has(NodeKind::DeclReferenceExpr),
+        "paren" | "tuple" => has(NodeKind::TupleExpr),
+        "closure" => has(NodeKind::ClosureExpr),
+        "subscript" => has(NodeKind::SubscriptCallExpr),
+        "await" => has(NodeKind::AwaitExpr),
+        "unsafe" => has(NodeKind::UnsafeExpr),
+        "consume" => has(NodeKind::ConsumeExpr),
+        "copy" => has(NodeKind::CopyExpr),
+        "borrow" => has(NodeKind::BorrowExpr),
+        "each" => has(NodeKind::EachExpr),
+        "repeat" => has(NodeKind::PackExpansionExpr),
+        "inout" => has(NodeKind::InOutExpr),
+        "prefix" => has(NodeKind::PrefixOperatorExpr),
+        "postfix" => has(NodeKind::PostfixOperatorExpr),
+        "optional_chain" => has(NodeKind::OptionalChainingExpr),
+        "force_unwrap" => has(NodeKind::ForceUnwrapExpr),
+        "generic" => has(NodeKind::GenericSpecializationExpr),
+        "array" | "dictionary" => has(NodeKind::CollectionExpr),
+        "literal" => {
+            has(NodeKind::IntegerLiteralExpr)
+                || has(NodeKind::FloatLiteralExpr)
+                || has(NodeKind::StringLiteralExpr)
+                || has(NodeKind::RegexLiteralExpr)
+                || has(NodeKind::NilLiteralExpr)
+                || has(NodeKind::BooleanLiteralExpr)
+                || has(NodeKind::MagicLiteralExpr)
+                || has(NodeKind::ObjectLiteralExpr)
+        }
+        "super" => has(NodeKind::SuperExpr),
+        "discard" => has(NodeKind::DiscardAssignmentExpr),
+        "keypath" => has(NodeKind::KeyPathExpr),
+        "macro" => has(NodeKind::MacroExpansionExpr),
+        "selector" => has(NodeKind::SelectorExpr),
+        "type" => has(NodeKind::TypeExpr),
+        "if" => has(NodeKind::IfExpr),
+        "switch" => has(NodeKind::SwitchExpr),
+        "postfix_if_config" => has(NodeKind::PostfixIfConfigExpr),
+        _ => false,
+    }
+}
+
+struct RawArg {
+    label: Option<(usize, usize)>,
+    expr: Option<usize>,
+    trailing: bool,
+    start: usize,
+    finish: usize,
+}
+
+struct RawDictEntry {
+    key: usize,
+    value: usize,
+    start: usize,
+    finish: usize,
+}
+
+enum RawPayload {
+    None,
+    Call { callee: Option<usize>, args: Vec<RawArg> },
+    Member { base: Option<usize>, member: Option<(usize, usize)> },
+    Try { modifier: &'static str, expr: Option<usize> },
+    Binary { op: (usize, usize), left: usize, right: usize },
+    Ternary { condition: Option<usize>, then_expr: Option<usize>, else_expr: Option<usize> },
+    Cast { op: &'static str, op_span: (usize, usize), expr: Option<usize>, type_span: Option<(usize, usize)> },
+    Arrow { op_text: String, op_span: (usize, usize), left: usize, right: usize },
+    Sequence { elements: Vec<usize> },
+    Operator { op_text: Option<String>, op_span: (usize, usize) },
+    Ref { name: String },
+    Unary { expr: Option<usize> },
+    UnaryOp { op_span: (usize, usize), expr: Option<usize> },
+    Tuple { elements: Vec<RawArg> },
+    Subscript { base: Option<usize>, args: Vec<RawArg> },
+    Array { elements: Vec<usize> },
+    Dictionary { entries: Vec<RawDictEntry> },
+    Literal { literal_kind: &'static str },
+    Macro { name: Option<String>, args: Vec<RawArg> },
+    Type { type_span: (usize, usize) },
+}
+
+struct RawExpr {
+    kind: ExprKindTag,
+    start: usize,
+    finish: usize,
+    payload: RawPayload,
+    nested_detached: Vec<usize>,
+    nested_children: Vec<usize>,
+}
+
+enum SeqItem {
+    Operand(usize),
+    Cast(usize),
+    Infix { node: usize, kind: SeqInfixKind, prec: Option<PrecGroup> },
+}
+
+enum SeqInfixKind {
+    Binary,
+    Assign,
+    Ternary,
+    Arrow,
+}
+
+#[derive(Clone, Copy)]
+enum PrefixWrapper {
+    Try { modifier: &'static str, start: usize },
+    Await { start: usize },
+    Unsafe { start: usize },
+}
+
+const MAX_FOLD_DEPTH: usize = 256;
+
+struct InterpTokens {
+    start: usize,
+    end: usize,
+    tokens: Vec<(usize, usize)>,
+}
+
+struct ExprBuilder<'a> {
+    file: &'a SourceFile,
+    has_interps: bool,
+    interps: Option<Vec<InterpTokens>>,
+    nodes: Vec<RawExpr>,
+    roots: Vec<usize>,
+}
+
+impl<'a> ExprBuilder<'a> {
+    fn new(file: &'a SourceFile) -> Self {
+        let has_interps = file.syntax.of_kind(NodeKind::StringInterpolation).next().is_some();
+        Self { file, has_interps, interps: None, nodes: Vec::new(), roots: Vec::new() }
+    }
+
+    fn build(mut self) -> (Vec<RawExpr>, Vec<usize>) {
+        let syntax = &self.file.syntax;
+        for index in 0..syntax.nodes.len() {
+            if syntax.parent(index).is_none() {
+                let mut found = Vec::new();
+                self.collect_in_container(index, &mut found);
+                self.roots.extend(found);
+            }
+        }
+        (self.nodes, self.roots)
+    }
+
+    fn push(&mut self, kind: ExprKindTag, start: usize, finish: usize, payload: RawPayload) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(RawExpr {
+            kind,
+            start,
+            finish,
+            payload,
+            nested_detached: Vec::new(),
+            nested_children: Vec::new(),
+        });
+        id
+    }
+
+    fn slice(&self, (start, end): (usize, usize)) -> &'a str {
+        &self.file.text[start..end]
+    }
+
+    fn code_tokens_in(&mut self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let code = &self.file.code;
+        let from = code.partition_point(|&tok| self.file.code_token(tok).start() < start);
+        let to = from + code[from..].partition_point(|&tok| self.file.code_token(tok).end() <= end);
+        if from < to {
+            return code[from..to]
+                .iter()
+                .map(|&tok| {
+                    let token = self.file.code_token(tok);
+                    (token.start(), token.end())
+                })
+                .collect();
+        }
+        if !self.has_interps {
+            return Vec::new();
+        }
+        let interps = self.interps.get_or_insert_with(|| {
+            self.file
+                .interpolations()
+                .into_iter()
+                .map(|interp| {
+                    let tokens = interp
+                        .tokens
+                        .into_iter()
+                        .filter(|token| !token.is_comment())
+                        .map(|token| (token.start(), token.end()))
+                        .collect();
+                    InterpTokens { start: interp.start, end: interp.end, tokens }
+                })
+                .collect()
+        });
+        let enclosing = interps
+            .iter()
+            .filter(|interp| interp.start <= start && end <= interp.end)
+            .min_by_key(|interp| interp.end - interp.start);
+        let Some(interp) = enclosing else {
+            return Vec::new();
+        };
+        let tokens = &interp.tokens;
+        let from = tokens.partition_point(|&(tok_start, _)| tok_start < start);
+        let to = from + tokens[from..].partition_point(|&(_, tok_end)| tok_end <= end);
+        tokens[from..to].to_vec()
+    }
+
+    fn node_tokens(&mut self, node: usize) -> Vec<(usize, usize)> {
+        let raw = self.file.code_of(node);
+        if !raw.is_empty() {
+            return raw
+                .iter()
+                .map(|&tok| {
+                    let token = self.file.code_token(tok);
+                    (token.start(), token.end())
+                })
+                .collect();
+        }
+        let span = self.file.syntax.nodes[node];
+        self.code_tokens_in(span.start as usize, span.end as usize)
+    }
+
+    fn is_direct_expr_node(kind: NodeKind) -> bool {
+        matches!(
+            kind,
+            NodeKind::SequenceExpr
+                | NodeKind::FunctionCallExpr
+                | NodeKind::MemberAccessExpr
+                | NodeKind::TryExpr
+                | NodeKind::AwaitExpr
+                | NodeKind::UnsafeExpr
+                | NodeKind::ConsumeExpr
+                | NodeKind::CopyExpr
+                | NodeKind::BorrowExpr
+                | NodeKind::EachExpr
+                | NodeKind::PackExpansionExpr
+                | NodeKind::InOutExpr
+                | NodeKind::PrefixOperatorExpr
+                | NodeKind::PostfixOperatorExpr
+                | NodeKind::OptionalChainingExpr
+                | NodeKind::ForceUnwrapExpr
+                | NodeKind::GenericSpecializationExpr
+                | NodeKind::SubscriptCallExpr
+                | NodeKind::DeclReferenceExpr
+                | NodeKind::TupleExpr
+                | NodeKind::ClosureExpr
+                | NodeKind::CollectionExpr
+                | NodeKind::IntegerLiteralExpr
+                | NodeKind::FloatLiteralExpr
+                | NodeKind::StringLiteralExpr
+                | NodeKind::RegexLiteralExpr
+                | NodeKind::NilLiteralExpr
+                | NodeKind::BooleanLiteralExpr
+                | NodeKind::MagicLiteralExpr
+                | NodeKind::ObjectLiteralExpr
+                | NodeKind::SuperExpr
+                | NodeKind::DiscardAssignmentExpr
+                | NodeKind::KeyPathExpr
+                | NodeKind::MacroExpansionExpr
+                | NodeKind::SelectorExpr
+                | NodeKind::TypeExpr
+                | NodeKind::PostfixIfConfigExpr
+        )
+    }
+
+    fn container_expects_expr_if_switch(kind: NodeKind) -> bool {
+        matches!(
+            kind,
+            NodeKind::InitializerClause
+                | NodeKind::ReturnStmt
+                | NodeKind::ThrowStmt
+                | NodeKind::YieldStmt
+                | NodeKind::ThenStmt
+                | NodeKind::LabeledExpr
+                | NodeKind::DictionaryElement
+        )
+    }
+
+    fn collect_in_container(&mut self, container: usize, out: &mut Vec<usize>) {
+        let syntax = &self.file.syntax;
+        let container_kind = syntax.kind(container);
+        let expect_if_switch = Self::container_expects_expr_if_switch(container_kind);
+        let mut children = syntax.children(container).into_iter();
+        if container_kind == NodeKind::IfConfigClause {
+            let clause_start = syntax.nodes[container].start as usize;
+            let tokens = self.code_tokens_in(clause_start, (clause_start + 8).min(self.file.text.len()));
+            let is_else = tokens.first().is_some_and(|&span| self.slice(span) == "#else");
+            if !is_else
+                && let Some(first) = children.clone().next()
+                && !self.file.text.as_bytes()[clause_start..syntax.nodes[first].start as usize]
+                    .iter()
+                    .any(|&b| b == b'\n' || b == b'\r')
+            {
+                children.next();
+            }
+        }
+        for child in children {
+            let child_kind = syntax.kind(child);
+            if Self::is_direct_expr_node(child_kind)
+                || (expect_if_switch && matches!(child_kind, NodeKind::IfExpr | NodeKind::SwitchExpr))
+            {
+                if let Some(expr) = self.convert_expr(child) {
+                    out.push(expr);
+                }
+            } else {
+                self.collect_in_container(child, out);
+            }
+        }
+    }
+
+    fn convert_expr(&mut self, node: usize) -> Option<usize> {
+        let syntax = &self.file.syntax;
+        let raw = syntax.nodes[node];
+        let (start, finish) = (raw.start as usize, raw.end as usize);
+        match raw.kind {
+            NodeKind::SequenceExpr => Some(self.convert_sequence(node)),
+            NodeKind::FunctionCallExpr => Some(self.convert_call(node)),
+            NodeKind::MemberAccessExpr => Some(self.convert_member(node)),
+            NodeKind::TryExpr => Some(self.convert_try(node)),
+            NodeKind::AwaitExpr => Some(self.convert_unary(node, ExprKindTag::Await)),
+            NodeKind::UnsafeExpr => Some(self.convert_unary(node, ExprKindTag::Unsafe)),
+            NodeKind::ConsumeExpr => Some(self.convert_unary(node, ExprKindTag::Consume)),
+            NodeKind::CopyExpr => Some(self.convert_unary(node, ExprKindTag::Copy)),
+            NodeKind::BorrowExpr => Some(self.convert_unary(node, ExprKindTag::Borrow)),
+            NodeKind::EachExpr => Some(self.convert_unary(node, ExprKindTag::Each)),
+            NodeKind::PackExpansionExpr => Some(self.convert_unary(node, ExprKindTag::Repeat)),
+            NodeKind::InOutExpr => Some(self.convert_unary(node, ExprKindTag::InOut)),
+            NodeKind::OptionalChainingExpr => Some(self.convert_unary(node, ExprKindTag::OptionalChain)),
+            NodeKind::ForceUnwrapExpr => Some(self.convert_unary(node, ExprKindTag::ForceUnwrap)),
+            NodeKind::GenericSpecializationExpr => Some(self.convert_unary(node, ExprKindTag::Generic)),
+            NodeKind::PrefixOperatorExpr => Some(self.convert_prefix_postfix(node, ExprKindTag::Prefix, true)),
+            NodeKind::PostfixOperatorExpr => Some(self.convert_prefix_postfix(node, ExprKindTag::Postfix, false)),
+            NodeKind::SubscriptCallExpr => Some(self.convert_subscript(node)),
+            NodeKind::DeclReferenceExpr => Some(self.convert_ref(node)),
+            NodeKind::TupleExpr => Some(self.convert_tuple(node)),
+            NodeKind::ClosureExpr => Some(self.convert_closure(node)),
+            NodeKind::CollectionExpr => Some(self.convert_collection(node)),
+            NodeKind::IntegerLiteralExpr => {
+                Some(self.push(ExprKindTag::Literal, start, finish, RawPayload::Literal { literal_kind: "integer" }))
+            }
+            NodeKind::FloatLiteralExpr => {
+                Some(self.push(ExprKindTag::Literal, start, finish, RawPayload::Literal { literal_kind: "float" }))
+            }
+            NodeKind::StringLiteralExpr => Some(self.convert_string_literal(node)),
+            NodeKind::RegexLiteralExpr => {
+                Some(self.push(ExprKindTag::Literal, start, finish, RawPayload::Literal { literal_kind: "regex" }))
+            }
+            NodeKind::NilLiteralExpr => {
+                Some(self.push(ExprKindTag::Literal, start, finish, RawPayload::Literal { literal_kind: "nil" }))
+            }
+            NodeKind::BooleanLiteralExpr => {
+                Some(self.push(ExprKindTag::Literal, start, finish, RawPayload::Literal { literal_kind: "boolean" }))
+            }
+            NodeKind::MagicLiteralExpr => {
+                Some(self.push(ExprKindTag::Literal, start, finish, RawPayload::Literal { literal_kind: "magic" }))
+            }
+            NodeKind::ObjectLiteralExpr => Some(self.convert_object_literal(node)),
+            NodeKind::SuperExpr => Some(self.push(ExprKindTag::Super, start, finish, RawPayload::None)),
+            NodeKind::DiscardAssignmentExpr => Some(self.push(ExprKindTag::Discard, start, finish, RawPayload::None)),
+            NodeKind::KeyPathExpr => Some(self.convert_keypath(node)),
+            NodeKind::MacroExpansionExpr => Some(self.convert_macro(node)),
+            NodeKind::SelectorExpr => Some(self.push(ExprKindTag::Selector, start, finish, RawPayload::None)),
+            NodeKind::TypeExpr => {
+                Some(self.push(ExprKindTag::Type, start, finish, RawPayload::Type { type_span: (start, finish) }))
+            }
+            NodeKind::IfExpr => Some(self.convert_branch_expr(node, ExprKindTag::If)),
+            NodeKind::SwitchExpr => Some(self.convert_branch_expr(node, ExprKindTag::Switch)),
+            NodeKind::PostfixIfConfigExpr => Some(self.convert_postfix_if_config(node)),
+            NodeKind::ExpressionPattern => {
+                let inner = syntax.children(node).first()?;
+                self.convert_expr(inner)
+            }
+            NodeKind::BinaryOperatorExpr | NodeKind::AssignmentExpr => {
+                let op_span = self.node_tokens(node).first().copied().unwrap_or((start, finish));
+                Some(self.push(ExprKindTag::Operator, start, finish, RawPayload::Operator { op_text: None, op_span }))
+            }
+            NodeKind::ArrowExpr => {
+                let op_text = self.arrow_text(node);
+                Some(self.push(
+                    ExprKindTag::Operator,
+                    start,
+                    finish,
+                    RawPayload::Operator { op_text: Some(op_text), op_span: (start, finish) },
+                ))
+            }
+            NodeKind::TernaryExpr => {
+                let then_expr = syntax.children(node).first().and_then(|child| self.convert_expr(child));
+                Some(self.push(
+                    ExprKindTag::Ternary,
+                    start,
+                    finish,
+                    RawPayload::Ternary { condition: None, then_expr, else_expr: None },
+                ))
+            }
+            NodeKind::IsExpr | NodeKind::AsExpr => {
+                let (op, op_span, type_span) = self.cast_parts(node);
+                Some(self.push(
+                    ExprKindTag::Cast,
+                    start,
+                    finish,
+                    RawPayload::Cast { op, op_span, expr: None, type_span },
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn convert_unary(&mut self, node: usize, kind: ExprKindTag) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let child = self.file.syntax.children(node).first().and_then(|child| self.convert_expr(child));
+        self.push(kind, span.start as usize, span.end as usize, RawPayload::Unary { expr: child })
+    }
+
+    fn convert_prefix_postfix(&mut self, node: usize, kind: ExprKindTag, is_prefix: bool) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let child_node = self.file.syntax.children(node).first();
+        let op_span = if is_prefix {
+            let limit = child_node.map_or(finish, |child| self.file.syntax.nodes[child].start as usize);
+            self.code_tokens_in(start, limit).first().copied().unwrap_or((start, limit))
+        } else {
+            let from = child_node.map_or(start, |child| self.file.syntax.nodes[child].end as usize);
+            self.code_tokens_in(from, finish).last().copied().unwrap_or((from, finish))
+        };
+        let expr = child_node.and_then(|child| self.convert_expr(child));
+        self.push(kind, start, finish, RawPayload::UnaryOp { op_span, expr })
+    }
+
+    fn try_modifier(&mut self, node: usize) -> &'static str {
+        let span = self.file.syntax.nodes[node];
+        let limit = self
+            .file
+            .syntax
+            .children(node)
+            .first()
+            .map_or(span.end as usize, |child| self.file.syntax.nodes[child].start as usize);
+        let tokens = self.code_tokens_in(span.start as usize, limit);
+        match tokens.get(1).map(|&tok| self.slice(tok)) {
+            Some("?") => "try?",
+            Some("!") => "try!",
+            _ => "try",
+        }
+    }
+
+    fn convert_try(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let modifier = self.try_modifier(node);
+        let expr = self.file.syntax.children(node).first().and_then(|child| self.convert_expr(child));
+        self.push(ExprKindTag::Try, span.start as usize, span.end as usize, RawPayload::Try { modifier, expr })
+    }
+
+    fn convert_ref(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let name_end = self
+            .file
+            .syntax
+            .children(node)
+            .into_iter()
+            .map(|child| self.file.syntax.nodes[child].start as usize)
+            .min()
+            .unwrap_or(finish);
+        let tokens = self.code_tokens_in(start, name_end);
+        let name = if tokens.len() == 1 {
+            self.slice(tokens[0]).to_string()
+        } else if !tokens.is_empty() {
+            let mut joined = String::new();
+            for tok in tokens {
+                joined.push_str(self.slice(tok));
+            }
+            joined
+        } else {
+            self.slice((start, name_end)).trim().to_string()
+        };
+        self.push(ExprKindTag::Ref, start, finish, RawPayload::Ref { name })
+    }
+
+    fn convert_member(&mut self, node: usize) -> usize {
+        let syntax = &self.file.syntax;
+        let span = syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let children = syntax.children(node);
+        let base_node = children.first().filter(|&child| syntax.kind(child) != NodeKind::DeclNameArguments);
+        let name_end = children
+            .into_iter()
+            .find(|&child| syntax.kind(child) == NodeKind::DeclNameArguments)
+            .map_or(finish, |child| syntax.nodes[child].start as usize);
+        let search_start = base_node.map_or(start, |base| syntax.nodes[base].end as usize);
+        let tokens = self.code_tokens_in(search_start, name_end);
+        let member = tokens
+            .iter()
+            .position(|&tok| self.slice(tok) == ".")
+            .and_then(|dot| tokens.get(dot + 1..).and_then(|rest| rest.last()).copied());
+        let base = base_node.and_then(|child| self.convert_expr(child));
+        self.push(ExprKindTag::Member, start, finish, RawPayload::Member { base, member })
+    }
+
+    fn convert_labeled_expr(&mut self, node: usize) -> RawArg {
+        let syntax = &self.file.syntax;
+        let span = syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let child_node = syntax.children(node).first();
+        if let Some(child) = child_node {
+            let child_start = syntax.nodes[child].start as usize;
+            let label = if child_start > start {
+                let prefix = self.code_tokens_in(start, child_start);
+                if prefix.len() >= 2 && self.slice(prefix[1]) == ":" { Some(prefix[0]) } else { None }
+            } else {
+                None
+            };
+            let expr = self.convert_expr(child);
+            return RawArg { label, expr, trailing: false, start, finish };
+        }
+        let tokens = self.code_tokens_in(start, finish);
+        let (label, rest) = if tokens.len() >= 2 && self.slice(tokens[1]) == ":" {
+            (Some(tokens[0]), &tokens[2..])
+        } else {
+            (None, tokens.as_slice())
+        };
+        let expr = if let Some(&op_span) = rest.first() {
+            let end_span = rest.last().copied().unwrap_or(op_span);
+            Some(self.push(
+                ExprKindTag::Operator,
+                op_span.0,
+                end_span.1,
+                RawPayload::Operator { op_text: None, op_span: (op_span.0, end_span.1) },
+            ))
+        } else {
+            None
+        };
+        RawArg { label, expr, trailing: false, start, finish }
+    }
+
+    fn convert_call_args(&mut self, children: &[usize]) -> Vec<RawArg> {
+        let mut args = Vec::new();
+        for &child in children {
+            match self.file.syntax.kind(child) {
+                NodeKind::ArgumentList => {
+                    let items: Vec<usize> = self.file.syntax.children(child).into_iter().collect();
+                    for item in items {
+                        if self.file.syntax.kind(item) == NodeKind::LabeledExpr {
+                            args.push(self.convert_labeled_expr(item));
+                        }
+                    }
+                }
+                NodeKind::ClosureExpr => {
+                    let span = self.file.syntax.nodes[child];
+                    let expr = self.convert_expr(child);
+                    args.push(RawArg {
+                        label: None,
+                        expr,
+                        trailing: true,
+                        start: span.start as usize,
+                        finish: span.end as usize,
+                    });
+                }
+                NodeKind::TrailingClosure => {
+                    let span = self.file.syntax.nodes[child];
+                    let (start, finish) = (span.start as usize, span.end as usize);
+                    let closure_node = self.file.syntax.children(child).first();
+                    let label_limit = closure_node.map_or(finish, |node| self.file.syntax.nodes[node].start as usize);
+                    let prefix = self.code_tokens_in(start, label_limit);
+                    let label = if prefix.len() >= 2 && self.slice(prefix[1]) == ":" {
+                        Some(prefix[0])
+                    } else {
+                        prefix.first().copied()
+                    };
+                    let expr = closure_node.and_then(|node| self.convert_expr(node));
+                    args.push(RawArg { label, expr, trailing: true, start, finish });
+                }
+                _ => {}
+            }
+        }
+        args
+    }
+
+    fn convert_call(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let children: Vec<usize> = self.file.syntax.children(node).into_iter().collect();
+        let callee = children.first().and_then(|&child| self.convert_expr(child));
+        let args = if children.len() > 1 { self.convert_call_args(&children[1..]) } else { Vec::new() };
+        self.push(ExprKindTag::Call, span.start as usize, span.end as usize, RawPayload::Call { callee, args })
+    }
+
+    fn convert_subscript(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let children: Vec<usize> = self.file.syntax.children(node).into_iter().collect();
+        let base = children.first().and_then(|&child| self.convert_expr(child));
+        let args = if children.len() > 1 { self.convert_call_args(&children[1..]) } else { Vec::new() };
+        self.push(ExprKindTag::Subscript, span.start as usize, span.end as usize, RawPayload::Subscript { base, args })
+    }
+
+    fn convert_macro(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let children: Vec<usize> = self.file.syntax.children(node).into_iter().collect();
+        let name_end = children.first().map_or(finish, |&child| self.file.syntax.nodes[child].start as usize);
+        let tokens = self.code_tokens_in(start, name_end);
+        let name = if tokens.is_empty() {
+            None
+        } else {
+            let mut joined = String::new();
+            for tok in tokens {
+                joined.push_str(self.slice(tok));
+            }
+            Some(joined)
+        };
+        let args = self.convert_call_args(&children);
+        self.push(ExprKindTag::Macro, start, finish, RawPayload::Macro { name, args })
+    }
+
+    fn convert_tuple(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let items: Vec<usize> = self
+            .file
+            .syntax
+            .children(node)
+            .into_iter()
+            .filter(|&child| self.file.syntax.kind(child) == NodeKind::LabeledExpr)
+            .collect();
+        let mut elements = Vec::with_capacity(items.len());
+        for item in items {
+            elements.push(self.convert_labeled_expr(item));
+        }
+        if elements.len() == 1 && elements[0].label.is_none() && elements[0].expr.is_some() {
+            let inner = elements[0].expr;
+            return self.push(ExprKindTag::Paren, start, finish, RawPayload::Unary { expr: inner });
+        }
+        self.push(ExprKindTag::Tuple, start, finish, RawPayload::Tuple { elements })
+    }
+
+    fn convert_closure(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let id = self.push(ExprKindTag::Closure, span.start as usize, span.end as usize, RawPayload::None);
+        let mut nested = Vec::new();
+        self.collect_in_container(node, &mut nested);
+        self.nodes[id].nested_detached = nested;
+        id
+    }
+
+    fn convert_collection(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let children: Vec<usize> = self.file.syntax.children(node).into_iter().collect();
+        let is_dict = children.iter().any(|&child| self.file.syntax.kind(child) == NodeKind::DictionaryElement)
+            || (children.is_empty() && {
+                let tokens = self.node_tokens(node);
+                tokens.len() == 3
+                    && self.slice(tokens[0]) == "["
+                    && self.slice(tokens[1]) == ":"
+                    && self.slice(tokens[2]) == "]"
+            });
+        if is_dict {
+            let mut entries = Vec::with_capacity(children.len());
+            for child in children {
+                if self.file.syntax.kind(child) != NodeKind::DictionaryElement {
+                    continue;
+                }
+                let child_span = self.file.syntax.nodes[child];
+                let pair: Vec<usize> = self.file.syntax.children(child).into_iter().collect();
+                if let [k_node, v_node] = pair.as_slice()
+                    && let (Some(key), Some(value)) = (self.convert_expr(*k_node), self.convert_expr(*v_node))
+                {
+                    entries.push(RawDictEntry {
+                        key,
+                        value,
+                        start: child_span.start as usize,
+                        finish: child_span.end as usize,
+                    });
+                }
+            }
+            return self.push(ExprKindTag::Dictionary, start, finish, RawPayload::Dictionary { entries });
+        }
+        let mut elements = Vec::with_capacity(children.len());
+        for child in children {
+            if let Some(expr) = self.convert_expr(child) {
+                elements.push(expr);
+            }
+        }
+        self.push(ExprKindTag::Array, start, finish, RawPayload::Array { elements })
+    }
+
+    fn convert_string_literal(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let id = self.push(
+            ExprKindTag::Literal,
+            span.start as usize,
+            span.end as usize,
+            RawPayload::Literal { literal_kind: "string" },
+        );
+        let interps: Vec<usize> = self
+            .file
+            .syntax
+            .children(node)
+            .into_iter()
+            .filter(|&child| self.file.syntax.kind(child) == NodeKind::StringInterpolation)
+            .collect();
+        if !interps.is_empty() {
+            let mut nested = Vec::new();
+            for interp in interps {
+                self.collect_in_container(interp, &mut nested);
+            }
+            self.nodes[id].nested_children = nested;
+        }
+        id
+    }
+
+    fn convert_object_literal(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let id = self.push(
+            ExprKindTag::Literal,
+            span.start as usize,
+            span.end as usize,
+            RawPayload::Literal { literal_kind: "object" },
+        );
+        let mut nested = Vec::new();
+        self.collect_in_container(node, &mut nested);
+        self.nodes[id].nested_children = nested;
+        id
+    }
+
+    fn convert_keypath(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let id = self.push(ExprKindTag::KeyPath, span.start as usize, span.end as usize, RawPayload::None);
+        let mut nested = Vec::new();
+        self.collect_keypath_subscripts(node, &mut nested);
+        self.nodes[id].nested_detached = nested;
+        id
+    }
+
+    fn collect_keypath_subscripts(&mut self, node: usize, out: &mut Vec<usize>) {
+        let children: Vec<usize> = self.file.syntax.children(node).into_iter().collect();
+        for child in children {
+            if self.file.syntax.kind(child) == NodeKind::ArgumentList {
+                self.collect_in_container(child, out);
+            } else {
+                self.collect_keypath_subscripts(child, out);
+            }
+        }
+    }
+
+    fn convert_branch_expr(&mut self, node: usize, kind: ExprKindTag) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let id = self.push(kind, span.start as usize, span.end as usize, RawPayload::None);
+        let mut nested = Vec::new();
+        self.collect_in_container(node, &mut nested);
+        self.nodes[id].nested_detached = nested;
+        id
+    }
+
+    fn convert_postfix_if_config(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let children: Vec<usize> = self.file.syntax.children(node).into_iter().collect();
+        let base = children
+            .first()
+            .filter(|&&child| self.file.syntax.kind(child) != NodeKind::IfConfigDecl)
+            .and_then(|&child| self.convert_expr(child));
+        let id = self.push(
+            ExprKindTag::PostfixIfConfig,
+            span.start as usize,
+            span.end as usize,
+            RawPayload::Unary { expr: base },
+        );
+        let mut nested = Vec::new();
+        for &child in &children {
+            if self.file.syntax.kind(child) == NodeKind::IfConfigDecl {
+                self.collect_in_container(child, &mut nested);
+            }
+        }
+        self.nodes[id].nested_detached = nested;
+        id
+    }
+
+    fn arrow_text(&mut self, node: usize) -> String {
+        let tokens = self.node_tokens(node);
+        let mut out = String::new();
+        for (index, tok) in tokens.into_iter().enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            out.push_str(self.slice(tok));
+        }
+        out
+    }
+
+    fn cast_parts(&mut self, node: usize) -> (&'static str, (usize, usize), Option<(usize, usize)>) {
+        let syntax = &self.file.syntax;
+        let span = syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let type_node = syntax.children(node).first();
+        let type_span = type_node.map(|child| {
+            let child_span = syntax.nodes[child];
+            (child_span.start as usize, child_span.end as usize)
+        });
+        let op_limit = type_span.map_or(finish, |(type_start, _)| type_start);
+        let tokens = self.code_tokens_in(start, op_limit);
+        if syntax.kind(node) == NodeKind::IsExpr {
+            let op_span = tokens.first().copied().unwrap_or((start, op_limit));
+            return ("is", op_span, type_span);
+        }
+        let first = tokens.first().copied().unwrap_or((start, op_limit));
+        match tokens.get(1).copied() {
+            Some(second) if self.slice(second) == "?" => ("as?", (first.0, second.1), type_span),
+            Some(second) if self.slice(second) == "!" => ("as!", (first.0, second.1), type_span),
+            _ => ("as", first, type_span),
+        }
+    }
+
+    fn peel_prefixes(&mut self, mut node: usize) -> (Vec<PrefixWrapper>, usize) {
+        let mut wrappers = Vec::new();
+        loop {
+            let syntax = &self.file.syntax;
+            let raw = syntax.nodes[node];
+            let wrapper = match raw.kind {
+                NodeKind::TryExpr => {
+                    PrefixWrapper::Try { modifier: self.try_modifier(node), start: raw.start as usize }
+                }
+                NodeKind::AwaitExpr => PrefixWrapper::Await { start: raw.start as usize },
+                NodeKind::UnsafeExpr => PrefixWrapper::Unsafe { start: raw.start as usize },
+                _ => break,
+            };
+            let Some(child) = self.file.syntax.children(node).first() else { break };
+            wrappers.push(wrapper);
+            node = child;
+        }
+        (wrappers, node)
+    }
+
+    fn apply_prefixes(&mut self, wrappers: &[PrefixWrapper], mut inner: usize) -> usize {
+        for &wrapper in wrappers.iter().rev() {
+            let finish = self.nodes[inner].finish;
+            inner = match wrapper {
+                PrefixWrapper::Try { modifier, start } => {
+                    self.push(ExprKindTag::Try, start, finish, RawPayload::Try { modifier, expr: Some(inner) })
+                }
+                PrefixWrapper::Await { start } => {
+                    self.push(ExprKindTag::Await, start, finish, RawPayload::Unary { expr: Some(inner) })
+                }
+                PrefixWrapper::Unsafe { start } => {
+                    self.push(ExprKindTag::Unsafe, start, finish, RawPayload::Unary { expr: Some(inner) })
+                }
+            };
+        }
+        inner
+    }
+
+    fn parse_seq_items(&mut self, parts: &[usize]) -> Option<(Vec<SeqItem>, usize)> {
+        let mut items = Vec::with_capacity(parts.len());
+        let mut expect_operand = true;
+        let mut op_count = 0usize;
+        for &part in parts {
+            let kind = self.file.syntax.kind(part);
+            if expect_operand {
+                if matches!(
+                    kind,
+                    NodeKind::BinaryOperatorExpr
+                        | NodeKind::AssignmentExpr
+                        | NodeKind::TernaryExpr
+                        | NodeKind::IsExpr
+                        | NodeKind::AsExpr
+                        | NodeKind::ArrowExpr
+                ) {
+                    return None;
+                }
+                items.push(SeqItem::Operand(part));
+                expect_operand = false;
+            } else {
+                match kind {
+                    NodeKind::IsExpr | NodeKind::AsExpr => {
+                        items.push(SeqItem::Cast(part));
+                        op_count += 1;
+                    }
+                    NodeKind::BinaryOperatorExpr => {
+                        let op_span = self.node_tokens(part).first().copied().unwrap_or_else(|| {
+                            let s = self.file.syntax.nodes[part];
+                            (s.start as usize, s.end as usize)
+                        });
+                        let prec = PrecGroup::for_binary_operator(self.slice(op_span));
+                        items.push(SeqItem::Infix { node: part, kind: SeqInfixKind::Binary, prec });
+                        op_count += 1;
+                        expect_operand = true;
+                    }
+                    NodeKind::AssignmentExpr => {
+                        items.push(SeqItem::Infix {
+                            node: part,
+                            kind: SeqInfixKind::Assign,
+                            prec: Some(PrecGroup::Assignment),
+                        });
+                        op_count += 1;
+                        expect_operand = true;
+                    }
+                    NodeKind::TernaryExpr => {
+                        items.push(SeqItem::Infix {
+                            node: part,
+                            kind: SeqInfixKind::Ternary,
+                            prec: Some(PrecGroup::Ternary),
+                        });
+                        op_count += 1;
+                        expect_operand = true;
+                    }
+                    NodeKind::ArrowExpr => {
+                        items.push(SeqItem::Infix {
+                            node: part,
+                            kind: SeqInfixKind::Arrow,
+                            prec: Some(PrecGroup::FunctionArrow),
+                        });
+                        op_count += 1;
+                        expect_operand = true;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if expect_operand || op_count == 0 {
+            return None;
+        }
+        Some((items, op_count))
+    }
+
+    fn convert_sequence(&mut self, node: usize) -> usize {
+        let span = self.file.syntax.nodes[node];
+        let (start, finish) = (span.start as usize, span.end as usize);
+        let parts: Vec<usize> = self.file.syntax.children(node).into_iter().collect();
+        if let Some((items, op_count)) = self.parse_seq_items(&parts) {
+            let single_unknown_ok = op_count == 1;
+            let all_known =
+                single_unknown_ok || items.iter().all(|item| !matches!(item, SeqItem::Infix { prec: None, .. }));
+            if all_known {
+                let saved_nodes = self.nodes.len();
+                let mut cursor = 0;
+                if let Ok(folded) = self.fold_pratt(&items, &mut cursor, None, true, single_unknown_ok, 0)
+                    && cursor == items.len()
+                {
+                    return folded;
+                }
+                self.nodes.truncate(saved_nodes);
+            }
+        }
+        self.convert_unfolded_sequence(start, finish, &parts)
+    }
+
+    fn convert_unfolded_sequence(&mut self, start: usize, finish: usize, parts: &[usize]) -> usize {
+        let (wrappers, first_inner) =
+            if let Some(&first) = parts.first() { self.peel_prefixes(first) } else { (Vec::new(), 0) };
+        let mut elements = Vec::with_capacity(parts.len());
+        for (index, &part) in parts.iter().enumerate() {
+            let target = if index == 0 && !wrappers.is_empty() { first_inner } else { part };
+            if let Some(expr) = self.convert_expr(target) {
+                elements.push(expr);
+            }
+        }
+        let seq_start = elements.first().map_or(start, |&first| self.nodes[first].start);
+        let seq_finish = elements.last().map_or(finish, |&last| self.nodes[last].finish);
+        let seq = self.push(ExprKindTag::Sequence, seq_start, seq_finish, RawPayload::Sequence { elements });
+        self.apply_prefixes(&wrappers, seq)
+    }
+
+    fn fold_pratt(
+        &mut self,
+        items: &[SeqItem],
+        cursor: &mut usize,
+        bound: Option<PrecGroup>,
+        allow_lift: bool,
+        allow_single_unknown: bool,
+        depth: usize,
+    ) -> Result<usize, ()> {
+        if depth >= MAX_FOLD_DEPTH {
+            return Err(());
+        }
+        let SeqItem::Operand(first_node) = *items.get(*cursor).ok_or(())? else {
+            return Err(());
+        };
+        *cursor += 1;
+        let (wrappers, operand_node) =
+            if allow_lift { self.peel_prefixes(first_node) } else { (Vec::new(), first_node) };
+        let mut lhs = self.convert_expr(operand_node).ok_or(())?;
+        while *cursor < items.len() {
+            match items[*cursor] {
+                SeqItem::Cast(cast_node) => {
+                    if let Some(prev) = bound {
+                        match relate_prec(prev, PrecGroup::Casting) {
+                            PrecRel::ReducePrev => break,
+                            PrecRel::Conflict => return Err(()),
+                            PrecRel::ShiftNext => {}
+                        }
+                    }
+                    *cursor += 1;
+                    let (op, op_span, type_span) = self.cast_parts(cast_node);
+                    let lhs_start = self.nodes[lhs].start;
+                    let cast_end = self.file.syntax.nodes[cast_node].end as usize;
+                    lhs = self.push(
+                        ExprKindTag::Cast,
+                        lhs_start,
+                        cast_end,
+                        RawPayload::Cast { op, op_span, expr: Some(lhs), type_span },
+                    );
+                }
+                SeqItem::Infix { node: op_node, ref kind, prec } => {
+                    let op_prec = match prec {
+                        Some(group) => Some(group),
+                        None if allow_single_unknown && bound.is_none() => None,
+                        None => return Err(()),
+                    };
+                    if let (Some(prev), Some(next)) = (bound, op_prec) {
+                        match relate_prec(prev, next) {
+                            PrecRel::ReducePrev => break,
+                            PrecRel::Conflict => return Err(()),
+                            PrecRel::ShiftNext => {}
+                        }
+                    }
+                    *cursor += 1;
+                    let rhs_allow_lift =
+                        op_prec.is_none() || matches!(op_prec, Some(PrecGroup::Assignment | PrecGroup::Ternary));
+                    let rhs = self.fold_pratt(items, cursor, op_prec, rhs_allow_lift, false, depth + 1)?;
+                    let lhs_start = self.nodes[lhs].start;
+                    let rhs_end = self.nodes[rhs].finish;
+                    lhs = match kind {
+                        SeqInfixKind::Binary | SeqInfixKind::Assign => {
+                            let op_span = self.node_tokens(op_node).first().copied().unwrap_or_else(|| {
+                                let s = self.file.syntax.nodes[op_node];
+                                (s.start as usize, s.end as usize)
+                            });
+                            self.push(
+                                ExprKindTag::Binary,
+                                lhs_start,
+                                rhs_end,
+                                RawPayload::Binary { op: op_span, left: lhs, right: rhs },
+                            )
+                        }
+                        SeqInfixKind::Ternary => {
+                            let then_expr =
+                                self.file.syntax.children(op_node).first().and_then(|child| self.convert_expr(child));
+                            self.push(
+                                ExprKindTag::Ternary,
+                                lhs_start,
+                                rhs_end,
+                                RawPayload::Ternary { condition: Some(lhs), then_expr, else_expr: Some(rhs) },
+                            )
+                        }
+                        SeqInfixKind::Arrow => {
+                            let op_span = {
+                                let s = self.file.syntax.nodes[op_node];
+                                (s.start as usize, s.end as usize)
+                            };
+                            let op_text = self.arrow_text(op_node);
+                            self.push(
+                                ExprKindTag::Arrow,
+                                lhs_start,
+                                rhs_end,
+                                RawPayload::Arrow { op_text, op_span, left: lhs, right: rhs },
+                            )
+                        }
+                    };
+                }
+                SeqItem::Operand(_) => return Err(()),
+            }
+        }
+        Ok(self.apply_prefixes(&wrappers, lhs))
+    }
+}
+
+fn push_children_reversed(node: &RawExpr, flat_idx: usize, stack: &mut Vec<(usize, Option<usize>)>) {
+    let parent = Some(flat_idx);
+    for &id in node.nested_detached.iter().rev() {
+        stack.push((id, None));
+    }
+    for &id in node.nested_children.iter().rev() {
+        stack.push((id, parent));
+    }
+    match &node.payload {
+        RawPayload::None
+        | RawPayload::Operator { .. }
+        | RawPayload::Ref { .. }
+        | RawPayload::Literal { .. }
+        | RawPayload::Type { .. } => {}
+        RawPayload::Call { callee, args } => {
+            for arg in args.iter().rev() {
+                if let Some(expr) = arg.expr {
+                    stack.push((expr, parent));
+                }
+            }
+            if let Some(callee) = *callee {
+                stack.push((callee, parent));
+            }
+        }
+        RawPayload::Member { base, .. } => {
+            if let Some(base) = *base {
+                stack.push((base, parent));
+            }
+        }
+        RawPayload::Try { expr, .. }
+        | RawPayload::Cast { expr, .. }
+        | RawPayload::Unary { expr }
+        | RawPayload::UnaryOp { expr, .. } => {
+            if let Some(expr) = *expr {
+                stack.push((expr, parent));
+            }
+        }
+        RawPayload::Binary { left, right, .. } | RawPayload::Arrow { left, right, .. } => {
+            stack.push((*right, parent));
+            stack.push((*left, parent));
+        }
+        RawPayload::Ternary { condition, then_expr, else_expr } => {
+            if let Some(else_expr) = *else_expr {
+                stack.push((else_expr, parent));
+            }
+            if let Some(then_expr) = *then_expr {
+                stack.push((then_expr, parent));
+            }
+            if let Some(condition) = *condition {
+                stack.push((condition, parent));
+            }
+        }
+        RawPayload::Sequence { elements } | RawPayload::Array { elements } => {
+            for &id in elements.iter().rev() {
+                stack.push((id, parent));
+            }
+        }
+        RawPayload::Tuple { elements } | RawPayload::Macro { args: elements, .. } => {
+            for arg in elements.iter().rev() {
+                if let Some(expr) = arg.expr {
+                    stack.push((expr, parent));
+                }
+            }
+        }
+        RawPayload::Subscript { base, args } => {
+            for arg in args.iter().rev() {
+                if let Some(expr) = arg.expr {
+                    stack.push((expr, parent));
+                }
+            }
+            if let Some(base) = *base {
+                stack.push((base, parent));
+            }
+        }
+        RawPayload::Dictionary { entries } => {
+            for entry in entries.iter().rev() {
+                stack.push((entry.value, parent));
+                stack.push((entry.key, parent));
+            }
+        }
+    }
+}
+
+fn flatten_exprs(nodes: &[RawExpr], roots: &[usize]) -> (Vec<(usize, Option<usize>)>, Vec<usize>) {
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut raw_to_flat = vec![usize::MAX; nodes.len()];
+    let mut stack: Vec<(usize, Option<usize>)> = Vec::with_capacity(roots.len());
+    for &root in roots.iter().rev() {
+        stack.push((root, None));
+    }
+    while let Some((raw_id, parent)) = stack.pop() {
+        if raw_to_flat[raw_id] != usize::MAX {
+            continue;
+        }
+        let flat_idx = order.len();
+        raw_to_flat[raw_id] = flat_idx;
+        order.push((raw_id, parent));
+        push_children_reversed(&nodes[raw_id], flat_idx, &mut stack);
+    }
+    (order, raw_to_flat)
+}
+
+fn build_arg_table(
+    lua: &Lua,
+    text: &str,
+    arg: &RawArg,
+    raw_to_flat: &[usize],
+    tables: &[Table],
+) -> mlua::Result<Table> {
+    let table = lua.create_table_with_capacity(0, 7)?;
+    if let Some((ls, lf)) = arg.label {
+        table.raw_set("label", &text[ls..lf])?;
+        table.raw_set("label_start", ls)?;
+        table.raw_set("label_finish", lf)?;
+    }
+    if let Some(expr_raw) = arg.expr {
+        let flat = raw_to_flat[expr_raw];
+        if flat != usize::MAX {
+            table.raw_set("expr", &tables[flat])?;
+        }
+    }
+    table.raw_set("trailing", arg.trailing)?;
+    table.raw_set("start", arg.start)?;
+    table.raw_set("finish", arg.finish)?;
+    Ok(table)
+}
+
+fn build_args_list(
+    lua: &Lua,
+    text: &str,
+    args: &[RawArg],
+    raw_to_flat: &[usize],
+    tables: &[Table],
+    empty: &Table,
+) -> mlua::Result<Table> {
+    if args.is_empty() {
+        return Ok(empty.clone());
+    }
+    let list = lua.create_table_with_capacity(args.len(), 0)?;
+    for (position, arg) in args.iter().enumerate() {
+        list.raw_seti(position + 1, build_arg_table(lua, text, arg, raw_to_flat, tables)?)?;
+    }
+    Ok(list)
+}
+
+fn exprs_to_lua(lua: &Lua, file: &SourceFile) -> mlua::Result<Table> {
+    if file.syntax.nodes.is_empty() {
+        return lua.create_table();
+    }
+    let (raw_nodes, roots) = ExprBuilder::new(file).build();
+    let (order, raw_to_flat) = flatten_exprs(&raw_nodes, &roots);
+    let count = order.len();
+    let result = lua.create_table_with_capacity(count, 0)?;
+    if count == 0 {
+        return Ok(result);
+    }
+    let text = file.text.as_str();
+    let empty = shared_empty(lua)?;
+    let kinds: Vec<mlua::LuaString> =
+        ExprKindTag::ALL.iter().map(|tag| lua.create_string(tag.as_str())).collect::<mlua::Result<_>>()?;
+    let mut tables: Vec<Table> = Vec::with_capacity(count);
+    for (flat_idx, &(raw_id, parent)) in order.iter().enumerate() {
+        let node = &raw_nodes[raw_id];
+        let table = lua.create_table_with_capacity(0, 8)?;
+        table.raw_set("index", flat_idx + 1)?;
+        if let Some(parent_idx) = parent {
+            table.raw_set("parent", parent_idx + 1)?;
+        }
+        table.raw_set("kind", &kinds[node.kind.slot()])?;
+        table.raw_set("start", node.start)?;
+        table.raw_set("finish", node.finish)?;
+        match &node.payload {
+            RawPayload::Member { member: Some((ms, mf)), .. } => {
+                table.raw_set("member", &text[*ms..*mf])?;
+                table.raw_set("member_start", *ms)?;
+                table.raw_set("member_finish", *mf)?;
+            }
+            RawPayload::Try { modifier, .. } => {
+                table.raw_set("modifier", *modifier)?;
+            }
+            RawPayload::Binary { op: (os, of), .. } => {
+                table.raw_set("operator", &text[*os..*of])?;
+                table.raw_set("operator_start", *os)?;
+                table.raw_set("operator_finish", *of)?;
+            }
+            RawPayload::Cast { op, op_span: (os, of), type_span, .. } => {
+                table.raw_set("operator", *op)?;
+                table.raw_set("operator_start", *os)?;
+                table.raw_set("operator_finish", *of)?;
+                if let Some((ts, tf)) = type_span {
+                    table.raw_set("type_annotation", &text[*ts..*tf])?;
+                }
+            }
+            RawPayload::Arrow { op_text, op_span: (os, of), .. } => {
+                table.raw_set("operator", op_text.as_str())?;
+                table.raw_set("operator_start", *os)?;
+                table.raw_set("operator_finish", *of)?;
+            }
+            RawPayload::Operator { op_text, op_span: (os, of) } => {
+                table.raw_set("operator", op_text.as_deref().unwrap_or(&text[*os..*of]))?;
+                table.raw_set("operator_start", *os)?;
+                table.raw_set("operator_finish", *of)?;
+            }
+            RawPayload::Ref { name } => {
+                table.raw_set("name", name.as_str())?;
+            }
+            RawPayload::UnaryOp { op_span: (os, of), .. } => {
+                table.raw_set("operator", &text[*os..*of])?;
+                table.raw_set("operator_start", *os)?;
+                table.raw_set("operator_finish", *of)?;
+            }
+            RawPayload::Literal { literal_kind } => {
+                table.raw_set("literal_kind", *literal_kind)?;
+            }
+            RawPayload::Macro { name: Some(name), .. } => {
+                table.raw_set("name", name.as_str())?;
+            }
+            RawPayload::Type { type_span: (ts, tf) } => {
+                table.raw_set("type_annotation", &text[*ts..*tf])?;
+            }
+            _ => {}
+        }
+        result.raw_seti(flat_idx + 1, &table)?;
+        tables.push(table);
+    }
+    let child_table = |raw_id: usize| -> Option<&Table> {
+        let flat = *raw_to_flat.get(raw_id)?;
+        (flat != usize::MAX).then(|| &tables[flat])
+    };
+    for (flat_idx, &(raw_id, _)) in order.iter().enumerate() {
+        let table = &tables[flat_idx];
+        match &raw_nodes[raw_id].payload {
+            RawPayload::Call { callee, args } => {
+                if let Some(callee) = callee.and_then(child_table) {
+                    table.raw_set("callee", callee)?;
+                }
+                table.raw_set("args", build_args_list(lua, text, args, &raw_to_flat, &tables, &empty)?)?;
+            }
+            RawPayload::Member { base, .. } => {
+                if let Some(base) = base.and_then(child_table) {
+                    table.raw_set("base", base)?;
+                }
+            }
+            RawPayload::Try { expr, .. }
+            | RawPayload::Cast { expr, .. }
+            | RawPayload::Unary { expr }
+            | RawPayload::UnaryOp { expr, .. } => {
+                if let Some(expr) = expr.and_then(child_table) {
+                    table.raw_set("expr", expr)?;
+                }
+            }
+            RawPayload::Binary { left, right, .. } | RawPayload::Arrow { left, right, .. } => {
+                if let Some(left) = child_table(*left) {
+                    table.raw_set("left", left)?;
+                }
+                if let Some(right) = child_table(*right) {
+                    table.raw_set("right", right)?;
+                }
+            }
+            RawPayload::Ternary { condition, then_expr, else_expr } => {
+                if let Some(condition) = condition.and_then(child_table) {
+                    table.raw_set("condition", condition)?;
+                }
+                if let Some(then_expr) = then_expr.and_then(child_table) {
+                    table.raw_set("then_expr", then_expr)?;
+                }
+                if let Some(else_expr) = else_expr.and_then(child_table) {
+                    table.raw_set("else_expr", else_expr)?;
+                }
+            }
+            RawPayload::Sequence { elements } | RawPayload::Array { elements } => {
+                let list = if elements.is_empty() {
+                    empty.clone()
+                } else {
+                    let list = lua.create_table_with_capacity(elements.len(), 0)?;
+                    for (position, &element) in elements.iter().enumerate() {
+                        if let Some(item) = child_table(element) {
+                            list.raw_seti(position + 1, item)?;
+                        }
+                    }
+                    list
+                };
+                table.raw_set("elements", list)?;
+            }
+            RawPayload::Tuple { elements } => {
+                table.raw_set("elements", build_args_list(lua, text, elements, &raw_to_flat, &tables, &empty)?)?;
+            }
+            RawPayload::Subscript { base, args } => {
+                if let Some(base) = base.and_then(child_table) {
+                    table.raw_set("base", base)?;
+                }
+                table.raw_set("args", build_args_list(lua, text, args, &raw_to_flat, &tables, &empty)?)?;
+            }
+            RawPayload::Dictionary { entries } => {
+                let list = if entries.is_empty() {
+                    empty.clone()
+                } else {
+                    let list = lua.create_table_with_capacity(entries.len(), 0)?;
+                    for (position, entry) in entries.iter().enumerate() {
+                        let item = lua.create_table_with_capacity(0, 4)?;
+                        if let Some(key) = child_table(entry.key) {
+                            item.raw_set("key", key)?;
+                        }
+                        if let Some(value) = child_table(entry.value) {
+                            item.raw_set("value", value)?;
+                        }
+                        item.raw_set("start", entry.start)?;
+                        item.raw_set("finish", entry.finish)?;
+                        list.raw_seti(position + 1, item)?;
+                    }
+                    list
+                };
+                table.raw_set("entries", list)?;
+            }
+            RawPayload::Macro { args, .. } => {
+                table.raw_set("args", build_args_list(lua, text, args, &raw_to_flat, &tables, &empty)?)?;
+            }
+            RawPayload::None
+            | RawPayload::Operator { .. }
+            | RawPayload::Ref { .. }
+            | RawPayload::Literal { .. }
+            | RawPayload::Type { .. } => {}
+        }
+    }
+    Ok(result)
 }
 
 fn dotted_uses(lua: &Lua, file: &SourceFile, path: &str, needs_call: bool) -> mlua::Result<Table> {
@@ -2920,5 +4599,190 @@ end
         assert_eq!(dynamic[0].description(), "Worker description");
         assert_eq!(dynamic[0].autocorrect(), Autocorrect::Safe);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn precGroup_PartialOrderAndAssociativity_MatchSwiftStandardLibrary() {
+        use std::cmp::Ordering;
+        assert_eq!(PrecGroup::for_binary_operator("<<"), Some(PrecGroup::BitwiseShift));
+        assert_eq!(PrecGroup::for_binary_operator("&<<"), Some(PrecGroup::BitwiseShift));
+        assert_eq!(PrecGroup::for_binary_operator("&"), Some(PrecGroup::Multiplication));
+        assert_eq!(PrecGroup::for_binary_operator("&*"), Some(PrecGroup::Multiplication));
+        assert_eq!(PrecGroup::for_binary_operator("|"), Some(PrecGroup::Addition));
+        assert_eq!(PrecGroup::for_binary_operator("^"), Some(PrecGroup::Addition));
+        assert_eq!(PrecGroup::for_binary_operator("&+"), Some(PrecGroup::Addition));
+        assert_eq!(PrecGroup::for_binary_operator("&-"), Some(PrecGroup::Addition));
+        assert_eq!(PrecGroup::for_binary_operator("..."), Some(PrecGroup::RangeFormation));
+        assert_eq!(PrecGroup::for_binary_operator("..<"), Some(PrecGroup::RangeFormation));
+        assert_eq!(PrecGroup::for_binary_operator("??"), Some(PrecGroup::NilCoalescing));
+        assert_eq!(PrecGroup::for_binary_operator("==="), Some(PrecGroup::Comparison));
+        assert_eq!(PrecGroup::for_binary_operator("!=="), Some(PrecGroup::Comparison));
+        assert_eq!(PrecGroup::for_binary_operator("~="), Some(PrecGroup::Comparison));
+        assert_eq!(PrecGroup::for_binary_operator("&&"), Some(PrecGroup::LogicalConjunction));
+        assert_eq!(PrecGroup::for_binary_operator("||"), Some(PrecGroup::LogicalDisjunction));
+        assert_eq!(PrecGroup::for_binary_operator("~>"), Some(PrecGroup::Default));
+        assert_eq!(PrecGroup::for_binary_operator("+="), Some(PrecGroup::Assignment));
+        assert_eq!(PrecGroup::for_binary_operator("&<<="), Some(PrecGroup::Assignment));
+        assert_eq!(PrecGroup::for_binary_operator("|>"), None);
+
+        assert_eq!(PrecGroup::BitwiseShift.compare(PrecGroup::Multiplication), Some(Ordering::Greater));
+        assert_eq!(PrecGroup::RangeFormation.compare(PrecGroup::Casting), Some(Ordering::Greater));
+        assert_eq!(PrecGroup::Casting.compare(PrecGroup::NilCoalescing), Some(Ordering::Greater));
+        assert_eq!(PrecGroup::NilCoalescing.compare(PrecGroup::Comparison), Some(Ordering::Greater));
+        assert_eq!(PrecGroup::Default.compare(PrecGroup::Ternary), Some(Ordering::Greater));
+        assert_eq!(PrecGroup::Default.compare(PrecGroup::Addition), None);
+        assert_eq!(PrecGroup::Default.compare(PrecGroup::LogicalDisjunction), None);
+        assert_eq!(relate_prec(PrecGroup::Addition, PrecGroup::Addition), PrecRel::ReducePrev);
+        assert_eq!(relate_prec(PrecGroup::NilCoalescing, PrecGroup::NilCoalescing), PrecRel::ShiftNext);
+        assert_eq!(relate_prec(PrecGroup::Comparison, PrecGroup::Comparison), PrecRel::Conflict);
+        assert_eq!(relate_prec(PrecGroup::BitwiseShift, PrecGroup::BitwiseShift), PrecRel::Conflict);
+        assert_eq!(relate_prec(PrecGroup::RangeFormation, PrecGroup::RangeFormation), PrecRel::Conflict);
+    }
+
+    #[test]
+    fn exprs_ByteOffsetsForLabelsMembersAndOperators_SliceExactSourceText() {
+        let body = r#"
+    local parts = {}
+    for _, call in ipairs(file:exprs("call")) do
+      for _, arg in ipairs(call.args) do
+        if arg.label then
+          parts[#parts + 1] = "arg:" .. arg.label .. "=" .. file.text:sub(arg.label_start + 1, arg.label_finish)
+        end
+      end
+    end
+    for _, m in ipairs(file:exprs("member")) do
+      parts[#parts + 1] = "mem:" .. m.member .. "=" .. file.text:sub(m.member_start + 1, m.member_finish)
+    end
+    for _, b in ipairs(file:exprs("binary")) do
+      parts[#parts + 1] = "bin:" .. b.operator .. "=" .. file.text:sub(b.operator_start + 1, b.operator_finish)
+    end
+    for _, c in ipairs(file:exprs("cast")) do
+      parts[#parts + 1] = "cast:" .. c.operator .. "=" .. file.text:sub(c.operator_start + 1, c.operator_finish)
+    end
+    file:report { start = 0, finish = 0, message = table.concat(parts, " ") }
+"#;
+        let source = "let é = obj.run(item: x as? Int ?? 0) { } done: { }\n";
+
+        let found = run_norm("expr-spans", &norm_with("expr-spans", body), source).unwrap();
+
+        assert_eq!(found, ["0..0 arg:item=item arg:done=done mem:run=run bin:??=?? cast:as?=as?"]);
+    }
+
+    #[test]
+    fn exprs_WithSubscriptsCollectionsMacrosPrefixPostfixAndOptionalChaining_ReadsEveryKind() {
+        let body = r#"
+    local kinds = {}
+    for _, e in ipairs(file:exprs()) do
+      if e.kind == "subscript" then
+        kinds[#kinds + 1] = "sub:" .. #e.args .. ":" .. tostring(e.args[2] and e.args[2].label)
+      elseif e.kind == "array" then
+        kinds[#kinds + 1] = "arr:" .. #e.elements
+      elseif e.kind == "dictionary" then
+        kinds[#kinds + 1] = "dict:" .. #e.entries
+      elseif e.kind == "macro" then
+        kinds[#kinds + 1] = "macro:" .. tostring(e.name) .. ":" .. #e.args
+      elseif e.kind == "prefix" or e.kind == "postfix" then
+        kinds[#kinds + 1] = e.kind .. ":" .. e.operator
+      elseif e.kind == "optional_chain" or e.kind == "force_unwrap" or e.kind == "inout" or e.kind == "super" or e.kind == "discard" then
+        kinds[#kinds + 1] = e.kind
+      end
+    end
+    file:report { start = 0, finish = 0, message = table.concat(kinds, " ") }
+"#;
+        let source = "\
+let a = dict[k, default: 0]
+let b = [1, 2]
+let c: [Int] = []
+let d: [String: Int] = [:]
+let e = [\"x\": 1]
+let f = !flag
+let g = 0...
+let h = a?.b!
+func t() { #expect(a == b) }
+_ = super.init(&x)
+";
+
+        let found = run_norm("expr-kinds", &norm_with("expr-kinds", body), source).unwrap();
+
+        assert_eq!(
+            found,
+            [
+                "0..0 sub:2:default arr:2 arr:0 dict:0 dict:1 prefix:! postfix:... force_unwrap optional_chain macro:#expect:1 discard super inout"
+            ]
+        );
+    }
+
+    #[test]
+    fn exprs_WithIfAndSwitchExpressionsVsStatements_DistinguishesExpressionPosition() {
+        let body = r#"
+    local ifs = #file:exprs("if")
+    local switches = #file:exprs("switch")
+    local calls = {}
+    for _, c in ipairs(file:exprs("call")) do
+      calls[#calls + 1] = c.callee.name
+    end
+    file:report { start = 0, finish = 0, message = ifs .. ":" .. switches .. ":" .. table.concat(calls, ",") }
+"#;
+        let source = "\
+func f(_ cond: Bool, _ v: Int) {
+  if cond { stmtIf() } else { stmtElse() }
+  switch v { case 1: stmtCase() default: stmtDef() }
+  let x = if cond { exprIf() } else { exprElse() }
+  let y = switch v { case 1: exprCase() default: exprDef() }
+  _ = (x, y)
+}
+";
+
+        let found = run_norm("expr-if-switch", &norm_with("expr-if-switch", body), source).unwrap();
+
+        assert_eq!(found, ["0..0 1:1:stmtIf,stmtElse,stmtCase,stmtDef,exprIf,exprElse,exprCase,exprDef"]);
+    }
+
+    #[test]
+    fn exprs_WithArrowAndPostfixIfConfigExpressions_ReadsOperandsAndBranches() {
+        let body = r#"
+    local arrows, postfixes, calls = #file:exprs("arrow"), #file:exprs("postfix_if_config"), {}
+    for _, c in ipairs(file:exprs("call")) do
+      calls[#calls + 1] = file.text:sub(c.start + 1, c.finish)
+    end
+    file:report { start = 0, finish = 0, message = arrows .. ":" .. postfixes .. ":" .. table.concat(calls, ";") }
+"#;
+        let source = "\
+let t = ((Int) async throws -> String).self
+let v = base()
+#if DEBUG
+  .debug()
+#endif
+";
+
+        let found = run_norm("expr-arrow-postfix", &norm_with("expr-arrow-postfix", body), source).unwrap();
+
+        assert_eq!(found, ["0..0 1:1:base();.debug()"]);
+    }
+
+    #[test]
+    fn exprs_WithMalformedSyntaxAndEmptyFiles_NeverPanicsAndKeepsValidBounds() {
+        let body = r#"
+    local all = file:exprs()
+    local len = #file.text
+    for i, e in ipairs(all) do
+      assert(e.index == i)
+      assert(e.start >= 0 and e.start <= e.finish and e.finish <= len)
+      assert(type(e.kind) == "string")
+    end
+    file:report { start = 0, finish = 0, message = "ok:" .. #all }
+"#;
+        for (name, source) in [
+            ("empty", ""),
+            ("comments", "// only a comment\n"),
+            ("dangling-op", "let x = 1 +\n"),
+            ("dangling-dot", "let x = a.\n"),
+            ("unclosed-call", "let x = f(a:\n"),
+            ("bare-try", "let x = try?\n"),
+            ("half-ternary", "let x = a ? b\n"),
+        ] {
+            let found = run_norm(&format!("expr-bad-{name}"), &norm_with("bad-syntax", body), source);
+            assert!(found.is_ok(), "{name}: {found:?}");
+        }
     }
 }

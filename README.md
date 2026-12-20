@@ -92,7 +92,7 @@ regula.norm {
 }
 ```
 
-List the file under `lua` in `regula.toml`. `regula types > .luals/regula.d.lua` prints the API for a Lua language server, and `regula dump FILE` shows what a norm receives. [examples/](examples/) holds more norms.
+List the file under `lua` in `regula.toml`. `regula types > .luals/regula.d.lua` prints the API for a Lua language server (including `file.tokens`, `file.decls`, and `file:exprs()` for parsed Swift expression trees), and `regula dump FILE` shows what a norm receives. [examples/](examples/) holds more norms.
 
 A norm gets no `io`, no `require`, no `debug` and of `os` only `os.clock`, so a norm from a project you do not trust cannot read or write files or start programs; `lua_timeout` and `lua_max_memory` stop one that runs too long or takes too much memory. Every Lua norm that checks a Swift file is handed the same `file` table, so a norm must not write to it.
 
