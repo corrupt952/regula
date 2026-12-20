@@ -468,7 +468,7 @@ impl Norm for AsyncWithoutAwait {
                 "public func drop(_ count: Int) async throws {\n  skip(count)\n}",
                 "func title() async -> String {\n  \"\\(await fetch())\"\n}",
                 "func drain() async {\n  for await line in lines { use(line) }\n}",
-                "static func async(_ block: () -> Void) {\n  block()\n}",
+                "struct S {\n  static func async(_ block: () -> Void) {\n    block()\n  }\n}",
                 "class Base {\n  func update() async throws { fatalError(\"override\") }\n}\nclass Child: Base {\n  override func update() async throws { try await sync() }\n}",
                 "class Base {\n  func update() async {\n    log()\n  }\n}\nclass Child: Base {}\nfinal class Grandchild: Child {\n  override func update() async { await sync() }\n}",
                 "open class Base {\n  func update() async { log() }\n}",

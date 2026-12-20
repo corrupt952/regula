@@ -848,7 +848,7 @@ impl Norm for ParameterCount {
         Examples {
             valid: strings(&[
                 "func f(a: Int, b: Int, c: Int, d: Int, e: Int) {}",
-                "init(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int = 1, g: Int = 2) {}",
+                "struct S {\n  init(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int = 1, g: Int = 2) {}\n}",
                 "final class Cell: Base {\n  override func layout(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) {}\n}",
             ]),
             invalid: strings(&["func f(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) {}"]),
@@ -860,8 +860,8 @@ impl Norm for ParameterCount {
             style_examples(
                 "enforced_style_for_default_parameters",
                 "counted",
-                strings(&["init(a: Int, b: Int, c: Int, d: Int = 1, e: Int = 2) {}"]),
-                strings(&["init(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int = 1) {}"]),
+                strings(&["struct S {\n  init(a: Int, b: Int, c: Int, d: Int = 1, e: Int = 2) {}\n}"]),
+                strings(&["struct S {\n  init(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int = 1) {}\n}"]),
             ),
             style_examples(
                 "enforced_style_for_default_parameters",

@@ -716,7 +716,10 @@ impl Norm for NoCustomOperator {
     }
     fn examples(&self) -> Examples {
         Examples {
-            valid: strings(&["static func + (a: V, b: V) -> V { a }", "func combine(_ a: V, _ b: V) -> V { a }"]),
+            valid: strings(&[
+                "struct V {\n  static func + (a: V, b: V) -> V { a }\n}",
+                "func combine(_ a: V, _ b: V) -> V { a }",
+            ]),
             invalid: strings(&["infix operator **: MultiplicationPrecedence", "prefix operator √"]),
             ..Examples::default()
         }

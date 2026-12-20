@@ -581,7 +581,7 @@ impl Norm for OmitExplicitReturn {
                 "let g = { $0 + 1 }",
                 "func f() -> Int {\n  let x = 1\n  return x\n}",
                 "func f() {\n  guard a else { return }\n  g()\n}",
-                "init?() { return nil }",
+                "struct S {\n  init?() { return nil }\n}",
             ]),
             invalid: strings(&[
                 "func f() -> Int { return 1 }",

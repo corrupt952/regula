@@ -54,7 +54,7 @@ impl Norm for FinalClass {
                 "open class Base {}",
                 "@MainActor\nfinal class SettingsViewModel {}",
                 "actor Cache {}",
-                "struct S {\n  class func make() -> S { S() }\n}",
+                "extension S {\n  class func make() -> S { S() }\n}",
                 "class Base {}\nfinal class Child: Base {}",
                 "class Base<T> {}\nfinal class Child: Base<Int>, Sendable {}",
                 "enum Storage {\n  class Object {}\n}\nfinal class Child: Storage.Object {}",

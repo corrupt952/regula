@@ -175,7 +175,7 @@ impl Norm for FatalErrorMessage {
                 "func fatalError() {}",
                 "reporter.fatalError()",
             ]),
-            invalid: strings(&["fatalError()", "default:\n  fatalError()", "fatalError(\"\")"]),
+            invalid: strings(&["fatalError()", "switch x {\ndefault:\n  fatalError()\n}", "fatalError(\"\")"]),
             ..Examples::default()
         }
     }
@@ -194,7 +194,11 @@ impl Norm for FatalErrorMessage {
                     "func preconditionFailure() {}",
                     "reporter.assertionFailure()",
                 ]),
-                invalid: strings(&["fatalError()", "preconditionFailure()", "default:\n  assertionFailure()"]),
+                invalid: strings(&[
+                    "fatalError()",
+                    "preconditionFailure()",
+                    "switch x {\ndefault:\n  assertionFailure()\n}",
+                ]),
                 ..Examples::default()
             },
         )]

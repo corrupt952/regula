@@ -1963,7 +1963,7 @@ impl Norm for EmptyConditionalBody {
                 "repeat { f() } while a",
                 "do { try f() } catch { log(error) }",
                 "func f() {}",
-                "init() {}",
+                "struct S {\n  init() {}\n}",
                 "let g = { }",
                 "var h: () -> Void = {}",
                 "protocol P {\n  func f()\n}\nextension P {\n  func f() {}\n}",

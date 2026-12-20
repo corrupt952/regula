@@ -371,7 +371,7 @@ impl Norm for MemberOrder {
             invalid: strings(&[
                 "struct S {\n  func run() {}\n  static func make() -> S { S() }\n}",
                 "struct S {\n  func run() {}\n  let a = 1\n}",
-                "extension S {\n  deinit {}\n  subscript(i: Int) -> Int { i }\n}",
+                "class S {\n  deinit {}\n  subscript(i: Int) -> Int { i }\n}",
             ]),
             fixed: vec![
                 (
