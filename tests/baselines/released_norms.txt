@@ -1,0 +1,116 @@
+# Released built-in norms that are enabled by default (`on_by_default = true`, `pending = false`).
+#
+# Rules enforced by `tests/norm_conventions.rs`:
+# - One norm ID per line, sorted strictly in ascending lexicographical order, with no duplicates.
+# - Every listed ID must exist as a built-in norm with `pending() == false` and `on_by_default() == true`.
+# - Any built-in norm NOT listed here must either be `pending() == true` (new default-on norm)
+#   or `on_by_default() == false` (opt-in norm).
+#
+# Updating this file:
+# - Adding a new default-on norm: keep `fn pending(&self) -> bool { true }` and do NOT add it here.
+# - Adding a new opt-in norm (`on_by_default: false`): do NOT add it here.
+# - Promoting a pending norm to stable on release: remove its `fn pending(&self) -> bool { true }`
+#   and add its ID here in sorted order.
+accessibility-image-label
+acronym-case
+async-without-await
+balanced-gstate
+bool-name-prefix
+class-delegate-protocol
+collapsible-if
+constant-naming
+control-statement-parens
+delegate-first-parameter
+deprecated-swiftui-api
+discarded-notification-observer
+duplicate-conditions
+duplicate-dictionary-key
+duplicate-imports
+empty-catch
+empty-conditional-body
+environment-object-never-provided
+event-handler-prefix
+fatal-error-message
+file-name-matches-type
+fileprivate-at-file-scope
+for-where
+formatter-in-loop
+hashable-requires-hash
+identical-branches
+identical-operands
+identifier-case
+infinite-loop-no-exit
+invisible-character
+large-tuple
+legacy-swiftui-aspect-ratio
+lock-without-defer-unlock
+mark-format
+missing-enable
+nan-comparison
+needless-bool
+never-loop
+no-count-minus-one-range
+no-custom-operator
+no-dispatch-main-async
+no-fallthrough-only
+no-force-cast
+no-force-try
+no-objc-members
+no-print
+no-task-detached
+no-unchecked-sendable
+nonisolated-extension
+notification-center-detachment
+nsrange-string-count
+observable-main-actor
+observed-object-initial-value
+onappear-task
+orphaned-doc-comment
+prefer-type-checking
+private-swiftui-state
+recursive-description
+redundant-break
+redundant-enable
+redundant-internal
+redundant-main-actor-on-view
+redundant-nil-coalescing
+redundant-sendable
+redundant-set-access-control
+redundant-string-enum-value
+redundant-suite
+redundant-suppression
+redundant-type-annotation
+restricted-imports
+restricted-types
+shorthand-optional-binding
+state-non-observable-class
+static-over-final-class
+string-index-offset-in-loop
+suite-is-struct
+swiftui-id-uuid
+swiftui-text-bundle
+task-sleep-nanoseconds
+test-name-no-test-prefix
+test-no-guard
+test-no-loop
+testable-import-last
+tests-no-real-io
+tests-no-shared-state
+tests-no-xctest
+toggle-bool
+trailing-closure
+type-name-case
+unavailable-condition
+unhandled-throwing-task
+unknown-norm-in-suppression
+unlabeled-break-in-loop-switch
+unneeded-override
+unneeded-synthesized-initializer
+unneeded-throws
+unused-closure-parameter
+unused-control-flow-label
+unused-enumerated
+unused-optional-binding
+unused-private-member
+unused-setter-value
+weak-delegate

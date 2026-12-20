@@ -595,6 +595,90 @@ fn builtinNormPending_IsConsistentWithOnByDefault() {
 }
 
 #[test]
+fn builtinNormPending_MatchesReleasedSnapshot() {
+    let snap = snapshot();
+    let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/baselines/released_norms.txt");
+    let baseline_rel = "tests/baselines/released_norms.txt";
+    let content =
+        std::fs::read_to_string(&baseline_path).unwrap_or_else(|err| panic!("failed to read {baseline_rel}: {err}"));
+
+    let mut violations = Vec::new();
+    let mut released_ids: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut prev: Option<&str> = None;
+
+    for (index, raw_line) in content.lines().enumerate() {
+        let line_no = index + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if raw_line != trimmed {
+            violations.push(format!("{baseline_rel}:{line_no}: line has leading or trailing whitespace: {raw_line:?}"));
+        }
+        if !seen.insert(trimmed) {
+            violations.push(format!("{baseline_rel}:{line_no}: duplicate norm ID {trimmed:?}"));
+            continue;
+        }
+        if let Some(previous) = prev
+            && trimmed < previous
+        {
+            violations.push(format!(
+                "{baseline_rel}:{line_no}: IDs are not sorted in ascending order ({previous:?} must come after {trimmed:?})"
+            ));
+        }
+        prev = Some(trimmed);
+        released_ids.push(trimmed);
+    }
+
+    let by_id: BTreeMap<&str, &NormExplain> = snap.explained_json.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    for &id in &released_ids {
+        let Some(norm) = by_id.get(id) else {
+            violations.push(format!(
+                "{baseline_rel}: unknown built-in norm ID {id:?} (remove it if the norm was deleted or renamed)"
+            ));
+            continue;
+        };
+        if norm.default.pending {
+            violations.push(format!(
+                "{id}: listed in {baseline_rel} as a released stable norm, but `pending() == true` \
+                 (remove `fn pending(&self) -> bool {{ true }}` when promoting on release, or remove {id:?} from {baseline_rel} if it is still pending)"
+            ));
+        } else if !norm.default.enabled {
+            violations.push(format!(
+                "{id}: listed in {baseline_rel} as a released default-on norm, but `on_by_default == false` \
+                 ({baseline_rel} tracks released default-on norms only; remove {id:?} from {baseline_rel} if it is opt-in, or restore `on_by_default: true`)"
+            ));
+        }
+    }
+
+    for norm in &snap.explained_json {
+        if seen.contains(norm.id.as_str()) {
+            continue;
+        }
+        // `default.enabled == norm.on_by_default() && !norm.pending()`, so `!pending && enabled`
+        // identifies exactly the non-pending default-on norms absent from the released snapshot.
+        // (`!on_by_default && pending` is independently rejected by `builtinNormPending_IsConsistentWithOnByDefault`.)
+        if !norm.default.pending && norm.default.enabled {
+            violations.push(format!(
+                "{}: default-on built-in norm is missing from {baseline_rel} and has `pending() == false` \
+                 (if this is a new norm, add `fn pending(&self) -> bool {{ true }}`; if promoting it for a release, add {id:?} to {baseline_rel} in sorted order)",
+                norm.id,
+                id = norm.id
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "released norm snapshot violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
 fn builtinNormReferences_AreValidUniqueHttpsUrls() {
     let snap = snapshot();
     let mut violations = Vec::new();
