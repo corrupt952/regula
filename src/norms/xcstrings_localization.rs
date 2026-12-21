@@ -21,7 +21,10 @@ impl Norm for XcstringsLocalization {
     norm_meta! {
         id: "xcstrings-localization",
         group: Lint,
-        description: "Validate `String(localized:)` keys, `defaultValue` strings, and plural variations against `.xcstrings` String Catalogs (option: catalog)",
+        description: "Validate `String(localized:)` keys, `defaultValue` strings, and plural variation consistency against `.xcstrings` String Catalogs (option: catalog)",
+        known_problems: &[
+            "Keys where no localization defines `variations.plural` are not flagged as missing plural forms, because static analysis cannot distinguish counts from non-count integers such as numbers, coordinates, or identifiers.",
+        ],
         references: &["https://developer.apple.com/documentation/xcode/localizing-and-varying-text-with-a-string-catalog"],
         source: Community,
         options: &[OptionSpec::string_or_strings("catalog", &[])],
@@ -132,15 +135,12 @@ impl Norm for XcstringsLocalization {
             }
 
             // (2) Missing plural variations for plural-distinguishing languages
-            let target_lit = default_lit.as_ref().unwrap_or(&key_lit);
-            let formats_integer =
-                target_lit.has_integer_format || (target_lit.has_interpolations && entry.catalog_has_integer_specifier);
-            if formats_integer && !entry.missing_plural_langs.is_empty() {
+            if !entry.missing_plural_langs.is_empty() {
                 reporter.report(
                     start,
                     end,
                     format!(
-                        "Localization key `{key}` formats an integer but lacks `variations.plural` for: {}.",
+                        "Localization key `{key}` uses plural variations in another localization but lacks `variations.plural` for: {}.",
                         entry.missing_plural_langs.join(", ")
                     ),
                 );
@@ -202,7 +202,6 @@ enum SourceDefault {
 struct CatalogEntry {
     source_default: Option<SourceDefault>,
     missing_plural_langs: Vec<String>,
-    catalog_has_integer_specifier: bool,
 }
 
 struct Catalog {
@@ -335,23 +334,30 @@ fn parse_catalog(path: &str, json: &serde_json::Value) -> Option<Catalog> {
 fn parse_catalog_entry(value: &serde_json::Value, source_language: &str) -> CatalogEntry {
     let mut source_default = None;
     let mut missing_plural_langs = Vec::new();
-    let mut catalog_has_integer_specifier = false;
+    let skip_plural = value.get("shouldTranslate").and_then(serde_json::Value::as_bool) == Some(false);
+    let mut has_any_plural = false;
 
     if let Some(locs) = value.get("localizations").and_then(serde_json::Value::as_object) {
         for (lang, loc) in locs {
             if lang == source_language {
                 source_default = extract_source_default(loc);
             }
-            if localization_has_integer_specifier(loc) {
-                catalog_has_integer_specifier = true;
+            if skip_plural {
+                continue;
             }
-            if language_uses_plural(lang) && !localization_has_plural(loc) && localization_has_string_unit(loc) {
+            let has_plural = localization_has_plural(loc);
+            if has_plural {
+                has_any_plural = true;
+            } else if language_uses_plural(lang) && localization_has_string_unit(loc) {
                 missing_plural_langs.push(lang.clone());
             }
         }
     }
+    if !has_any_plural {
+        missing_plural_langs.clear();
+    }
     missing_plural_langs.sort();
-    CatalogEntry { source_default, missing_plural_langs, catalog_has_integer_specifier }
+    CatalogEntry { source_default, missing_plural_langs }
 }
 
 fn extract_source_default(loc: &serde_json::Value) -> Option<SourceDefault> {
@@ -399,25 +405,6 @@ fn localization_has_string_unit(loc: &serde_json::Value) -> bool {
     }
     if let Some(devices) = loc.get("variations").and_then(|v| v.get("device")).and_then(serde_json::Value::as_object) {
         return devices.values().any(localization_has_string_unit);
-    }
-    false
-}
-
-fn localization_has_integer_specifier(loc: &serde_json::Value) -> bool {
-    if let Some(value) = loc.get("stringUnit").and_then(|u| u.get("value")).and_then(serde_json::Value::as_str)
-        && text_has_integer_specifier(value)
-    {
-        return true;
-    }
-    if let Some(plural) = loc.get("variations").and_then(|v| v.get("plural")).and_then(serde_json::Value::as_object) {
-        for variant in plural.values() {
-            if let Some(value) =
-                variant.get("stringUnit").and_then(|u| u.get("value")).and_then(serde_json::Value::as_str)
-                && text_has_integer_specifier(value)
-            {
-                return true;
-            }
-        }
     }
     false
 }
@@ -570,7 +557,7 @@ fn implicit_member_string(file: &SourceFile, call: usize, callee: usize, at: usi
 #[derive(Debug, Clone)]
 enum LiteralPart {
     Text(String),
-    Specifier { spec: String, is_integer: bool },
+    Specifier(String),
     UnknownInterp,
 }
 
@@ -578,7 +565,6 @@ struct ParsedLiteral {
     parts: Vec<LiteralPart>,
     has_interpolations: bool,
     has_static_text: bool,
-    has_integer_format: bool,
 }
 
 impl ParsedLiteral {
@@ -586,8 +572,7 @@ impl ParsedLiteral {
         let mut out = String::new();
         for part in &self.parts {
             match part {
-                LiteralPart::Text(text) => out.push_str(text),
-                LiteralPart::Specifier { spec, .. } => out.push_str(spec),
+                LiteralPart::Text(text) | LiteralPart::Specifier(text) => out.push_str(text),
                 LiteralPart::UnknownInterp => return None,
             }
         }
@@ -598,8 +583,7 @@ impl ParsedLiteral {
         let mut out = String::new();
         for part in &self.parts {
             match part {
-                LiteralPart::Text(text) => out.push_str(text),
-                LiteralPart::Specifier { spec, .. } => out.push_str(spec),
+                LiteralPart::Text(text) | LiteralPart::Specifier(text) => out.push_str(text),
                 LiteralPart::UnknownInterp => out.push_str("%…"),
             }
         }
@@ -659,18 +643,15 @@ fn parse_swift_string_literal(file: &SourceFile, node: usize) -> Option<ParsedLi
         };
         let decoded = unescape_swift_segment(&body, pounds)?;
         let has_static_text = !decoded.is_empty();
-        let has_integer_format = text_has_integer_specifier(&decoded);
         return Some(ParsedLiteral {
             parts: vec![LiteralPart::Text(decoded)],
             has_interpolations: false,
             has_static_text,
-            has_integer_format,
         });
     }
 
     let mut parts = Vec::new();
     let mut has_static_text = false;
-    let mut has_integer_format = false;
     let mut cursor = content_start;
 
     for interp in interps {
@@ -682,18 +663,11 @@ fn parse_swift_string_literal(file: &SourceFile, node: usize) -> Option<ParsedLi
             let seg = unescape_swift_segment(&file.text[cursor..interp_start], pounds)?;
             if !seg.is_empty() {
                 has_static_text = true;
-                if text_has_integer_specifier(&seg) {
-                    has_integer_format = true;
-                }
                 // Foundation's `String.LocalizationValue` escapes literal `%` to `%%` when interpolations exist.
                 parts.push(LiteralPart::Text(seg.replace('%', "%%")));
             }
         }
-        let part = classify_interpolation(file, interp);
-        if let LiteralPart::Specifier { is_integer: true, .. } = &part {
-            has_integer_format = true;
-        }
-        parts.push(part);
+        parts.push(classify_interpolation(file, interp));
         cursor = interp_end;
     }
 
@@ -701,14 +675,11 @@ fn parse_swift_string_literal(file: &SourceFile, node: usize) -> Option<ParsedLi
         let seg = unescape_swift_segment(&file.text[cursor..content_end], pounds)?;
         if !seg.is_empty() {
             has_static_text = true;
-            if text_has_integer_specifier(&seg) {
-                has_integer_format = true;
-            }
             parts.push(LiteralPart::Text(seg.replace('%', "%%")));
         }
     }
 
-    Some(ParsedLiteral { parts, has_interpolations, has_static_text, has_integer_format })
+    Some(ParsedLiteral { parts, has_interpolations, has_static_text })
 }
 
 fn classify_interpolation(file: &SourceFile, interp: usize) -> LiteralPart {
@@ -744,13 +715,12 @@ fn classify_interpolation(file: &SourceFile, interp: usize) -> LiteralPart {
                 if syntax.kind(value) == NodeKind::StringLiteralExpr
                     && let Some(spec) = decode_static_swift_string(node_text(file, value))
                 {
-                    let is_integer = text_has_integer_specifier(&spec);
-                    return LiteralPart::Specifier { spec, is_integer };
+                    return LiteralPart::Specifier(spec);
                 }
                 return LiteralPart::UnknownInterp;
             }
             "format" => {
-                return LiteralPart::Specifier { spec: "%@".to_string(), is_integer: false };
+                return LiteralPart::Specifier("%@".to_string());
             }
             _ => {}
         }
@@ -760,27 +730,27 @@ fn classify_interpolation(file: &SourceFile, interp: usize) -> LiteralPart {
         return LiteralPart::UnknownInterp;
     };
     match resolve_interpolation_specifier(file, expr) {
-        Some((spec, is_integer)) => LiteralPart::Specifier { spec: spec.to_string(), is_integer },
+        Some(spec) => LiteralPart::Specifier(spec.to_string()),
         None => LiteralPart::UnknownInterp,
     }
 }
 
-fn specifier_for_type_name(name: &str) -> Option<(&'static str, bool)> {
+fn specifier_for_type_name(name: &str) -> Option<&'static str> {
     match name {
-        "Int" | "Swift.Int" | "Int64" | "Swift.Int64" => Some(("%lld", true)),
-        "Int32" | "Swift.Int32" | "Int16" | "Swift.Int16" | "Int8" | "Swift.Int8" => Some(("%d", true)),
-        "UInt" | "Swift.UInt" | "UInt64" | "Swift.UInt64" => Some(("%llu", true)),
-        "UInt32" | "Swift.UInt32" | "UInt16" | "Swift.UInt16" | "UInt8" | "Swift.UInt8" => Some(("%u", true)),
-        "Double" | "Swift.Double" => Some(("%lf", false)),
-        "Float" | "Swift.Float" => Some(("%f", false)),
+        "Int" | "Swift.Int" | "Int64" | "Swift.Int64" => Some("%lld"),
+        "Int32" | "Swift.Int32" | "Int16" | "Swift.Int16" | "Int8" | "Swift.Int8" => Some("%d"),
+        "UInt" | "Swift.UInt" | "UInt64" | "Swift.UInt64" => Some("%llu"),
+        "UInt32" | "Swift.UInt32" | "UInt16" | "Swift.UInt16" | "UInt8" | "Swift.UInt8" => Some("%u"),
+        "Double" | "Swift.Double" => Some("%lf"),
+        "Float" | "Swift.Float" => Some("%f"),
         "String" | "Swift.String" | "Substring" | "Swift.Substring" | "StaticString" | "Swift.StaticString" => {
-            Some(("%@", false))
+            Some("%@")
         }
         _ => None,
     }
 }
 
-fn resolve_interpolation_specifier(file: &SourceFile, expr: usize) -> Option<(&'static str, bool)> {
+fn resolve_interpolation_specifier(file: &SourceFile, expr: usize) -> Option<&'static str> {
     let expr = ungroup(file, expr);
     if let Some(ty) = file.types().expression_type(expr) {
         let name = match ty {
@@ -796,14 +766,14 @@ fn resolve_interpolation_specifier(file: &SourceFile, expr: usize) -> Option<(&'
     }
     let syntax = &file.syntax;
     match syntax.kind(expr) {
-        NodeKind::IntegerLiteralExpr => Some(("%lld", true)),
-        NodeKind::FloatLiteralExpr => Some(("%lf", false)),
-        NodeKind::StringLiteralExpr => Some(("%@", false)),
+        NodeKind::IntegerLiteralExpr => Some("%lld"),
+        NodeKind::FloatLiteralExpr => Some("%lf"),
+        NodeKind::StringLiteralExpr => Some("%@"),
         NodeKind::MemberAccessExpr => {
             let member = accessed_member(file, expr)
                 .or_else(|| node_text(file, expr).rsplit_once('.').map(|(_, m)| bare(m.trim())))?;
             if member == "count" {
-                return Some(("%lld", true));
+                return Some("%lld");
             }
             if let Some(base) = syntax.children(expr).first().map(|b| ungroup(file, b))
                 && syntax.kind(base) == NodeKind::DeclReferenceExpr
@@ -965,16 +935,6 @@ fn parse_printf_specifier(text: &str, start: usize) -> Option<(usize, Option<usi
     Some((i, position, normalized))
 }
 
-fn specifier_is_decimal_integer(spec: &str) -> bool {
-    matches!(spec.as_bytes().last(), Some(b'd' | b'i' | b'u'))
-}
-
-fn text_has_integer_specifier(text: &str) -> bool {
-    tokenize_format(text)
-        .into_iter()
-        .any(|tok| matches!(tok, CatalogToken::Format { normalized, .. } if specifier_is_decimal_integer(&normalized)))
-}
-
 fn strip_positional_indices(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for token in tokenize_format(text) {
@@ -1012,7 +972,7 @@ fn format_matches(dv: &ParsedLiteral, expected: &str) -> bool {
                     dv_tokens.push(CatalogToken::Text(text.clone()));
                 }
             }
-            LiteralPart::Specifier { spec, .. } => {
+            LiteralPart::Specifier(spec) => {
                 arg_specs.push(Some(spec.as_str()));
                 dv_tokens.push(CatalogToken::Format { position: Some(arg_specs.len()), normalized: spec.clone() });
             }

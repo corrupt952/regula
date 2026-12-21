@@ -241,19 +241,18 @@ fn value_nominal(file: &SourceFile, base: usize) -> Option<&str> {
     local_written(file, base).and_then(written_value).and_then(written_nominal)
 }
 
-fn known_dictionary(file: &SourceFile, base: usize, need_value_type: bool) -> bool {
-    reference(file, base).is_some_and(|(nominal, _)| nominal == "Dictionary")
-        && match annotation(file, base) {
-            Some(declared) => value_semantic_value(declared),
-            None => constructed_collection(file, base).map_or(!need_value_type, value_semantic_value),
-        }
+fn known_dictionary_values(file: &SourceFile, base: usize, need_value_type: bool) -> bool {
+    match annotation(file, base) {
+        Some(declared) => value_semantic_value(declared),
+        None => constructed_collection(file, base).map_or(!need_value_type, value_semantic_value),
+    }
 }
 
 const VALUE_SEMANTIC: &[&str] = &["Array", "Set", "Dictionary", "ContiguousArray", "String"];
 
 fn receiver(file: &SourceFile, base: usize, need_value_type: bool) -> Option<Vec<Query>> {
     if reference(file, base).is_some_and(|(nominal, _)| nominal == "Dictionary") {
-        return known_dictionary(file, base, need_value_type).then(Vec::new);
+        return known_dictionary_values(file, base, need_value_type).then(Vec::new);
     }
     match resolve(file, base, &["Dictionary"])? {
         Resolved::Here(..) => local_written(file, base).map_or(!need_value_type, value_semantic_value).then(Vec::new),
@@ -384,12 +383,19 @@ fn binding<'a>(
     let pending = receiver(file, base, source != Source::Default)?;
     let bare = dictionary.rsplit('.').next().unwrap_or(dictionary);
     let rest = scoped.as_deref().unwrap_or(following);
-    let written = rest.iter().position(|&next| written_back(file, next, sub, name))?;
+    let mut written = None;
+    for (offset, &next) in rest.iter().enumerate() {
+        if written_back(file, next, sub, name) {
+            written = Some(offset);
+            break;
+        }
+        if !is_mutation_of(file, next, name, bare) {
+            return None;
+        }
+    }
+    let written = written?;
     let mutations = &rest[..written];
-    if mutations.is_empty()
-        || !mutations.iter().all(|&next| is_mutation_of(file, next, name, bare))
-        || key_mutated_in(file, key_node, mutations)
-    {
+    if mutations.is_empty() || key_mutated_in(file, key_node, mutations) {
         return None;
     }
     let used_later = if scoped.is_some() {
@@ -969,11 +975,28 @@ mod tests {
 
     #[test]
     fn dictionaryDefaultSubscript_WithManyBindingsInOneBlock_StaysFast() {
-        let statements: String =
-            (0..5000).map(|i| format!("  var v{i} = d[k] ?? []\n  v{i}.append(x)\n  d[k] = v{i}\n")).collect();
+        use std::fmt::Write;
+        let mut statements = String::new();
+        for i in 0..5000 {
+            let _ = writeln!(statements, "  var v{i} = d[k] ?? []\n  v{i}.append(x)\n  d[k] = v{i}");
+        }
+        let file = SourceFile::parse("A.swift", body(&statements));
         let started = std::time::Instant::now();
-        assert_eq!(findings(&body(&statements)).len(), 5000);
-        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        let mut reporter = Reporter::new(DictionaryDefaultSubscript.id(), Severity::Warning);
+        DictionaryDefaultSubscript.check(&file, &Options::default(), &mut reporter).unwrap();
+        assert_eq!(reporter.findings.len(), 5000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(6), "took {:?}", started.elapsed());
+
+        let mut unmatched = String::new();
+        for i in 0..5000 {
+            let _ = writeln!(unmatched, "  var u{i} = d[k] ?? []\n  other(u{i})");
+        }
+        let file = SourceFile::parse("B.swift", body(&unmatched));
+        let started = std::time::Instant::now();
+        let mut reporter = Reporter::new(DictionaryDefaultSubscript.id(), Severity::Warning);
+        DictionaryDefaultSubscript.check(&file, &Options::default(), &mut reporter).unwrap();
+        assert!(reporter.findings.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(6), "took {:?}", started.elapsed());
     }
 
     #[test]
