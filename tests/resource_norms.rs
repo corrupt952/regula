@@ -44,9 +44,11 @@ const MULTI_LANG_XCSTRINGS: &str = r#"{
     "missing_plural_items" : {
       "localizations" : {
         "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%lld items"
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld item" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld items" } }
+            }
           }
         },
         "ru" : {
@@ -101,6 +103,137 @@ const MULTI_LANG_XCSTRINGS: &str = r#"{
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld개"
+          }
+        }
+      }
+    },
+    "substitution_missing_plural" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%#@items@ selected"
+          },
+          "substitutions" : {
+            "items" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : { "stringUnit" : { "state" : "translated", "value" : "%arg item" } },
+                  "other" : { "stringUnit" : { "state" : "translated", "value" : "%arg items" } }
+                }
+              }
+            }
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld ausgewählt"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld sélectionnés"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld件を選択"
+          }
+        }
+      }
+    },
+    "de_plural_en_plain" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld alerts"
+          }
+        },
+        "de" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld Warnung" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld Warnungen" } }
+            }
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld件の警告"
+          }
+        }
+      }
+    },
+    "non_translatable_plural" : {
+      "shouldTranslate" : false,
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld debug entries"
+          }
+        },
+        "de" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld Eintrag" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld Einträge" } }
+            }
+          }
+        }
+      }
+    },
+    "Step %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Step %lld"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schritt %lld"
+          }
+        }
+      }
+    },
+    "Column %1$lld, row %2$lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Column %1$lld, row %2$lld"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spalte %1$lld, Zeile %2$lld"
+          }
+        }
+      }
+    },
+    "Page %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Page %lld"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seite %lld"
           }
         }
       }
@@ -251,7 +384,13 @@ fn xcstringsLocalization_MissingPluralForPluralLanguages_ReportsAndExcludesNonPl
 func render(_ count: Int, _ name: String) -> [String] {
     [
         String(localized: "missing_plural_items", defaultValue: "\(count) items"),
+        String(localized: "substitution_missing_plural", defaultValue: "\(count) selected"),
+        String(localized: "de_plural_en_plain", defaultValue: "\(count) alerts"),
+        String(localized: "non_translatable_plural", defaultValue: "\(count) debug entries"),
         String(localized: "badge_specifier", defaultValue: "%d badges"),
+        String(localized: "Step \(count)"),
+        String(localized: "Column \(count), row \(count)"),
+        String(localized: "Page \(count)"),
         String(localized: "pluralized_items", defaultValue: "\(count) items"),
         String(localized: "substitution_items", defaultValue: "\(count) items in \(count) folders"),
         String(localized: "greeting_name", defaultValue: "Hello, \(name)!"),
@@ -265,13 +404,22 @@ func render(_ count: Int, _ name: String) -> [String] {
     assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
     let text = stdout(&output);
     assert!(text.contains("missing_plural_items"), "{text}");
-    assert!(text.contains("badge_specifier"), "{text}");
-    assert!(text.contains("de, en, es, fr, pl, ru, uk"), "{text}");
+    assert!(text.contains("lacks `variations.plural` for: de, es, fr, pl, ru, uk."), "{text}");
+    assert!(text.contains("substitution_missing_plural"), "{text}");
+    assert!(text.contains("lacks `variations.plural` for: de, fr."), "{text}");
+    assert!(text.contains("de_plural_en_plain"), "{text}");
+    assert!(text.contains("lacks `variations.plural` for: en."), "{text}");
+    assert!(text.contains("uses plural variations in another localization"), "{text}");
     assert!(!text.contains("ja") && !text.contains("zh-Hans") && !text.contains("ko"), "{text}");
+    assert!(!text.contains("non_translatable_plural"), "{text}");
+    assert!(!text.contains("badge_specifier"), "{text}");
+    assert!(!text.contains("Step"), "{text}");
+    assert!(!text.contains("Column"), "{text}");
+    assert!(!text.contains("Page"), "{text}");
     assert!(!text.contains("pluralized_items"), "{text}");
     assert!(!text.contains("substitution_items"), "{text}");
     assert!(!text.contains("greeting_name"), "{text}");
-    assert_eq!(text.matches("warning[xcstrings-localization]").count(), 2, "{text}");
+    assert_eq!(text.matches("warning[xcstrings-localization]").count(), 3, "{text}");
 }
 
 #[test]
@@ -664,12 +812,58 @@ fn xcstringsLocalization_MemberCountAndSelfPropertyAndUnknownInterp_BehaveAccura
   "strings" : {
     "cart_items" : {
       "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "%lld in cart" } }
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld in cart" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld in cart" } }
+            }
+          }
+        },
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "%lld im Warenkorb" } }
+      }
+    },
+    "cart_items_wrong_spec" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "%@ in cart" } }
       }
     },
     "total_items" : {
       "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "%lld total" } }
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld total" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld total" } }
+            }
+          }
+        },
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "%lld gesamt" } }
+      }
+    },
+    "total_items_wrong_spec" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "%@ total" } }
+      }
+    },
+    "external_count_items" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : { "state" : "translated", "value" : "%#@count@ items" },
+          "substitutions" : {
+            "count" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : { "stringUnit" : { "state" : "translated", "value" : "%arg" } },
+                  "other" : { "stringUnit" : { "state" : "translated", "value" : "%arg" } }
+                }
+              }
+            }
+          }
+        },
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "%lld Elemente" } }
       }
     },
     "welcome_user" : {
@@ -697,7 +891,10 @@ struct Cart {
     func labels(_ externalUser: ExternalUser) -> [String] {
         [
             String(localized: "cart_items", defaultValue: "\(items.count) in cart"),
+            String(localized: "cart_items_wrong_spec", defaultValue: "\(items.count) in cart"),
             String(localized: "total_items", defaultValue: "\(self.total) total"),
+            String(localized: "total_items_wrong_spec", defaultValue: "\(self.total) total"),
+            String(localized: "external_count_items", defaultValue: "\(externalUser.badgeCount) items"),
             String(localized: "welcome_user", defaultValue: "Welcome, \(externalUser.name)!"),
             String(localized: "welcome_user", defaultValue: "Goodbye, \(externalUser.name)!"),
             String(localized: "formatted_num", defaultValue: "Score: \(total, format: .number)"),
@@ -711,13 +908,18 @@ struct Cart {
 
     assert_eq!(output.status.code(), Some(0), "stderr: {}\nstdout: {}", stderr(&output), stdout(&output));
     let text = stdout(&output);
-    // cart_items and total_items both lack variations.plural for `en`
-    assert!(text.contains("cart_items") && text.contains("variations.plural"), "{text}");
-    assert!(text.contains("total_items") && text.contains("variations.plural"), "{text}");
+    // cart_items and total_items match `%lld` defaultValue and report missing `variations.plural` for `de`
+    assert!(text.contains("cart_items` uses plural variations") && text.contains("for: de."), "{text}");
+    assert!(text.contains("total_items` uses plural variations") && text.contains("for: de."), "{text}");
+    // items.count and self.total infer `%lld`, so comparing against `%@` reports defaultValue mismatches
+    assert!(text.contains("cart_items_wrong_spec") && text.contains("%lld in cart"), "{text}");
+    assert!(text.contains("total_items_wrong_spec") && text.contains("%lld total"), "{text}");
+    // UnknownInterp skips defaultValue mismatch under substitutions while still flagging missing `de` plural
+    assert!(text.contains("external_count_items") && text.contains("for: de."), "{text}");
     // "Goodbye, %…!" mismatches "Welcome, %@!", while "Welcome, \(externalUser.name)!" matches
     assert!(text.contains("welcome_user") && text.contains("Goodbye"), "{text}");
     assert!(!text.contains("formatted_num"), "{text}");
-    assert_eq!(text.matches("warning[xcstrings-localization]").count(), 3, "{text}");
+    assert_eq!(text.matches("warning[xcstrings-localization]").count(), 6, "{text}");
 }
 
 #[test]
