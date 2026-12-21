@@ -191,6 +191,10 @@ impl<'a> Types<'a> {
         self.named(name).next().is_some()
     }
 
+    pub(super) fn declares_type(&self, name: &str) -> bool {
+        self.declarations_named(name).any(|(_, decl)| decl.kind.is_type() || decl.kind == DeclKind::Typealias)
+    }
+
     pub(crate) fn bound_named(file: &'a SourceFile, index: usize, name: &str) -> Option<&'a Bound> {
         file.bound_of(&file.decls[index]).iter().find(|bound| bare(file.token_text(bound.token)) == name)
     }

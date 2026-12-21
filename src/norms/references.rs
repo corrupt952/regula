@@ -824,9 +824,7 @@ fn declaration_start(file: &SourceFile, declared: usize) -> usize {
 }
 
 fn declares_type(file: &SourceFile, name: &str) -> bool {
-    file.decls
-        .iter()
-        .any(|decl| (decl.kind.is_type() || decl.kind == DeclKind::Typealias) && decl.name.as_deref() == Some(name))
+    file.types().declares_type(name)
 }
 
 #[cfg(test)]
