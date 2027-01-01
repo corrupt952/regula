@@ -35,7 +35,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          version: 2026.12.16
+          version: 2026.12.17
           cache: false
           install_args: rust github:tang3cko/Caim
 
@@ -73,7 +73,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          version: 2026.12.16
+          version: 2026.12.17
           cache: false
           install_args: ${{ matrix.tools }}
 
@@ -109,7 +109,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          version: 2026.12.16
+          version: 2026.12.17
           cache: false
           install_args: rust github:EmbarkStudios/cargo-deny
 
@@ -135,7 +135,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          version: 2026.12.16
+          version: 2026.12.17
           cache: false
           install_args: rust
 
